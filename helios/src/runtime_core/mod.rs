@@ -7,6 +7,8 @@
 //! Native ownership and reconstruction of prepared CUDA graph cores.
 
 mod archive;
+#[cfg(test)]
+mod attribute_tests;
 mod cache_memory;
 #[cfg(test)]
 mod cooperative_tests;
@@ -84,7 +86,7 @@ use driver::{
     AllocationProperties, CopyEndpoint, CopyParams, Driver, Handle, KernelParams, Location,
     MemsetParams, TensorMap,
 };
-use format::{Blob, Core, Memory, Node, Reference, Relocation, RelocationKind, invalid};
+use format::{Attribute, Blob, Core, Memory, Node, Reference, Relocation, RelocationKind, invalid};
 
 struct Storage {
     base: u64,
@@ -138,6 +140,23 @@ fn clamp_cooperative_grid(mut grid: [u32; 3], capacity: u64) -> Result<[u32; 3]>
     }
     grid[axis] = u64::from(grid[axis]).min(max_workers) as u32;
     Ok(grid)
+}
+
+/// Whether restoring a captured kernel-node attribute requires a write to the driver.
+///
+/// The driver already holds the attribute when the stored value equals the value it reports for
+/// the node. `comparable` is false when the stored value carries relocations: the bytes handed to
+/// the driver are then the addresses resolved for this load, so a captured value can equal the
+/// driver's current value only by coincidence. Attribute 2 (cooperative launch) is always written
+/// because the status of that write selects the launch clamp, which also repairs a value the
+/// driver rejects.
+fn attribute_write_required(
+    id: i32,
+    stored: &[u64; 8],
+    current: &[u64; 8],
+    comparable: bool,
+) -> bool {
+    id == 2 || !comparable || stored != current
 }
 
 /// An accepted core from either on-disk format, ready for a loader entry point.
@@ -984,6 +1003,19 @@ impl NativeResources {
                                     value.as_mut_ptr().cast(),
                                     64,
                                 );
+                                // Attribute 2 is written unconditionally: its status selects the
+                                // cooperative-launch clamp below.
+                                if attribute.id != 2
+                                    && self.attribute_already_applied(
+                                        result,
+                                        &graph.name,
+                                        nodes.len(),
+                                        attribute,
+                                        &value,
+                                    )?
+                                {
+                                    continue;
+                                }
                                 let mut status = (driver.graph_attribute)(
                                     result,
                                     attribute.id,
@@ -1004,7 +1036,15 @@ impl NativeResources {
                                         value.as_ptr().cast(),
                                     );
                                 }
-                                driver.check("cuGraphKernelNodeSetAttribute", status)?;
+                                driver.check(
+                                    &format!(
+                                        "cuGraphKernelNodeSetAttribute for graph {} node {} attribute {}",
+                                        graph.name,
+                                        nodes.len(),
+                                        attribute.id
+                                    ),
+                                    status,
+                                )?;
                             }
                         }
                         Node::Memset {
@@ -1245,6 +1285,47 @@ impl NativeResources {
             }
         }
         Ok(())
+    }
+
+    /// Whether a stored kernel-node attribute can be left unset because the driver already
+    /// reports it for this node.
+    ///
+    /// A driver without `cuGraphKernelNodeGetAttribute` never reports a value, so every attribute
+    /// is written. `CUDA_ERROR_INVALID_VALUE` means the driver does not support the attribute on
+    /// this node; writing it would fail identically, so the node is left as the driver built it.
+    /// Any other failure to read the attribute is a load error, named by the caller's graph and
+    /// node position.
+    unsafe fn attribute_already_applied(
+        &self,
+        node: Handle,
+        graph: &str,
+        index: usize,
+        attribute: &Attribute,
+        stored: &[u64; 8],
+    ) -> Result<bool> {
+        let Some(getter) = self.driver.graph_attribute_get else {
+            return Ok(false);
+        };
+        let mut current = [0u64; 8];
+        // SAFETY: `node` belongs to the graph being loaded, and CUDA writes the attribute's own
+        // value size into the 64-byte buffer its matching setter accepts.
+        let status = unsafe { getter(node, attribute.id, current.as_mut_ptr().cast()) };
+        if status == 1 {
+            return Ok(true);
+        }
+        self.driver.check(
+            &format!(
+                "cuGraphKernelNodeGetAttribute for graph {graph} node {index} attribute {}",
+                attribute.id
+            ),
+            status,
+        )?;
+        Ok(!attribute_write_required(
+            attribute.id,
+            stored,
+            &current,
+            attribute.value.relocations.is_empty(),
+        ))
     }
 
     unsafe fn clamp_cooperative_launch(

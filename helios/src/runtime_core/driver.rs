@@ -205,6 +205,10 @@ macro_rules! driver {
         pub struct Driver {
             _library: Library,
             pub green_ctx: Option<GreenCtxDriver>,
+            /// `cuGraphKernelNodeGetAttribute`; `None` on hosts whose driver does not export it.
+            /// Readers then restore stored kernel-node attributes without reading them back.
+            pub graph_attribute_get:
+                Option<unsafe extern "C" fn(Handle, c_int, *mut c_void) -> c_int>,
             $(pub $field: unsafe extern "C" fn($($arg),*) -> c_int,)*
         }
 
@@ -217,7 +221,16 @@ macro_rules! driver {
                     $(let $field = *library.get(concat!($symbol, "\0").as_bytes())
                         .map_err(|e| e.to_string())?;)*
                     let green_ctx = GreenCtxDriver::try_load(&library);
-                    Ok(Self { _library: library, green_ctx, $($field,)* })
+                    let graph_attribute_get = library
+                        .get(b"cuGraphKernelNodeGetAttribute\0")
+                        .ok()
+                        .map(|symbol| *symbol);
+                    Ok(Self {
+                        _library: library,
+                        green_ctx,
+                        graph_attribute_get,
+                        $($field,)*
+                    })
                 }
             }
         }
