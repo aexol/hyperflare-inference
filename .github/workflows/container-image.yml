@@ -12,6 +12,28 @@ on:
       - ci/ghcr-image
       - 'fix/**'
   workflow_dispatch:
+    inputs:
+      existing_tag:
+        description: >-
+          `fail` (default) refuses to run when this commit's tag already exists.
+          `alias_only` skips the guard, the build and the start check, and only
+          re-points the moving aliases at the commit tag that is already
+          published -- the recovery path for a run that died after its push.
+        type: choice
+        options:
+          - fail
+          - alias_only
+        default: fail
+      expect_sha:
+        description: >-
+          The commit the aliases must be pinned to -- full SHA or its first 12
+          characters. MANDATORY with `existing_tag: alias_only`: a dispatch run
+          checks out the tip of the ref it was dispatched from, not the commit
+          whose run died, so without this pin the recovery path would move the
+          aliases onto whatever the branch now points at.
+        type: string
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -20,9 +42,22 @@ jobs:
   image:
     name: Build and push flare image
     runs-on: ubuntu-latest
+    # The tag guard and the push that follows it are two separate registry round
+    # trips, so two runs on the same commit would both pass the guard and the
+    # later one would silently replace the digest the earlier one published.
+    # Serialising them does not make the pair atomic; it removes the race.
+    # `cancel-in-progress` stays false: cancelling the run that holds the queue
+    # could leave a push half-finished, which is the state `alias_only` exists to
+    # recover from.
+    concurrency:
+      group: container-image-${{ github.sha }}
+      cancel-in-progress: false
     permissions:
       contents: read
       packages: write
+    outputs:
+      # Pin the deploy side to this instead of to a tag: GHCR tags are mutable.
+      digest: ${{ steps.digest.outputs.digest }}
     steps:
       - name: Check out the repository
         uses: actions/checkout@v4
@@ -48,35 +83,243 @@ jobs:
           set -euo pipefail
           image="$(printf 'ghcr.io/%s/flare' "$OWNER" | tr '[:upper:]' '[:lower:]')"
           commit_tag="${image}:sha-$(printf '%s' "$SHA" | cut -c1-12)"
-          tags="$commit_tag"
+          # The per-commit tag is the only durable reference and is never
+          # rewritten; `main` and the branch tag are moving aliases. Aliases are
+          # not built or pushed by the build step at all -- they are created
+          # afterwards from the digest this run published, so a re-run cannot
+          # move a commit tag and an alias can never be a second build.
+          alias_tags=""
           if [ "$REF_NAME" = "$DEFAULT_BRANCH" ]; then
-            tags="$tags,${image}:main"
+            alias_tags="${image}:main"
           else
             branch="$(printf '%s' "$REF_NAME" | tr '[:upper:]/' '[:lower:]-' \
               | tr -cd 'a-z0-9_.-' | cut -c1-100)"
-            tags="$tags,${image}:${branch}"
+            alias_tags="${image}:${branch}"
           fi
+          # SOURCE_DATE_EPOCH is the commit's own timestamp. What BuildKit clamps
+          # to it is narrower than "the whole image": only the `created`
+          # timestamp of the image config and of its history entries (BuildKit
+          # docs/build-repro.md). File mtimes inside the layers are rewritten
+          # only when the image exporter is given `rewrite-timestamp=true`
+          # (BuildKit >= 0.13), which this workflow does not set -- so two builds
+          # of one commit still produce different layer digests. The value stays
+          # because it makes the config deterministic; the guarantee this
+          # workflow actually offers is the pinned digest below, not byte-for-byte
+          # reproducibility.
           {
             echo "name=$image"
             echo "commit_tag=$commit_tag"
-            echo "tags=$tags"
+            echo "alias_tags=$alias_tags"
+            echo "source_date_epoch=$(git log -1 --format=%ct)"
           } >> "$GITHUB_OUTPUT"
 
+      - name: Refuse to overwrite an already-published commit tag
+        if: ${{ inputs.existing_tag != 'alias_only' }}
+        env:
+          COMMIT_TAG: ${{ steps.image.outputs.commit_tag }}
+          ALIAS_TAGS: ${{ steps.image.outputs.alias_tags }}
+        run: |
+          set -euo pipefail
+          # GHCR has no tag immutability: a second push to the same tag silently
+          # replaces the digest it pointed at. Re-running this workflow on the
+          # same commit is a normal action, so an existing commit tag is a hard
+          # stop rather than a warning -- a deploy may already pin that digest.
+          #
+          # The check fails CLOSED. `docker manifest inspect` exits non-zero for a
+          # missing tag, but also for a DNS failure, an expired or forbidden
+          # token, a GHCR 5xx and a rate limit -- and treating every non-zero
+          # exit as "tag does not exist" is how this guard would wave through the
+          # very overwrite it exists to prevent. Only an explicit "no such
+          # manifest" answer from the registry counts as absence; anything else
+          # stops the run without pushing.
+          #
+          # The operator must never have to derive the recovery identifiers by
+          # hand, so every refusing branch prints the literal `crane tag` command
+          # for the resolved tags -- this step never guesses, but it also never
+          # leaves the recovery undocumented.
+          recovery() {
+            local alias_tag
+            for alias_tag in $ALIAS_TAGS; do
+              echo "crane tag $COMMIT_TAG ${alias_tag##*:}"
+            done
+          }
+          set +e
+          err="$(docker manifest inspect "$COMMIT_TAG" 2>&1 >/dev/null)"
+          rc=$?
+          set -e
+          if [ "$rc" -eq 0 ]; then
+            echo "::error title=Immutable tag already published::$COMMIT_TAG already exists in the registry."
+            {
+              echo "### Refusing to overwrite \`$COMMIT_TAG\`"
+              echo
+              echo "A commit tag is immutable: it must always resolve to the same"
+              echo "digest, and the digest behind it may already be pinned by a"
+              echo "deploy. This run would silently replace it."
+              echo
+              echo "Nothing was built or pushed. Inspect what is already published:"
+              echo
+              echo '```bash'
+              echo "docker buildx imagetools inspect $COMMIT_TAG"
+              echo '```'
+              echo
+              echo "Then pin to it by digest, in the form \`${COMMIT_TAG%:*}\@sha256:...\`."
+              echo
+              echo "If that published image is the one you want and only its aliases"
+              echo "are stale -- a previous run died between the push and the alias"
+              echo "step -- re-run this workflow with \`existing_tag: alias_only\`. That"
+              echo "path skips the build and re-points the aliases at this tag."
+              echo "Otherwise land a new commit, which gets a new tag."
+            } | tee -a "$GITHUB_STEP_SUMMARY" >&2
+            exit 1
+          fi
+          # Transient, authentication and network failures are matched FIRST and
+          # always stop the run: they carry no statement about the tag at all,
+          # so reading one as "absent" would be the guess this guard exists to
+          # refuse.
+          if printf '%s' "$err" | grep -qiE 'denied|unauthorized|forbidden|rate limit|toomanyrequests|EAI_AGAIN|dial tcp|TLS|EOF|timeout'; then
+            echo "::error title=Registry lookup failed transiently::Could not determine whether $COMMIT_TAG already exists -- docker manifest inspect failed with a transient, auth or network error: $err"
+            {
+              echo "### Cannot verify \`$COMMIT_TAG\` (transient, auth or network error)"
+              echo
+              echo "The registry did not answer the existence question: the error"
+              echo "below is a denial, an expired token, a rate limit or a network"
+              echo "failure, none of which says the tag is absent. This run stops"
+              echo "rather than risk overwriting a published digest."
+              echo
+              echo "Nothing was built or pushed. Re-run once the registry answers"
+              echo "again, or check by hand:"
+              echo
+              echo '```bash'
+              echo "docker buildx imagetools inspect $COMMIT_TAG"
+              echo '```'
+              echo
+              echo "Reported error:"
+              echo
+              echo '```'
+              echo "$err"
+              echo '```'
+              echo
+              echo "If the image is in fact published and only its aliases are"
+              echo "stale, re-run with \`existing_tag: alias_only\` and \`expect_sha\` set"
+              echo "to this commit. Manual recovery, on a machine logged in to"
+              echo "\`ghcr.io\` with a token that has \`write:packages\`:"
+              echo
+              echo '```bash'
+              recovery
+              echo '```'
+            } | tee -a "$GITHUB_STEP_SUMMARY" >&2
+            exit 1
+          fi
+          # Only the explicit absent-tag shapes mean "this tag is not published".
+          # Everything else stays fail-closed, including an unrecognised error.
+          if ! printf '%s' "$err" | grep -qiE 'no such manifest|manifest unknown|error: manifest for .* not found'; then
+            echo "::error title=Cannot verify tag existence::Could not determine whether $COMMIT_TAG already exists -- docker manifest inspect failed with: $err"
+            {
+              echo "### Cannot verify \`$COMMIT_TAG\`"
+              echo
+              echo "The registry neither returned a manifest nor said the tag is"
+              echo "missing, so this run cannot tell an unpublished tag from a DNS,"
+              echo "auth, rate-limit or GHCR error. It stops rather than risk"
+              echo "overwriting a published digest."
+              echo
+              echo "Nothing was built or pushed. Check the registry by hand:"
+              echo
+              echo '```bash'
+              echo "docker buildx imagetools inspect $COMMIT_TAG"
+              echo '```'
+              echo
+              echo "Reported error:"
+              echo
+              echo '```'
+              echo "$err"
+              echo '```'
+              echo
+              echo "If the image is in fact published, pin to it as"
+              echo "\`${COMMIT_TAG%:*}\@sha256:...\`, or re-run with \`existing_tag: alias_only\`."
+              echo
+              echo "Manual recovery, on a machine logged in to \`ghcr.io\` with a token"
+              echo "that has \`write:packages\`:"
+              echo
+              echo '```bash'
+              recovery
+              echo '```'
+            } | tee -a "$GITHUB_STEP_SUMMARY" >&2
+            exit 1
+          fi
+          # A missing manifest is the normal path: this commit has not been
+          # published yet, so pushing its tag cannot replace anything.
+          echo "$COMMIT_TAG does not exist yet; publishing it is safe."
+
+      - name: Install crane
+        id: crane
+        env:
+          CRANE_VERSION: v0.22.1
+          CRANE_SHA256: 0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0
+        run: |
+          set -euo pipefail
+          # Aliasing must re-point a tag at the manifest that was already pushed,
+          # without changing its digest or its media type.
+          # `docker buildx imagetools create` does not do that: for a single image
+          # manifest it writes an OCI image INDEX that wraps it, so the alias gets
+          # a different digest and the puller-hostile multi-manifest shape that
+          # `provenance: false` exists to avoid. `crane tag` writes the existing
+          # manifest bytes under the new tag, so both tags keep the same digest
+          # and the same media type.
+          #
+          # Neither `crane` nor `skopeo` is preinstalled on ubuntu-latest, so the
+          # pinned release binary is fetched and verified against the checksum
+          # that release publishes. `crane` authenticates from the docker config
+          # `docker/login-action` just wrote -- its default keychain reads
+          # ~/.docker/config.json -- so it needs no login of its own.
+          #
+          # This step runs AFTER the tag guard on purpose: the guard needs only
+          # `docker manifest inspect`, so a download or network failure here can
+          # never decide whether a commit tag may be published.
+          archive="go-containerregistry_Linux_x86_64.tar.gz"
+          url="https://github.com/google/go-containerregistry/releases/download/${CRANE_VERSION}/${archive}"
+          dir="$(mktemp -d)"
+          curl -fsSL --retry 3 --retry-delay 2 --retry-all-errors "$url" -o "$dir/$archive"
+          printf '%s  %s\n' "$CRANE_SHA256" "$dir/$archive" | sha256sum -c --status
+          tar -xzf "$dir/$archive" -C "$dir" crane
+          # /usr/local/bin is writable on today's ubuntu-latest, but that is an
+          # undocumented property of the runner image, so a read-only or
+          # permission-denied target falls back to a user-owned directory
+          # instead of requiring sudo.
+          if install -m 0755 "$dir/crane" /usr/local/bin/crane 2>/dev/null; then
+            crane_path=/usr/local/bin/crane
+          else
+            mkdir -p "$HOME/.local/bin"
+            install -m 0755 "$dir/crane" "$HOME/.local/bin/crane"
+            echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+            crane_path="$HOME/.local/bin/crane"
+          fi
+          rm -rf "$dir"
+          # Called by absolute path: PATH for this step was fixed before the
+          # $GITHUB_PATH append, so a bare `crane` could still be unresolvable.
+          "$crane_path" version
+          echo "path=$crane_path" >> "$GITHUB_OUTPUT"
+
       - name: Build and push the image
+        id: publish
+        if: ${{ inputs.existing_tag != 'alias_only' }}
         uses: docker/build-push-action@v6
+        env:
+          SOURCE_DATE_EPOCH: ${{ steps.image.outputs.source_date_epoch }}
         with:
           context: .
           file: packaging/container/Dockerfile
           platforms: linux/amd64
           push: true
-          tags: ${{ steps.image.outputs.tags }}
+          tags: ${{ steps.image.outputs.commit_tag }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-          # A provenance manifest turns every pushed tag into a multi-manifest
-          # reference, which some container pullers resolve incorrectly.
+          # With provenance enabled the pushed tag is an OCI index holding the
+          # image manifest plus an attestation manifest, which some container
+          # pullers resolve incorrectly. Disabled, the commit tag is a single
+          # image manifest -- and the alias step keeps it that way.
           provenance: false
 
       - name: Verify the published binary starts
@@ -84,5 +327,220 @@ jobs:
           IMAGE: ${{ steps.image.outputs.commit_tag }}
         run: |
           set -euo pipefail
+          # Runs in EVERY mode, `alias_only` included: what it pulls is the
+          # commit tag that is already published, which is a legitimate read of
+          # the same repository. Moving `main` onto an image nobody ever started
+          # is precisely the failure this step exists to catch.
           docker pull "$IMAGE"
-          docker run --rm "$IMAGE" --version
+          # A zero exit alone is not a pass: the image's entrypoint defaults to
+          # `--help`, so an image that only prints usage and exits 0 would slip
+          # through. Require the version banner itself.
+          version="$(docker run --rm "$IMAGE" --version)"
+          printf '%s\n' "$version"
+          if ! printf '%s' "$version" | grep -qE '^flare [0-9]'; then
+            echo "::error title=Published binary did not report its version::$IMAGE --version printed '$version', which is not a 'flare <version>' banner."
+            exit 1
+          fi
+
+      - name: Point the moving tags at the published commit tag
+        env:
+          ALIAS_TAGS: ${{ steps.image.outputs.alias_tags }}
+          COMMIT_TAG: ${{ steps.image.outputs.commit_tag }}
+          EXPECT_SHA: ${{ inputs.expect_sha }}
+          SHA: ${{ github.sha }}
+          MODE: ${{ inputs.existing_tag || 'fail' }}
+        run: |
+          set -euo pipefail
+          # Runs only after the commit tag verified, so `main` can never point at
+          # an image that does not start. `crane tag` points the alias at the
+          # manifest the commit tag already references -- the same bytes, so the
+          # same digest and the same media type. Anything that wraps that manifest
+          # in an index (which is what `docker buildx imagetools create` does for
+          # a single image manifest) would give the alias a different digest.
+          #
+          # In `alias_only` mode nothing was built by this run: the commit tag is
+          # whatever an earlier run published, and every check below still runs
+          # against the registry.
+          #
+          # `alias_only` therefore has to be told WHICH commit to alias. A
+          # `workflow_dispatch` always checks out the tip of the ref it was
+          # dispatched from, never the commit whose run died, so `github.sha`
+          # alone would point the aliases at the current branch head and report
+          # the dead run as recovered. `expect_sha` is mandatory in this mode and
+          # is checked against both the resolved commit tag and this run's SHA.
+          #
+          # The source is checked BEFORE anything is moved, so a bad commit tag
+          # can never leave the aliases half-repointed.
+          expect="$(printf '%s' "${EXPECT_SHA:-}" | tr 'A-Z' 'a-z')"
+          if [ "$MODE" = "alias_only" ]; then
+            if [ -z "$expect" ]; then
+              echo "::error title=alias_only requires expect_sha::Re-run with expect_sha set to the commit that is actually published ($SHA is only the tip of the dispatched ref)."
+              {
+                echo "### \`alias_only\` needs \`expect_sha\`"
+                echo
+                echo "This mode re-points the moving aliases at the commit tag of an"
+                echo "\`expect_sha\` commit -- and it was not given one. A dispatch run"
+                echo "checks out the tip of the ref it was dispatched from, not the"
+                echo "commit whose run died, so without the pin this run would have"
+                echo "aliased \`$SHA\`."
+                echo
+                echo "Nothing was moved. Re-run with:"
+                echo
+                echo '```'
+                echo "existing_tag: alias_only"
+                echo "expect_sha: <the commit whose image is published>"
+                echo '```'
+              } | tee -a "$GITHUB_STEP_SUMMARY" >&2
+              exit 1
+            fi
+            if ! printf '%s' "$expect" | grep -qE '^[0-9a-f]{7,40}$'; then
+              echo "::error title=Malformed expect_sha::'$EXPECT_SHA' is not a hex commit SHA of 7 to 40 characters."
+              exit 1
+            fi
+            expect_tag="sha-$(printf '%s' "$expect" | cut -c1-12)"
+            case "$COMMIT_TAG" in
+              *":$expect_tag") ;;
+              *)
+                echo "::error title=Aliasing the wrong commit::This run resolved $COMMIT_TAG, which is not :$expect_tag; refusing to move the aliases onto another commit."
+                exit 1
+                ;;
+            esac
+            # And it must be the commit this run actually checked out: an input
+            # naming some other commit would alias a tag the build/verify steps
+            # never looked at.
+            case "$SHA" in
+              "$expect"*) ;;
+              *)
+                echo "::error title=Aliasing the wrong commit::expect_sha $expect is not the commit this run checked out ($SHA)."
+                exit 1
+                ;;
+            esac
+          fi
+          # A failed crane install must not look like a failed alias: the commit
+          # tag is already published and only the aliases are stale, so print the
+          # literal recovery command built from the resolved tags instead of
+          # dying on `command not found`.
+          if ! command -v crane >/dev/null 2>&1; then
+            echo "::error title=crane unavailable::crane is not on PATH, so this run cannot move the aliases of $COMMIT_TAG."
+            {
+              echo "### \`crane\` unavailable -- no alias was moved"
+              echo
+              echo "\`$COMMIT_TAG\` is published and was verified to start. Only the"
+              echo "moving aliases are stale, and this run changed nothing."
+              echo
+              echo "Run this on any machine logged in to \`ghcr.io\` (\`docker login"
+              echo "ghcr.io\`) with a token that has \`write:packages\`:"
+              echo
+              echo '```bash'
+              for alias_tag in $ALIAS_TAGS; do
+                echo "crane tag $COMMIT_TAG ${alias_tag##*:}"
+              done
+              echo '```'
+              echo
+              echo "Tags involved: source \`$COMMIT_TAG\`, aliases"
+              echo "\`$(printf '%s' "$ALIAS_TAGS" | tr ' ' ',')\`."
+              echo
+              echo "Then confirm every alias resolves to the same digest:"
+              echo
+              echo '```bash'
+              for alias_tag in $ALIAS_TAGS; do
+                echo "crane digest $alias_tag"
+              done
+              echo "crane digest $COMMIT_TAG"
+              echo '```'
+            } | tee -a "$GITHUB_STEP_SUMMARY" >&2
+            exit 1
+          fi
+          media="$(crane manifest "$COMMIT_TAG" | grep -o '"mediaType": *"[^"]*"' | head -1 || true)"
+          case "$media" in
+            *image.index.v1+json* | *manifest.list.v2+json*)
+              echo "::error title=Source resolves to an index::$COMMIT_TAG is an index ($media), not a single image manifest; refusing to alias it."
+              exit 1
+              ;;
+          esac
+          repo="${COMMIT_TAG%:*}"
+          for alias_tag in $ALIAS_TAGS; do
+            if [ "${alias_tag%:*}" != "$repo" ]; then
+              echo "::error title=Alias in another repository::$alias_tag is not in $repo."
+              exit 1
+            fi
+            crane tag "$COMMIT_TAG" "${alias_tag##*:}"
+            # Assert the alias really is a copy of the manifest and not a wrapper
+            # around it: a differing digest means a tool rewrote the reference and
+            # the alias no longer resolves to the published image.
+            commit_digest="$(crane digest "$COMMIT_TAG")"
+            alias_digest="$(crane digest "$alias_tag")"
+            if [ "$alias_digest" != "$commit_digest" ]; then
+              echo "::error title=Alias digest mismatch::$alias_tag resolves to $alias_digest but $COMMIT_TAG resolves to $commit_digest."
+              exit 1
+            fi
+            echo "$alias_tag resolves to $alias_digest, the same manifest as $COMMIT_TAG."
+          done
+
+      - name: Resolve the digest to record
+        id: digest
+        env:
+          PUBLISHED: ${{ steps.publish.outputs.digest }}
+          COMMIT_TAG: ${{ steps.image.outputs.commit_tag }}
+        run: |
+          set -euo pipefail
+          digest="$PUBLISHED"
+          if [ -z "$digest" ]; then
+            # `alias_only` binds nothing: this run built nothing, so read back the
+            # digest the commit tag already resolves to instead of inventing one.
+            digest="$(crane digest "$COMMIT_TAG")"
+          fi
+          case "$digest" in
+            sha256:*) ;;
+            *)
+              echo "::error title=Unusable digest::'$digest' is not a sha256 digest of $COMMIT_TAG."
+              exit 1
+              ;;
+          esac
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "Recording digest $digest"
+
+      - name: Record the published digest
+        id: record
+        env:
+          DIGEST: ${{ steps.digest.outputs.digest }}
+          IMAGE: ${{ steps.image.outputs.name }}
+          COMMIT_TAG: ${{ steps.image.outputs.commit_tag }}
+          ALIAS_TAGS: ${{ steps.image.outputs.alias_tags }}
+          SOURCE_DATE_EPOCH: ${{ steps.image.outputs.source_date_epoch }}
+          MODE: ${{ inputs.existing_tag || 'fail' }}
+          REF_NAME: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ -z "$DIGEST" ]; then
+            echo "::error title=No digest published::$COMMIT_TAG was not pushed."
+            exit 1
+          fi
+          pinned="${IMAGE}@${DIGEST}"
+          aliases="$(printf '%s' "$ALIAS_TAGS" | tr ' ' ',' | sed 's/,/, /g')"
+          {
+            echo "### Published \`$COMMIT_TAG\`"
+            echo
+            echo "| field | value |"
+            echo "| --- | --- |"
+            echo "| mode | \`$MODE\` |"
+            echo "| commit tag | \`$COMMIT_TAG\` |"
+            echo "| aliases | \`$aliases\` |"
+            echo "| digest (all tags) | \`$DIGEST\` |"
+            echo "| pinned reference | \`$pinned\` |"
+            echo "| revision | \`$SHA\` |"
+            echo "| source date epoch | \`$SOURCE_DATE_EPOCH\` |"
+            echo
+            echo "Pin deployments to \`$pinned\`; tags are mutable on GHCR."
+            echo
+            echo "Every alias was repointed at the commit tag's manifest, so all of"
+            echo "them resolve to that same digest and remain a single image"
+            echo "manifest rather than an OCI index."
+            echo
+            echo "\`source date epoch\` clamps the image config \`created\` timestamp"
+            echo "and its history entries; it does not make layer bytes"
+            echo "reproducible across builds."
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$GITHUB_STEP_SUMMARY"
+          echo "pinned=$pinned" >> "$GITHUB_OUTPUT"
