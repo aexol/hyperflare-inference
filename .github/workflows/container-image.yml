@@ -92,7 +92,20 @@ jobs:
           # has to come from `expect_sha` -- otherwise the alias step can never
           # match it and the recovery path is unsatisfiable by construction.
           target_sha="$SHA"
-          if [ "$MODE" = "alias_only" ] && [ -n "${EXPECT_SHA:-}" ]; then
+          # Refused HERE, before anything is downloaded or pulled: the refusal
+          # used to land in the alias step, i.e. after a crane install and a full
+          # `docker pull` of the dispatch tip -- and with a fresh dispatch tip
+          # (never published) the smoke test failed FIRST with "publish that
+          # commit first", which is the wrong advice for a forgotten
+          # `expect_sha`. Nothing consumes `commit_tag` earlier in `alias_only`
+          # (the immutability guard and the build are both skipped), so the
+          # refusal is free to happen here.
+          if [ "$MODE" = "alias_only" ]; then
+            if [ -z "${EXPECT_SHA:-}" ]; then
+              echo "::error title=alias_only requires expect_sha::Re-run with expect_sha set to the commit that is actually published ($SHA is only the tip of the dispatched ref)."
+              echo "Hint: existing_tag: alias_only needs expect_sha: <the commit whose image is published>."
+              exit 1
+            fi
             target_sha="$(printf '%s' "$EXPECT_SHA" | tr 'A-Z' 'a-z')"
             # Exactly 12 (the tag suffix width) or exactly 40 (a full SHA under
             # `git rev-parse`) characters. Any other length cannot line up with
