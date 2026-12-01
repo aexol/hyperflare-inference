@@ -16,9 +16,10 @@ on:
       existing_tag:
         description: >-
           `fail` (default) refuses to run when this commit's tag already exists.
-          `alias_only` skips the guard, the build and the start check, and only
-          re-points the moving aliases at the commit tag that is already
-          published -- the recovery path for a run that died after its push.
+          `alias_only` skips the existence guard and the build, still pulls and
+          smoke-tests the commit tag that is already published, and only
+          re-points the moving aliases at it -- the recovery path for a run that
+          died after its push. Requires `expect_sha`.
         type: choice
         options:
           - fail
@@ -26,11 +27,12 @@ on:
         default: fail
       expect_sha:
         description: >-
-          The commit the aliases must be pinned to -- full SHA or its first 12
-          characters. MANDATORY with `existing_tag: alias_only`: a dispatch run
-          checks out the tip of the ref it was dispatched from, not the commit
-          whose run died, so without this pin the recovery path would move the
-          aliases onto whatever the branch now points at.
+          SELECTS which already-published commit tag the aliases are pinned to
+          -- exactly 12 characters (the tag suffix) or exactly 40 (a full SHA).
+          MANDATORY with `existing_tag: alias_only`: a dispatch run checks out
+          the tip of the ref it was dispatched from, not the commit whose run
+          died, so without this selector the recovery path would move the
+          aliases onto whatever the branch now points at. Ignored otherwise.
         type: string
         required: false
         default: ''
@@ -79,10 +81,33 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           SHA: ${{ github.sha }}
+          EXPECT_SHA: ${{ inputs.expect_sha }}
+          MODE: ${{ inputs.existing_tag || 'fail' }}
         run: |
           set -euo pipefail
           image="$(printf 'ghcr.io/%s/flare' "$OWNER" | tr '[:upper:]' '[:lower:]')"
-          commit_tag="${image}:sha-$(printf '%s' "$SHA" | cut -c1-12)"
+          # `expect_sha` SELECTS the commit to tag; it is not an assertion about
+          # this run's checkout. In `alias_only` mode the commit whose run died
+          # is an ancestor of the dispatch tip (`github.sha`), so the commit tag
+          # has to come from `expect_sha` -- otherwise the alias step can never
+          # match it and the recovery path is unsatisfiable by construction.
+          target_sha="$SHA"
+          if [ "$MODE" = "alias_only" ] && [ -n "${EXPECT_SHA:-}" ]; then
+            target_sha="$(printf '%s' "$EXPECT_SHA" | tr 'A-Z' 'a-z')"
+            # Exactly 12 (the tag suffix width) or exactly 40 (a full SHA under
+            # `git rev-parse`) characters. Any other length cannot line up with
+            # a 12-character suffix, so it is rejected here instead of failing
+            # later as an unmatchable tag.
+            if ! printf '%s' "$target_sha" | grep -qE '^([0-9a-f]{12}|[0-9a-f]{40})$'; then
+              echo "::error title=Malformed expect_sha::'$EXPECT_SHA' is not a hex commit SHA of exactly 12 or exactly 40 characters."
+              echo "Hint: give the 12-character tag suffix or the full 40-character SHA printed by git rev-parse."
+              exit 1
+            fi
+          fi
+          # `cut -c1-12` is 48 bits, so a 12-hex-prefix collision resolves to an
+          # existing tag and becomes an immutability-guard refusal, never a
+          # silent overwrite.
+          commit_tag="${image}:sha-$(printf '%s' "$target_sha" | cut -c1-12)"
           # The per-commit tag is the only durable reference and is never
           # rewritten; `main` and the branch tag are moving aliases. Aliases are
           # not built or pushed by the build step at all -- they are created
@@ -110,6 +135,8 @@ jobs:
             echo "name=$image"
             echo "commit_tag=$commit_tag"
             echo "alias_tags=$alias_tags"
+            echo "target_sha=$target_sha"
+            echo "mode=$MODE"
             echo "source_date_epoch=$(git log -1 --format=%ct)"
           } >> "$GITHUB_OUTPUT"
 
@@ -251,7 +278,6 @@ jobs:
           echo "$COMMIT_TAG does not exist yet; publishing it is safe."
 
       - name: Install crane
-        id: crane
         env:
           CRANE_VERSION: v0.22.1
           CRANE_SHA256: 0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0
@@ -297,7 +323,6 @@ jobs:
           # Called by absolute path: PATH for this step was fixed before the
           # $GITHUB_PATH append, so a bare `crane` could still be unresolvable.
           "$crane_path" version
-          echo "path=$crane_path" >> "$GITHUB_OUTPUT"
 
       - name: Build and push the image
         id: publish
@@ -331,11 +356,17 @@ jobs:
           # commit tag that is already published, which is a legitimate read of
           # the same repository. Moving `main` onto an image nobody ever started
           # is precisely the failure this step exists to catch.
-          docker pull "$IMAGE"
+          # In `alias_only` mode nothing was built by this run, so a missing tag
+          # means `expect_sha` names a commit that was never published -- say so
+          # instead of dying on a bare pull error.
+          if ! docker pull "$IMAGE"; then
+            echo "::error title=expected commit tag is not published::$IMAGE is not in the registry, so there is nothing to smoke-test. Publish that commit first, or point expect_sha at a commit whose image is published."
+            exit 1
+          fi
           # A zero exit alone is not a pass: the image's entrypoint defaults to
           # `--help`, so an image that only prints usage and exits 0 would slip
           # through. Require the version banner itself.
-          version="$(docker run --rm "$IMAGE" --version)"
+          version="$(docker run --rm "$IMAGE" --version 2>&1)"
           printf '%s\n' "$version"
           if ! printf '%s' "$version" | grep -qE '^flare [0-9]'; then
             echo "::error title=Published binary did not report its version::$IMAGE --version printed '$version', which is not a 'flare <version>' banner."
@@ -367,7 +398,8 @@ jobs:
           # dispatched from, never the commit whose run died, so `github.sha`
           # alone would point the aliases at the current branch head and report
           # the dead run as recovered. `expect_sha` is mandatory in this mode and
-          # is checked against both the resolved commit tag and this run's SHA.
+          # SELECTED the resolved commit tag in the resolve step, so the check
+          # below only has to confirm that selection landed on the right tag.
           #
           # The source is checked BEFORE anything is moved, so a bad commit tag
           # can never leave the aliases half-repointed.
@@ -393,25 +425,17 @@ jobs:
               } | tee -a "$GITHUB_STEP_SUMMARY" >&2
               exit 1
             fi
-            if ! printf '%s' "$expect" | grep -qE '^[0-9a-f]{7,40}$'; then
-              echo "::error title=Malformed expect_sha::'$EXPECT_SHA' is not a hex commit SHA of 7 to 40 characters."
+            if ! printf '%s' "$expect" | grep -qE '^([0-9a-f]{12}|[0-9a-f]{40})$'; then
+              echo "::error title=Malformed expect_sha::'$EXPECT_SHA' is not a hex commit SHA of exactly 12 or exactly 40 characters."
               exit 1
             fi
+            # Both sides go through `cut -c1-12`, so a 12-character suffix and a
+            # full 40-character SHA select the same tag.
             expect_tag="sha-$(printf '%s' "$expect" | cut -c1-12)"
             case "$COMMIT_TAG" in
               *":$expect_tag") ;;
               *)
                 echo "::error title=Aliasing the wrong commit::This run resolved $COMMIT_TAG, which is not :$expect_tag; refusing to move the aliases onto another commit."
-                exit 1
-                ;;
-            esac
-            # And it must be the commit this run actually checked out: an input
-            # naming some other commit would alias a tag the build/verify steps
-            # never looked at.
-            case "$SHA" in
-              "$expect"*) ;;
-              *)
-                echo "::error title=Aliasing the wrong commit::expect_sha $expect is not the commit this run checked out ($SHA)."
                 exit 1
                 ;;
             esac
@@ -530,7 +554,7 @@ jobs:
             echo "| digest (all tags) | \`$DIGEST\` |"
             echo "| pinned reference | \`$pinned\` |"
             echo "| revision | \`$SHA\` |"
-            echo "| source date epoch | \`$SOURCE_DATE_EPOCH\` |"
+            echo "| source date epoch (dispatch commit) | \`$SOURCE_DATE_EPOCH\` |"
             echo
             echo "Pin deployments to \`$pinned\`; tags are mutable on GHCR."
             echo
@@ -541,6 +565,12 @@ jobs:
             echo "\`source date epoch\` clamps the image config \`created\` timestamp"
             echo "and its history entries; it does not make layer bytes"
             echo "reproducible across builds."
+            if [ "$MODE" = "alias_only" ]; then
+              echo
+              echo "In \`alias_only\` mode the image was built by an earlier run, so"
+              echo "\`revision\` and \`source date epoch\` describe this dispatch's"
+              echo "commit, not the aliased one named by the commit tag."
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
           cat "$GITHUB_STEP_SUMMARY"
           echo "pinned=$pinned" >> "$GITHUB_OUTPUT"
