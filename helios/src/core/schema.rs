@@ -399,7 +399,9 @@ fn validate_engram(engram: &wire::Engram, ranks: u32, catalog: &Catalog) -> Resu
         if table.shards.is_empty() {
             for (plane, label) in [(&table.weights, "weights"), (&table.scales, "scales")] {
                 match plane.as_ref() {
-                    Some(plane) => catalog.check_use(plane, &roles)?,
+                    Some(plane) => {
+                        catalog.check_use(plane, &roles)?;
+                    }
                     None if label == "scales" && !scale_payload => {}
                     None => return Err(invalid(format!("engram table has no {label} plane"))),
                 }
@@ -425,7 +427,9 @@ fn validate_engram(engram: &wire::Engram, ranks: u32, catalog: &Catalog) -> Resu
                 }
                 for (plane, label) in [(&shard.weights, "weights"), (&shard.scales, "scales")] {
                     match plane.as_ref() {
-                        Some(plane) => catalog.check_use(plane, &roles)?,
+                        Some(plane) => {
+                            catalog.check_use(plane, &roles)?;
+                        }
                         None if label == "scales" && !scale_payload => {}
                         None => {
                             return Err(invalid(format!(
