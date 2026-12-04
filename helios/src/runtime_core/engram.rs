@@ -188,18 +188,16 @@ pub(super) fn decode<F: super::payload::Files>(
             _ => return Err(invalid("unsupported n-gram hash method or request source")),
         };
         let heads = (order - 1) * 8;
-        // A table whose scale lives outside the payload declares neither a scale plane nor a
-        // staged scale buffer, so its declared scale binding must be empty.
+        // The planes a rank stages besides the weight buffer it already claims above. A table
+        // whose scale lives outside the payload declares neither a scale plane nor a staged
+        // scale buffer, so it stages nothing here and its declared scale binding must be empty.
         let staged: Vec<(&String, u64)> = if layout.scale_bytes == 0 {
             if !table.scale_buffer.is_empty() {
                 return Err(invalid("per-tensor n-gram table declares a scale buffer"));
             }
-            vec![(&table.weight_buffer, layout.row_bytes)]
+            Vec::new()
         } else {
-            vec![
-                (&table.weight_buffer, layout.row_bytes),
-                (&table.scale_buffer, layout.scale_bytes),
-            ]
+            vec![(&table.scale_buffer, layout.scale_bytes)]
         };
         if !layers.insert(table.layer)
             || table.rows == 0
@@ -346,6 +344,12 @@ pub(super) fn decode<F: super::payload::Files>(
                 Ok(())
             };
             validate_buffer(hash_buffer, "int64", tokens, core_heads as u64)?;
+            let weight_buffer = execution
+                .buffers
+                .iter()
+                .find(|b| b.name == table.weight_buffer)
+                .ok_or_else(|| invalid("rank lacks Engram input buffer"))?;
+            validate_buffer(weight_buffer, "uint8", max_staged_rows, layout.row_bytes)?;
             for (name, columns) in &staged {
                 let buffer = execution
                     .buffers
@@ -453,6 +457,10 @@ mod tests {
     fn partitioned() -> wire::EngramTable {
         wire::EngramTable {
             rows: 40,
+            // The two spans describe E8M0 partitions: 256 weight bytes and 8 scale bytes per row.
+            encoding: wire::engram_table::Encoding::Fp8E4m3E8m0 as i32,
+            embedding_width: 256,
+            scale_block: 32,
             request_buffer: "requests".into(),
             shards: (0..4)
                 .map(|rank| wire::EngramTableShard {
@@ -511,11 +519,16 @@ mod tests {
 
     #[test]
     fn metadata_without_partitions_retains_shared_planes() {
-        // EngramTable encoded before field 15 existed: rows=40, weight/scales spans.
+        // EngramTable encoded before field 15 existed: rows=40, weight/scales spans. The bytes
+        // carry only the fields this test asserts, so the geometry they omit is supplied here as
+        // the E8M0 table those two spans describe.
         let bytes = [
             0x10, 0x28, 0x2a, 0x04, 0x08, 0x00, 0x10, 0x20, 0x32, 0x04, 0x08, 0x20, 0x10, 0x08,
         ];
-        let table = wire::EngramTable::decode(bytes.as_slice()).unwrap();
+        let mut table = wire::EngramTable::decode(bytes.as_slice()).unwrap();
+        table.encoding = wire::engram_table::Encoding::Fp8E4m3E8m0 as i32;
+        table.embedding_width = 256;
+        table.scale_block = 32;
         assert!(table.shards.is_empty());
         assert!(validate_shards(&table, 4).is_ok());
         let index = wire::ModelIndex {
@@ -890,15 +903,12 @@ mod tests {
         assert!(table.planes[1].is_absent());
         assert!(table.scales.is_empty());
         // A per-tensor table owns one payload plane, so payload coverage lists one span.
-        let coverage = spans(
-            &wire::ModelIndex {
-                ranks: vec![wire::BundleIndex::default()],
-                engram: Some(catalog),
-                ..Default::default()
-            },
-            Some(0),
-        )
-        .unwrap();
+        let index = wire::ModelIndex {
+            ranks: vec![wire::BundleIndex::default()],
+            engram: Some(catalog),
+            ..Default::default()
+        };
+        let coverage = spans(&index, Some(0)).unwrap();
         assert_eq!(coverage.len(), 1);
         assert_eq!(coverage[0].1.nbytes, 96 * 128);
         // A scale plane or a scale binding contradicts per-tensor storage.

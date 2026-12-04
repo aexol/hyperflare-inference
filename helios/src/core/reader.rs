@@ -198,12 +198,18 @@ pub fn required_payloads(core: &VerifiedCore) -> Result<BTreeSet<Vec<u8>>> {
         for table in &engram.tables {
             if table.shards.is_empty() {
                 add(table.weights.as_ref())?;
-                add(table.scales.as_ref())?;
+                // An encoding that keeps its only scale in the table's `global_scale` declares
+                // no scale use at all, so an absent entry consumes no payload.
+                if table.scales.is_some() {
+                    add(table.scales.as_ref())?;
+                }
             } else {
                 for shard in &table.shards {
                     if core.rank(shard.rank).is_some() {
                         add(shard.weights.as_ref())?;
-                        add(shard.scales.as_ref())?;
+                        if shard.scales.is_some() {
+                            add(shard.scales.as_ref())?;
+                        }
                     }
                 }
             }
