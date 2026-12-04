@@ -406,6 +406,23 @@ fn rebind_engram(previous: &pwire::Engram, current: &super::wire::Engram) -> Res
             )),
         }
     };
+    // A scale plane exists only for encodings that store scale bytes in the payload, so an
+    // encoding that keeps its single scale in `global_scale` may declare the span as absent or
+    // empty without changing the cached layout.
+    let scale = |old: &Option<pwire::PayloadUse>,
+                 new: &Option<super::wire::Span>,
+                 declared: bool|
+     -> Result<Option<pwire::PayloadUse>> {
+        if declared {
+            return plane(old, new);
+        }
+        if old.is_some() || new.as_ref().is_some_and(|span| span.nbytes != 0) {
+            return Err(invalid(
+                "Engram weight or scale plane differs from the cached layout",
+            ));
+        }
+        Ok(None)
+    };
     let mut result = previous.clone();
     for (old, new) in result.tables.iter_mut().zip(&current.tables) {
         let hash_matches = match (&old.hash, &new.hash) {
@@ -433,7 +450,12 @@ fn rebind_engram(previous: &pwire::Engram, current: &super::wire::Engram) -> Res
             ));
         }
         old.weights = plane(&old.weights, &new.weights)?;
-        old.scales = plane(&old.scales, &new.scales)?;
+        let scale_payload = helios_core::runtime_core::engram_scale_payload(
+            new.encoding,
+            new.embedding_width,
+            new.global_scale,
+        )?;
+        old.scales = scale(&old.scales, &new.scales, scale_payload)?;
         for (old, new) in old.shards.iter_mut().zip(&new.shards) {
             if old.rank != new.rank || old.first_row != new.first_row || old.rows != new.rows {
                 return Err(invalid(
@@ -441,7 +463,7 @@ fn rebind_engram(previous: &pwire::Engram, current: &super::wire::Engram) -> Res
                 ));
             }
             old.weights = plane(&old.weights, &new.weights)?;
-            old.scales = plane(&old.scales, &new.scales)?;
+            old.scales = scale(&old.scales, &new.scales, scale_payload)?;
         }
         old.weight_buffer = new.weight_buffer.clone();
         old.scale_buffer = new.scale_buffer.clone();

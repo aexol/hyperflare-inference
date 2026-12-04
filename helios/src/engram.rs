@@ -740,7 +740,7 @@ struct Transfer {
     stream: Stream,
     flags: [usize; STAGING_FRAMES],
     weights: usize,
-    scales: usize,
+    scales: Option<usize>,
     event: usize,
     request: Option<(usize, usize)>,
     prefetch: Option<AdvisoryMailbox>,
@@ -817,11 +817,18 @@ impl Transfers {
                     })
                 })
                 .transpose()?;
+            // A table whose scale lives outside the payload declares neither a scale plane nor a
+            // scale buffer, so the layer records no scale destination to upload to.
+            let scales = if table.planes[1].is_absent() {
+                None
+            } else {
+                Some(manifest.buffer(&table.scales)?.address)
+            };
             layers.push(Transfer {
                 stream,
                 flags,
                 weights: manifest.buffer(&table.weights)?.address,
-                scales: manifest.buffer(&table.scales)?.address,
+                scales,
                 event: binding.events[i],
                 request,
                 prefetch,
@@ -916,12 +923,14 @@ impl Transfers {
                     0,
                     rows * table.planes[0].row_bytes,
                 )?;
-                transfer.stream.upload(
-                    transfer.scales,
-                    &staging.data,
-                    rows * table.planes[0].row_bytes,
-                    rows * table.planes[1].row_bytes,
-                )?;
+                if let Some(scales) = transfer.scales {
+                    transfer.stream.upload(
+                        scales,
+                        &staging.data,
+                        rows * table.planes[0].row_bytes,
+                        rows * table.planes[1].row_bytes,
+                    )?;
+                }
                 // The consumer is enqueued before a following submission re-records this event.
                 transfer.stream.record_borrowed(transfer.event)?;
             }

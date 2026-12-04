@@ -13,6 +13,17 @@ from b12x.sequence import ple_embedding
 from ignition.preparation.tuning import declare
 from ignition.components.readiness import PreparedReadinessWait, wait_for_readiness
 
+_FP8_PER_TENSOR_MODE = "fp8_e4m3_per_tensor"
+
+
+def _per_tensor_scale(scale: torch.Tensor) -> torch.Tensor:
+    """Return the single BF16 table scale that FP8 per-tensor storage dequantizes with.
+
+    The prepared value is the BF16 checkpoint scale widened to FP32 by the table metadata, so
+    narrowing it back to BF16 restores the exact checkpoint bits.
+    """
+    return scale if scale.dtype == torch.bfloat16 else scale.to(torch.bfloat16)
+
 
 @triton.jit
 def _copy_requests(ids, live_rows, mailbox, N: tl.constexpr, BLOCK: tl.constexpr, HAS_LIMIT: tl.constexpr):
@@ -97,13 +108,13 @@ def _advisory_requests_fake(token_ids, query_start, history, num_seqs, num_token
 
 @torch.library.custom_op("flare::staged_ple", mutates_args=("out", "timings", "barrier_output"))
 def _lookup(source: torch.Tensor, weight: torch.Tensor, scales: torch.Tensor,
-            scale: torch.Tensor, ids: torch.Tensor, count: torch.Tensor, out: torch.Tensor,
-            timings: torch.Tensor, frame: torch.Tensor, barrier_input: torch.Tensor,
-            barrier_output: torch.Tensor, barrier: int, plan: int, event: int) -> None:
+            scale: torch.Tensor | None, ids: torch.Tensor, count: torch.Tensor,
+            out: torch.Tensor, timings: torch.Tensor, frame: torch.Tensor,
+            barrier_input: torch.Tensor, barrier_output: torch.Tensor, barrier: int,
+            plan: int, event: int) -> None:
     wait_for_readiness(source, event, timings, frame, 0, barrier_input, barrier_output, barrier)
     state = require_prepared(plan_from_handle(plan), "sequence.ple_embedding", out.device)
-    state.run_lookup(weight, scales.view(torch.float8_e4m3fn), scale, ids, count, out,
-                     token_count=out.shape[0])
+    state.run_lookup(weight, scales, scale, ids, count, out, token_count=out.shape[0])
 
 
 @_lookup.register_fake
@@ -115,12 +126,20 @@ def _lookup_fake(source, weight, scales, scale, ids, count, out, timings, frame,
 class PreparedPLELookup:
     def __init__(self, table, metadata, output, caps, *, session, name, barrier=None):
         self.metadata, self.output = metadata, output
-        self.geometry, self.scale = table.geometry, table.scale
+        self.geometry = table.geometry
         self.mailbox, self.sequence = table.mailbox.device_view, table.sequence
         tokens, heads = output.shape[0], table.layout.caps.head_count
         self.ids = table.hashes[:tokens]
         self.requests = torch.empty(tokens, dtype=torch.int32, device=output.device)
-        self.weights, self.scales = table.weights[:tokens * heads], table.scales[:tokens * heads]
+        # FP8 per-tensor tables stage one E4M3 byte per column and keep their only scale in
+        # the table scalar, so they bind no scale plane and no second-stage scale.
+        if caps.quant_mode == _FP8_PER_TENSOR_MODE:
+            self.weights = table.weights[:tokens * heads].view(torch.float8_e4m3fn)
+            self.scales, self.scale = _per_tensor_scale(table.scale), None
+        else:
+            self.weights = table.weights[:tokens * heads]
+            self.scales = table.scales[:tokens * heads].view(torch.float8_e4m3fn)
+            self.scale = table.scale
         self.handle = table.ready.cuda_event
         self.wait = PreparedReadinessWait(table.timings, 0, barrier=barrier)
         geometry = table.geometry
@@ -128,14 +147,14 @@ class PreparedPLELookup:
             prime_sizes=geometry.prime_sizes, table_offsets=geometry.table_offsets,
             multipliers=geometry.multipliers,
             invocation=ple_embedding.invocation_from_tensors(weight=self.weights,
-                weight_scale=self.scales.view(torch.float8_e4m3fn), weight_scale_2=table.scale,
+                weight_scale=self.scales, weight_scale_2=self.scale,
                 token_ids=metadata.token_ids, query_start_loc=metadata.query_start_loc,
                 committed_history=metadata.committed_history, num_seqs=metadata.num_seqs,
                 num_tokens=metadata.num_tokens, prime_sizes=geometry.prime_sizes,
                 table_offsets=geometry.table_offsets, multipliers=geometry.multipliers, out=output))
         declare(session, (self.plan.request(name=name, prepare_call=lambda state: PreparedCall(
-            run=lambda: state.run_lookup(self.weights, self.scales.view(torch.float8_e4m3fn),
-                table.scale, self.ids, metadata.num_tokens, output, token_count=tokens),
+            run=lambda: state.run_lookup(self.weights, self.scales, self.scale,
+                self.ids, metadata.num_tokens, output, token_count=tokens),
             owners=(table, self.requests))),))
 
     def functional(self, *, session):

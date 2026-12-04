@@ -15,7 +15,7 @@ pub use describe::InspectionOptions;
 pub mod address_space;
 mod device_memory;
 pub mod driver;
-mod engram;
+pub(crate) mod engram;
 #[cfg(test)]
 mod event_tests;
 mod format;
@@ -36,6 +36,7 @@ pub mod preparation;
 mod protection;
 mod protobuf;
 pub use protobuf::wire;
+pub use engram::scale_payload as engram_scale_payload;
 pub use preparation::{
     PREPARATION_MANIFEST_VERSION, compatible_for_combine, compatible_for_weight_reuse,
     from_legacy_rebuild_manifest, resolve_preparation, validate_preparation_manifest,

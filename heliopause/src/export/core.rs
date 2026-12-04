@@ -1416,6 +1416,13 @@ fn core_engram(
     };
     let mut tables = Vec::new();
     for (index, table) in engram.tables.iter().enumerate() {
+        // Plane presence follows the runtime geometry contract, so a published core declares a
+        // scale plane exactly when the catalog decoder expects one.
+        let scale_payload = helios_core::runtime_core::engram_scale_payload(
+            table.encoding,
+            table.embedding_width,
+            table.global_scale,
+        )?;
         let (weights, scales, shards) = if table.shards.is_empty() {
             let weights = payload_source(
                 payload,
@@ -1427,17 +1434,31 @@ fn core_engram(
                 &format!("engram-{index}-w.payload"),
                 cache.map(|root| (root, &mut *leases)),
             )?;
-            let scales = payload_source(
-                payload,
-                table
-                    .scales
-                    .as_ref()
-                    .ok_or_else(|| invalid("engram table lacks scales"))?,
-                staging,
-                &format!("engram-{index}-s.payload"),
-                cache.map(|root| (root, &mut *leases)),
-            )?;
-            for (plane, materialized) in [("weights", &weights), ("scales", &scales)] {
+            let scales = if scale_payload {
+                Some(payload_source(
+                    payload,
+                    table
+                        .scales
+                        .as_ref()
+                        .ok_or_else(|| invalid("engram table lacks scales"))?,
+                    staging,
+                    &format!("engram-{index}-s.payload"),
+                    cache.map(|root| (root, &mut *leases)),
+                )?)
+            } else {
+                if table.scales.as_ref().is_some_and(|span| span.nbytes != 0) {
+                    return Err(invalid(
+                        "per-tensor engram table declares a scale plane",
+                    ));
+                }
+                None
+            };
+            for (plane, materialized) in
+                [("weights", Some(&weights)), ("scales", scales.as_ref())]
+            {
+                let Some(materialized) = materialized else {
+                    continue;
+                };
                 installed.push(helios_core::core::export::PublishPayload {
                     role: pwire::PayloadRole::Weights,
                     relative: format!("weights/engram-{index}-{plane}.safetensors"),
@@ -1448,7 +1469,7 @@ fn core_engram(
             }
             (
                 Some(use_of(&weights.0, weights.1)),
-                Some(use_of(&scales.0, scales.1)),
+                scales.as_ref().map(|scales| use_of(&scales.0, scales.1)),
                 Vec::new(),
             )
         } else {
@@ -1476,17 +1497,31 @@ fn core_engram(
                     &format!("engram-{index}-shard-{position}-w.payload"),
                     cache.map(|root| (root, &mut *leases)),
                 )?;
-                let scales = payload_source(
-                    payload,
-                    shard
-                        .scales
-                        .as_ref()
-                        .ok_or_else(|| invalid("engram shard lacks scales"))?,
-                    staging,
-                    &format!("engram-{index}-shard-{position}-s.payload"),
-                    cache.map(|root| (root, &mut *leases)),
-                )?;
-                for (plane, materialized) in [("weights", &weights), ("scales", &scales)] {
+                let scales = if scale_payload {
+                    Some(payload_source(
+                        payload,
+                        shard
+                            .scales
+                            .as_ref()
+                            .ok_or_else(|| invalid("engram shard lacks scales"))?,
+                        staging,
+                        &format!("engram-{index}-shard-{position}-s.payload"),
+                        cache.map(|root| (root, &mut *leases)),
+                    )?)
+                } else {
+                    if shard.scales.as_ref().is_some_and(|span| span.nbytes != 0) {
+                        return Err(invalid(
+                            "per-tensor engram table declares a scale plane",
+                        ));
+                    }
+                    None
+                };
+                for (plane, materialized) in
+                    [("weights", Some(&weights)), ("scales", scales.as_ref())]
+                {
+                    let Some(materialized) = materialized else {
+                        continue;
+                    };
                     installed.push(helios_core::core::export::PublishPayload {
                         role: pwire::PayloadRole::Weights,
                         relative: format!(
@@ -1502,7 +1537,7 @@ fn core_engram(
                     first_row: shard.first_row,
                     rows: shard.rows,
                     weights: Some(use_of(&weights.0, weights.1)),
-                    scales: Some(use_of(&scales.0, scales.1)),
+                    scales: scales.as_ref().map(|scales| use_of(&scales.0, scales.1)),
                 });
             }
             (None, None, shards)
@@ -4289,6 +4324,187 @@ mod payload_export_tests {
             read_use(partitioned.shards[1].scales.as_ref().unwrap()),
             shard1_scales
         );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn core_engram_publishes_no_scale_plane_for_per_tensor_tables() {
+        use helios_core::core::schema::wire as pwire;
+        let base = std::env::temp_dir().join(format!(
+            "flare-engram-per-tensor-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("sources")).unwrap();
+        let sources = base.join("sources");
+        let shared_weights = vec![0x11; 128];
+        let shard0_weights = vec![0x33; 128];
+        let shard1_weights = vec![0x55; 128];
+        for (name, bytes) in [
+            ("shared-w.bin", &shared_weights),
+            ("shard0-w.bin", &shard0_weights),
+            ("shard1-w.bin", &shard1_weights),
+        ] {
+            fs::write(sources.join(name), bytes).unwrap();
+        }
+        let hash = || wire::EngramHash {
+            method: wire::engram_hash::Method::XorModulo as i32,
+            orders: vec![],
+            multipliers: vec![],
+            primes: vec![],
+            offsets: vec![],
+        };
+        let span = |offset: u64, nbytes: u64| wire::Span {
+            offset,
+            nbytes,
+            filename: String::new(),
+        };
+        let mut rank = staged_rank_seeded(&sources, 0x77);
+        rank.index.engram = Some(wire::Engram {
+            token_map: vec![1, 2],
+            pad_token_id: 0,
+            compressed_vocabulary: 4,
+            tables: vec![
+                wire::EngramTable {
+                    layer: 1,
+                    rows: 1,
+                    embedding_width: 128,
+                    scale_block: 0,
+                    weights: Some(span(12288, shared_weights.len() as u64)),
+                    scales: None,
+                    hash: Some(hash()),
+                    weight_buffer: "shared_weights".into(),
+                    scale_buffer: String::new(),
+                    hash_buffer: "shared_hashes".into(),
+                    ready_event: "shared_ready".into(),
+                    encoding: wire::engram_table::Encoding::Fp8E4m3PerTensor as i32,
+                    request_buffer: "shared_requests".into(),
+                    prefetch_buffer: String::new(),
+                    global_scale: 1.0,
+                    shards: vec![],
+                },
+                wire::EngramTable {
+                    layer: 2,
+                    rows: 2,
+                    embedding_width: 128,
+                    scale_block: 0,
+                    weights: None,
+                    scales: None,
+                    hash: Some(hash()),
+                    weight_buffer: "partitioned_weights".into(),
+                    scale_buffer: String::new(),
+                    hash_buffer: "partitioned_hashes".into(),
+                    ready_event: "partitioned_ready".into(),
+                    encoding: wire::engram_table::Encoding::Fp8E4m3PerTensor as i32,
+                    request_buffer: "partitioned_requests".into(),
+                    prefetch_buffer: String::new(),
+                    global_scale: 1.0,
+                    shards: vec![
+                        wire::EngramTableShard {
+                            rank: 0,
+                            first_row: 0,
+                            rows: 1,
+                            weights: Some(span(12416, shard0_weights.len() as u64)),
+                            scales: None,
+                        },
+                        wire::EngramTableShard {
+                            rank: 1,
+                            first_row: 1,
+                            rows: 1,
+                            weights: Some(span(12544, shard1_weights.len() as u64)),
+                            scales: None,
+                        },
+                    ],
+                },
+            ],
+        });
+        for (offset, name, nbytes) in [
+            (12288, "shared-w.bin", shared_weights.len()),
+            (12416, "shard0-w.bin", shard0_weights.len()),
+            (12544, "shard1-w.bin", shard1_weights.len()),
+        ] {
+            rank.payload.push(FilePart {
+                offset,
+                source: FileSource {
+                    path: sources.join(name),
+                    offset: 0,
+                    nbytes: nbytes as u64,
+                },
+            });
+        }
+        let assembly = base.join("assembly");
+        fs::create_dir(&assembly).unwrap();
+        let mut installed = Vec::new();
+        let mut leases = BTreeMap::new();
+        let published = core_engram(
+            rank.index.engram.as_ref().unwrap(),
+            &rank.payload,
+            &assembly,
+            "gb202-tp2",
+            &mut installed,
+            None,
+            &mut leases,
+        )
+        .unwrap();
+        // Weight payloads are the only planes the encoding declares.
+        assert_eq!(installed.len(), 3);
+        assert_eq!(fs::read_dir(&assembly).unwrap().count(), 0);
+        for payload in &installed {
+            assert_eq!(payload.source.digest().unwrap(), payload.id);
+        }
+        assert_eq!(published.tables.len(), 2);
+        assert!(published.tables[0].scales.is_none());
+        assert!(published.tables[0].weights.is_some());
+        assert!(published.tables[1].weights.is_none() && published.tables[1].scales.is_none());
+        assert!(
+            published.tables[1]
+                .shards
+                .iter()
+                .all(|shard| shard.scales.is_none() && shard.weights.is_some())
+        );
+
+        let output = base.join("core");
+        let mut second = rank.clone();
+        second.index.engram = None;
+        publish_payload(
+            &output,
+            &[rank.clone(), second],
+            vec![],
+            None,
+            &publisher(),
+            None,
+            false,
+            "directory",
+        )
+        .unwrap();
+        let metadata = Metadata::open(&output).unwrap();
+        let envelope = helios_core::core::protection::envelope(&metadata.envelope).unwrap();
+        let deployment = pwire::DeploymentBody::decode(envelope.deployments[0].body.as_slice())
+            .unwrap();
+        let engram = deployment.engram.unwrap();
+        assert_eq!(engram.tables.len(), 2);
+        assert!(engram.tables[0].scales.is_none());
+        assert!(
+            engram.tables[1]
+                .shards
+                .iter()
+                .all(|shard| shard.scales.is_none())
+        );
+
+        // A per-tensor table that declares scale bytes contradicts its encoding.
+        let mut declared = rank;
+        declared.index.engram.as_mut().unwrap().tables[0].scales = Some(span(12288, 128));
+        let error = core_engram(
+            declared.index.engram.as_ref().unwrap(),
+            &declared.payload,
+            &assembly,
+            "gb202-tp2",
+            &mut Vec::new(),
+            None,
+            &mut BTreeMap::new(),
+        )
+        .expect_err("per-tensor tables declare no scale plane");
+        assert!(error.to_string().contains("scale plane"), "{error}");
         let _ = fs::remove_dir_all(&base);
     }
 

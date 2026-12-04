@@ -254,9 +254,19 @@ message Engram {
 }
 
 message EngramTable {
-  enum Encoding { UNSPECIFIED = 0; FP8_E4M3_E8M0 = 1; NVFP4_E4M3_GLOBAL = 2; }
+  // Row storage format. FP8_E4M3_E8M0 keeps an E8M0 exponent byte per scale block,
+  // NVFP4_E4M3_GLOBAL packs group-16 rows with an FP8 E4M3 scale per block and one
+  // table-wide scale, and FP8_E4M3_PER_TENSOR stores one E4M3 byte per column with a
+  // single table-wide scale in `global_scale` and no scale plane.
+  enum Encoding {
+    UNSPECIFIED = 0;
+    FP8_E4M3_E8M0 = 1;
+    NVFP4_E4M3_GLOBAL = 2;
+    FP8_E4M3_PER_TENSOR = 3;
+  }
   uint32 layer = 1;
   uint64 rows = 2;
+  // Columns per table row, which fixes the payload row width of the encoding.
   uint32 embedding_width = 3;
   uint32 scale_block = 4;
   // Row-major planes held by payload slices.

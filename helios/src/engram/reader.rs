@@ -58,6 +58,14 @@ pub(crate) struct Plane {
 }
 
 impl Plane {
+    /// A plane that declares neither a row width nor a payload is absent, as the scale plane
+    /// of a table whose single scale is prepared outside the table bytes. Row gathering and
+    /// row-count checks divide by the row width, so a plane holding bytes without a width is
+    /// rejected by the catalog decoder instead of reaching this predicate.
+    pub(crate) fn is_absent(self) -> bool {
+        self.row_bytes == 0 && self.nbytes == 0
+    }
+
     pub(crate) fn resident_bytes(self) -> Result<usize> {
         ((self.offset % BLOCK as u64) as usize)
             .checked_add(self.nbytes)
@@ -230,6 +238,10 @@ fn seal_resident(file: &File) -> Result<()> {
 
 impl Resident {
     pub(super) fn load(file: &File, plane: Plane) -> Result<Self> {
+        if plane.nbytes == 0 {
+            // Nothing to read: an absent plane still owns its sealed, zero-filled mapping.
+            return Self::initialize(plane, |_, _, _| Ok(()));
+        }
         Self::initialize(plane, |address, extent, required| {
             let skip = (plane.offset % BLOCK as u64) as usize;
             let offset = plane.offset - skip as u64;
@@ -747,6 +759,9 @@ impl DiskReader {
         self.fragments.clear();
         let mut base = 0;
         for (ordinal, plane) in planes.iter().enumerate() {
+            if plane.is_absent() {
+                continue;
+            }
             if ordinal == 1 {
                 if let Some(scales) = &self.resident_scales {
                     gather_resident(scales, plane.row_bytes, ids, &mut output[base..]);
@@ -1248,7 +1263,7 @@ impl Reader {
             ])
         } else {
             let mut disk = DiskReader::from_files(files, stats.clone(), workers)?;
-            if resident_scales {
+            if resident_scales && !planes[1].is_absent() {
                 disk.resident_scales = Some(Resident::load(&files[planes[1].file], planes[1])?);
                 stats.resident_scale_bytes.fetch_add(planes[1].resident_bytes()? as u64, Ordering::Relaxed);
             }
@@ -1277,6 +1292,9 @@ impl Reader {
             return Err("Engram staging size differs from row count".into());
         }
         for plane in planes {
+            if plane.is_absent() {
+                continue;
+            }
             if ids
                 .iter()
                 .any(|id| *id < -1 || (*id >= 0 && *id as usize >= plane.nbytes / plane.row_bytes))
@@ -1291,6 +1309,9 @@ impl Reader {
             Data::Ram(data) => {
                 let mut base = 0;
                 for (plane, data) in planes.iter().zip(data) {
+                    if plane.is_absent() {
+                        continue;
+                    }
                     gather_resident(data, plane.row_bytes, ids, &mut output[base..]);
                     base += ids.len() * plane.row_bytes;
                 }

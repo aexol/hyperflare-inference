@@ -342,11 +342,25 @@ fn validate_engram(engram: &wire::Engram, ranks: u32, catalog: &Catalog) -> Resu
         }) {
             return Err(invalid("engram table has no encoding"));
         }
+        // An encoding that keeps its single scale outside the payload omits the scale plane.
+        // A geometry this schema cannot derive stays rejected by the runtime catalog decoder.
+        let scale_payload = crate::runtime_core::engram_scale_payload(
+            table.encoding,
+            table.embedding_width,
+            table.global_scale,
+        )
+        .unwrap_or(true);
         if table.rows == 0 || table.embedding_width == 0 {
             return Err(invalid("engram table has no rows or width"));
         }
         bounded_name(&table.weight_buffer, 64, "engram weight buffer")?;
-        bounded_name(&table.scale_buffer, 64, "engram scale buffer")?;
+        // A table whose encoding stores no scale bytes binds no scale buffer, which the runtime
+        // catalog decoder requires to be empty for those encodings.
+        if scale_payload {
+            bounded_name(&table.scale_buffer, 64, "engram scale buffer")?;
+        } else if !table.scale_buffer.is_empty() {
+            return Err(invalid("per-tensor engram table declares a scale buffer"));
+        }
         if !table.prefetch_buffer.is_empty() {
             if table.request_buffer.is_empty() {
                 return Err(invalid(
@@ -384,10 +398,11 @@ fn validate_engram(engram: &wire::Engram, ranks: u32, catalog: &Catalog) -> Resu
         }
         if table.shards.is_empty() {
             for (plane, label) in [(&table.weights, "weights"), (&table.scales, "scales")] {
-                let plane = plane
-                    .as_ref()
-                    .ok_or_else(|| invalid(format!("engram table has no {label} plane")))?;
-                catalog.check_use(plane, &roles)?;
+                match plane.as_ref() {
+                    Some(plane) => catalog.check_use(plane, &roles)?,
+                    None if label == "scales" && !scale_payload => {}
+                    None => return Err(invalid(format!("engram table has no {label} plane"))),
+                }
             }
         } else {
             if table.weights.is_some() || table.scales.is_some() {
@@ -409,10 +424,15 @@ fn validate_engram(engram: &wire::Engram, ranks: u32, catalog: &Catalog) -> Resu
                     return Err(invalid("engram partition exceeds table rows"));
                 }
                 for (plane, label) in [(&shard.weights, "weights"), (&shard.scales, "scales")] {
-                    let plane = plane
-                        .as_ref()
-                        .ok_or_else(|| invalid(format!("engram partition has no {label} plane")))?;
-                    catalog.check_use(plane, &roles)?;
+                    match plane.as_ref() {
+                        Some(plane) => catalog.check_use(plane, &roles)?,
+                        None if label == "scales" && !scale_payload => {}
+                        None => {
+                            return Err(invalid(format!(
+                                "engram partition has no {label} plane"
+                            )));
+                        }
+                    }
                 }
             }
         }
