@@ -51,7 +51,11 @@ ROOT=""
 TOKEN_FILE=""
 PATCH_SOURCE=""
 MIN_FREE_GIB=1300
+# Free space a 1200 GB volume reports, and the point below which the download plus
+# the staging copy and the packaged core are expected to exhaust the volume.
+EXHAUSTION_GIB=1117
 CHECK_ONLY=0
+ALLOW_DEV_SIGNING=0
 GATE_FAILURES=0
 LOG_FILE=""
 ENGINE=""
@@ -86,6 +90,11 @@ Options:
                      the fallback when that copy is absent)
   --min-free-gib N   free space ROOT must have before the checkpoint download
                      (default: 1300)
+  --allow-dev-signing
+                     sign the exported core with this host's development
+                     identity instead of the [publishing] identity in the
+                     configuration. Such a core loads only where that
+                     development identity's publisher profile exists.
   --check-only       validate prerequisites and print the plan; change nothing
   -h, --help         this text
 
@@ -93,6 +102,11 @@ Detached run, with the log as the only channel:
 
   nohup bash scripts/export-deepseek-1214.sh >/dev/null 2>&1 &
   tail -f /workspace/prep/prep.log
+
+Stopping a detached run means killing the ignition process tree, for example
+'pkill -f "ignition export"'. A TERM or INT sent to this script is deferred until
+the ignition child it waits on exits, because bash runs a trap only after the
+foreground command completes.
 
 The run stops after the export. Converting the cache entry to the packed form,
 publishing it, and serving it are operator steps (runbook-glm53flash-tp4.md
@@ -196,6 +210,10 @@ parse_args() {
                 ;;
             --check-only)
                 CHECK_ONLY=1
+                shift
+                ;;
+            --allow-dev-signing)
+                ALLOW_DEV_SIGNING=1
                 shift
                 ;;
             --patch)
@@ -441,7 +459,9 @@ check_nvcc() {
 
 # The volume must hold the checkpoint (475.2 GiB stored), the prepared weight
 # payload and the Engram tables (285.5 GiB device total plus 188.8 GiB of tables),
-# and the staging copy the export assembles, so the run gates on 1300 GiB by default.
+# and the staging copy the export assembles, so the run gates on 1300 GiB by
+# default. A 1200 GB volume reports 1117 GiB, which those steps exceed: an earlier
+# 475.2 GiB preparation peaked near 2.25 times its download.
 check_space() {
     local available
     available="$(free_gib "$ROOT")"
@@ -450,8 +470,12 @@ check_space() {
         return 0
     fi
     if [ "$available" -lt "$MIN_FREE_GIB" ]; then
-        gate_fail "$ROOT has ${available} GiB free and the run needs at least ${MIN_FREE_GIB} GiB: the checkpoint alone is 475.2 GiB stored and the prepared core adds the Engram tables. Rent a larger data volume, or pass --min-free-gib if you accept the risk."
+        gate_fail "$ROOT has ${available} GiB free and this script requires ${MIN_FREE_GIB} GiB. The checkpoint is 475.2 GiB stored, and core assembly adds a staging copy of the assembled weights and a core carrying 188.8 GiB of Engram tables, so peak use reaches about 2.25 times the download: rent a data volume of about 2000 GB."
         return 0
+    fi
+    if [ "$available" -lt "$EXHAUSTION_GIB" ]; then
+        log "WARNING: ${available} GiB free on $ROOT is below the ${EXHAUSTION_GIB} GiB that the download and core assembly need together, so this run is likely to exhaust the volume while assembling the core."
+        log "WARNING: the 475.2 GiB checkpoint download, a staging copy of the assembled weights, and a core carrying 188.8 GiB of Engram tables reached about 2.25 times the download on the earlier 475.2 GiB preparation."
     fi
     gate_ok "${available} GiB free on $ROOT (minimum ${MIN_FREE_GIB} GiB)"
 }
@@ -465,10 +489,14 @@ raise_open_files() {
         return 0
     fi
     if [ "$CHECK_ONLY" -eq 1 ]; then
-        if [ "$soft" -lt "$OPEN_FILES" ]; then
+        if [ "$soft" != "unlimited" ] && [ "$soft" -lt "$OPEN_FILES" ]; then
             log "check-only: the soft open-file limit is $soft; the run would raise it to $OPEN_FILES"
         fi
         gate_ok "open-file soft limit $soft, hard limit $hard"
+        return 0
+    fi
+    if [ "$soft" = "unlimited" ]; then
+        gate_ok "the soft open-file limit is unlimited, which already exceeds $OPEN_FILES"
         return 0
     fi
     ulimit -Sn "$OPEN_FILES" || {
@@ -494,13 +522,17 @@ phase_tools() {
     ensure_rust
 }
 
+# The Rust build needs more than a compiler: cargo builds helios with runtime-core,
+# whose build.rs runs prost_build and therefore needs a protoc binary, and
+# openssl-sys needs pkg-config plus the OpenSSL headers. A CUDA devel image ships
+# git, curl, and cc without them.
 ensure_packages() {
     local missing=() tool
-    for tool in git curl cc; do
+    for tool in git curl cc protoc pkg-config; do
         command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
     done
     if [ "${#missing[@]}" -eq 0 ]; then
-        gate_ok "build tools present: git, curl, cc"
+        gate_ok "build tools present: git, curl, cc, protoc, pkg-config"
         return 0
     fi
     log "missing build tools: ${missing[*]}"
@@ -733,8 +765,59 @@ ignition_from_checkout() {
     esac
 }
 
+# heliopause records the SHA-256 of the helios and heliopause sources it was built
+# from (heliopause/build.rs), and export_source_identity recomputes the same digest
+# from a source tree. Equal digests mean the extension in $VENV was built from this
+# checkout. One built from another revision imports without complaint and fails
+# only during the export, after the download, so the digests are compared here.
+heliopause_from_checkout() {
+    local report
+    if ! report="$("$VENV/bin/python" - "$ENGINE" <<'PY' 2>&1
+import sys
+
+import flare_heliopause
+
+engine = sys.argv[1]
+missing = [
+    name
+    for name in ("build_source_identity", "export_source_identity")
+    if not hasattr(flare_heliopause, name)
+]
+if missing:
+    raise SystemExit(
+        "flare_heliopause has no " + ", ".join(missing) + ": the built extension "
+        "does not match the checkout, so the io_uring fallback may be absent"
+    )
+built = flare_heliopause.build_source_identity()
+for crate, path in (
+    ("heliopause", engine + "/heliopause/src"),
+    ("helios", engine + "/helios/src"),
+):
+    current = flare_heliopause.export_source_identity([path])
+    if built.get(crate) != current:
+        raise SystemExit(
+            "flare_heliopause was built from " + crate + " sources with sha256 "
+            + str(built.get(crate)) + " and " + path + " hashes to " + current
+            + ": the built extension does not match the checkout, so the io_uring "
+            "fallback may be absent"
+        )
+print(
+    "flare_heliopause built from helios " + built["helios"] + " and heliopause " + built["heliopause"]
+)
+PY
+)"; then
+        log "$report"
+        return 1
+    fi
+    log "$report"
+    return 0
+}
+
 # Phase 8. heliopause is the extension the export calls into, so it is rebuilt from
-# the checkout; the sync installed the git branch's copy of both packages.
+# the checkout; the sync installed the git branch's copy of both packages. The
+# sentinel records the commit, and the skip also requires the build identity to
+# match the checkout, because an extension built from a stale source tree cannot be
+# told apart from a current one by importing it.
 install_editables() {
     banner "8" "engine packages from the checkout"
     if [ "$CHECK_ONLY" -eq 1 ]; then
@@ -743,12 +826,13 @@ install_editables() {
     fi
     local head
     head="$(git -C "$ENGINE" rev-parse HEAD)"
-    if [ "$(recorded editables)" = "$head" ] && ignition_from_checkout; then
+    if [ "$(recorded editables)" = "$head" ] && ignition_from_checkout && heliopause_from_checkout; then
         log "the editable ignition and the heliopause build already come from $head"
     else
         run_logged uv pip install --python "$VENV/bin/python" --no-deps -e "$ENGINE"
         run_logged uv pip install --python "$VENV/bin/python" --no-deps "$ENGINE/heliopause"
         record editables "$head"
+        heliopause_from_checkout || die "the heliopause extension installed into $VENV was built from sources other than $ENGINE, so the export would run without the io_uring fallback this branch adds and fail with EPERM where the container refuses ring setup. The digest comparison is above. Re-run this script; if it persists, install the checkout by hand with 'uv pip install --python $VENV/bin/python --no-deps $ENGINE/heliopause'."
     fi
     ignition_from_checkout || die "import ignition does not resolve into $ENGINE, so the export would run another revision's code. Re-run this script; if it persists, install the checkout by hand with 'uv pip install --python $VENV/bin/python --no-deps -e $ENGINE'."
     run_logged "$VENV/bin/python" -c 'import flare_heliopause; print("flare_heliopause:", flare_heliopause.__file__)'
@@ -766,7 +850,40 @@ compile_gate() {
         log "check-only: would build the b12x loader module and run 'cargo test --locked --release --manifest-path $ENGINE/heliopause/Cargo.toml --lib'"
         return 0
     fi
-    run_logged "$VENV/bin/python" -c 'from flashinfer.experimental.b12x.loader import _native; print("b12x loader module:", _native.load())'
+    # The engine imports b12x.loader (ignition/preparation/remote_weights.py), and
+    # flashinfer also exposes the same loader under its own namespace, so both names
+    # are tried and the one that resolves is logged.
+    if ! run_logged "$VENV/bin/python" -c '
+import importlib
+
+errors = []
+for name in ("b12x.loader", "flashinfer.experimental.b12x.loader"):
+    try:
+        loader = importlib.import_module(name)
+    except ImportError as error:
+        errors.append(name + ": " + repr(error))
+        continue
+    native = getattr(loader, "_native", None)
+    if native is None:
+        errors.append(name + ": the module has no _native")
+        continue
+    print(
+        "b12x loader module: "
+        + name
+        + " at "
+        + str(getattr(loader, "__file__", "unknown"))
+        + ": "
+        + str(native.load())
+    )
+    break
+else:
+    raise SystemExit(
+        "no b12x loader module imports, so the compiled checkpoint reader cannot be "
+        "verified: " + "; ".join(errors)
+    )
+'; then
+        die "neither b12x.loader nor flashinfer.experimental.b12x.loader imports from $VENV, so the patched b12x reader is unbuilt and the export would fail in the checkpoint reader. The import error is above, and no weight was downloaded."
+    fi
     local libdir
     libdir="$("$VENV/bin/python" -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR") or "")')"
     # This pyo3 crate links the interpreter it was built for, which is what
@@ -808,18 +925,55 @@ kernel_cache = "$ROOT/kernels"
 EOF
 }
 
-warn_signing_identity() {
-    # The commented example in the configuration this script writes is not a setting,
-    # so only an uncommented assignment counts.
-    if grep -qE '^[[:space:]]*\[publishing\]' "$CONFIG_FILE" &&
-        grep -qE '^[[:space:]]*signing_key[[:space:]]*=' "$CONFIG_FILE"; then
-        log "signing: [publishing] in $CONFIG_FILE names a signing key"
+# Print the value of KEY from the configuration's [publishing] section, and nothing
+# when that section or that key is absent. The commented example the script writes
+# into the configuration is not a setting, so only an uncommented assignment counts.
+signing_value() {
+    [ -f "$CONFIG_FILE" ] || return 0
+    awk -v pattern="^$1[[:space:]]*=" '
+        /^[[:space:]]*\[/ {
+            header = $0
+            gsub(/[][[:space:]]/, "", header)
+            in_publishing = (header == "publishing")
+            next
+        }
+        in_publishing {
+            line = $0
+            sub(/^[[:space:]]*/, "", line)
+            if (line !~ pattern) {
+                next
+            }
+            sub(pattern, "", line)
+            sub(/^[[:space:]]*/, "", line)
+            sub(/[[:space:]]*$/, "", line)
+            gsub(/^["\047]|["\047]$/, "", line)
+            print line
+        }
+    ' "$CONFIG_FILE" | tail -1
+}
+
+# A core signed by this host's development identity carries a publisher profile
+# that exists only here, so it loads nowhere else once the rental is destroyed. The
+# export therefore requires a configured [publishing] identity unless the operator
+# asks for a development-signed core with --allow-dev-signing. The signing key is
+# opened only to confirm it is a readable file; its contents are never logged.
+check_signing_identity() {
+    local signing_key namespace
+    if [ "$ALLOW_DEV_SIGNING" -eq 1 ]; then
+        gate_ok "signing: --allow-dev-signing, so the core is signed by this host's development identity and loads only where that identity exists"
         return 0
     fi
-    log "WARNING: $CONFIG_FILE has no [publishing] signing_key, so the export signs the core with a"
-    log "development identity that exists only on this host. Add the three [publishing] values"
-    log "(runbook-glm53flash-tp4.md section 6) and delete $(state_path exported) before the export if the"
-    log "core must load anywhere else."
+    signing_key="$(signing_value signing_key)"
+    namespace="$(signing_value namespace)"
+    if [ -z "$signing_key" ] || [ -z "$namespace" ]; then
+        gate_fail "$CONFIG_FILE has no uncommented [publishing] signing_key and namespace. A core signed by this host's development identity carries a publisher profile that exists only here, so it loads nowhere else once this host is destroyed. Add both values (runbook-glm53flash-tp4.md section 6), or pass --allow-dev-signing to export a core that loads only on this host."
+        return 0
+    fi
+    if [ ! -r "$signing_key" ]; then
+        gate_fail "$CONFIG_FILE names signing_key $signing_key, which is not a readable file. Place the key there or correct signing_key; this script neither creates nor writes a key."
+        return 0
+    fi
+    gate_ok "signing: [publishing] names signing_key $signing_key (readable) and namespace $namespace"
 }
 
 newest_core_entry() {
@@ -848,7 +1002,7 @@ run_export() {
         return 0
     fi
     write_config
-    warn_signing_identity
+    check_signing_identity
     check_space
     local existing
     existing="$(newest_core_entry)"
@@ -908,6 +1062,8 @@ print_plan() {
     log "sync:    (cd $RECIPES && uv sync)"
     log "patch:   (cd <site-packages> && git apply -p1 $PATCH_SOURCE)   [$PATCH_SHA256]"
     check_patch_source
+    log "signing: [publishing] signing_key and namespace are required in $CONFIG_FILE unless --allow-dev-signing is passed"
+    check_signing_identity
     log "editable: uv pip install --python $VENV/bin/python --no-deps -e $ENGINE"
     log "heliopause: uv pip install --python $VENV/bin/python --no-deps $ENGINE/heliopause"
     log "rust gate: cargo test --locked --release --manifest-path $ENGINE/heliopause/Cargo.toml --lib"
