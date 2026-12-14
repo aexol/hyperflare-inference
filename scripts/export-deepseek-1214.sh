@@ -20,6 +20,8 @@
 
 set -euo pipefail
 
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+readonly SCRIPT_DIR
 readonly ENGINE_URL="https://github.com/aexol/hyperflare-inference.git"
 readonly ENGINE_BRANCH="fix/io-uring-fallback"
 # The engine revision must carry the positioned-I/O fallback that `ignition export`
@@ -31,8 +33,11 @@ readonly RECIPES_REV="58c86ad"
 readonly MODEL_ALIAS="deepseek-v4.1-flash-1214"
 readonly CHECKPOINT_REPO="deepseek-ai/DeepSeek-V4.1-Flash-1214"
 # The b12x checkpoint reader's positioned-pread fallback, distributed as a patch
-# because it changes flashinfer sources inside the virtual environment.
+# because it changes flashinfer sources inside the virtual environment. The patch
+# ships with this branch at scripts/patches, so a clone carries it: the channel
+# that starts a rented host cannot upload a file.
 readonly PATCH_NAME="b12x-bounce-pread.patch"
+readonly PATCH_SHIPPED="$SCRIPT_DIR/patches/$PATCH_NAME"
 readonly PATCH_SHA256="1dd737533932f61e6330846e3437e9c6ce9fdf7183559d551090fb67ae9b5cb4"
 # Proof that the patch landed: the line that made ring readiness a result of ring
 # setup instead of an assumption.
@@ -76,7 +81,9 @@ holds is skipped, and a completed export is skipped as a whole.
 
 Options:
   --patch PATH       b12x checkpoint-reader patch
-                     (default: ROOT/artifacts/b12x-bounce-pread.patch)
+                     (default: the copy this branch ships next to this script
+                     at patches/b12x-bounce-pread.patch; ROOT/artifacts holds
+                     the fallback when that copy is absent)
   --min-free-gib N   free space ROOT must have before the checkpoint download
                      (default: 1300)
   --check-only       validate prerequisites and print the plan; change nothing
@@ -233,7 +240,11 @@ parse_args() {
     VENV="$RECIPES/.venv"
     CONFIG_FILE="$ROOT/flare-config.toml"
     if [ -z "$PATCH_SOURCE" ]; then
-        PATCH_SOURCE="$ROOT/artifacts/$PATCH_NAME"
+        if [ -f "$PATCH_SHIPPED" ]; then
+            PATCH_SOURCE="$PATCH_SHIPPED"
+        else
+            PATCH_SOURCE="$ROOT/artifacts/$PATCH_NAME"
+        fi
     fi
 }
 
@@ -678,7 +689,7 @@ patch_flashinfer() {
         log "the probe found io_uring permitted, so the b12x reader needs no patch on this host"
         return 0
     fi
-    [ -f "$PATCH_SOURCE" ] || die "the b12x patch is not at $PATCH_SOURCE. Copy $PATCH_NAME there (it is distributed through the private Hub repository aexol/flare-prep-assets as patch files) or pass --patch PATH. Nothing has been downloaded yet, so this costs no GPU time."
+    [ -f "$PATCH_SOURCE" ] || die "the b12x patch is not at $PATCH_SOURCE. Restore $PATCH_NAME under scripts/patches/ in this branch, or pass --patch PATH. Nothing has been downloaded yet, so this costs no GPU time."
     local digest site source
     digest="$(sha256_of "$PATCH_SOURCE")"
     if [ "$digest" != "$PATCH_SHA256" ]; then
@@ -874,12 +885,29 @@ run_export() {
     log "  serve:   flare run ORG/REPOSITORY@REVISION --gpus 0,1,2,3 (section 8)"
 }
 
+# The plan states whether the patch is present and unmodified: a missing or edited
+# patch stops phase 7, after the checkout and the sync, instead of before them.
+check_patch_source() {
+    local digest
+    if [ ! -f "$PATCH_SOURCE" ]; then
+        gate_fail "the b12x patch is not at $PATCH_SOURCE. Restore $PATCH_NAME under scripts/patches/ in this branch, or pass --patch PATH."
+        return 0
+    fi
+    digest="$(sha256_of "$PATCH_SOURCE")"
+    if [ "$digest" != "$PATCH_SHA256" ]; then
+        gate_fail "$PATCH_SOURCE has sha256 $digest and this script expects $PATCH_SHA256. Restore $PATCH_NAME from the branch instead of editing it."
+        return 0
+    fi
+    log "patch:   available at $PATCH_SOURCE, sha256 matches"
+}
+
 print_plan() {
     banner "PLAN" "commands this run would execute"
     log "engine:  git clone --branch $ENGINE_BRANCH --depth 1 $ENGINE_URL $ENGINE"
     log "recipes: git clone $RECIPES_URL $RECIPES && git -C $RECIPES checkout $RECIPES_REV"
     log "sync:    (cd $RECIPES && uv sync)"
     log "patch:   (cd <site-packages> && git apply -p1 $PATCH_SOURCE)   [$PATCH_SHA256]"
+    check_patch_source
     log "editable: uv pip install --python $VENV/bin/python --no-deps -e $ENGINE"
     log "heliopause: uv pip install --python $VENV/bin/python --no-deps $ENGINE/heliopause"
     log "rust gate: cargo test --locked --release --manifest-path $ENGINE/heliopause/Cargo.toml --lib"
