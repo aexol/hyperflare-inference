@@ -916,6 +916,8 @@ write_config() {
 #   signing_key = "/path/to/signing-key.pem"
 #   namespace = "aexol"
 #   official_source = "https://huggingface.co/<namespace>/<repository>"
+# The three [publishing] entries are one publisher identity, and the repository
+# in official_source sits under the namespace.
 # A core signed by the development identity is loadable only where that identity's
 # publisher profile exists, which a destroyed rental host does not leave behind.
 [paths]
@@ -957,23 +959,38 @@ signing_value() {
 # export therefore requires a configured [publishing] identity unless the operator
 # asks for a development-signed core with --allow-dev-signing. The signing key is
 # opened only to confirm it is a readable file; its contents are never logged.
+# The engine builds one publisher identity from signing_key, namespace, and
+# official_source, so the gate reads all three: a table naming only some of them
+# stops the export with a KeyError rather than signing with the keys it has, and
+# the publisher check requires official_source to sit under the same namespace.
 check_signing_identity() {
-    local signing_key namespace
+    local signing_key namespace official_source missing repository source_prefix
     if [ "$ALLOW_DEV_SIGNING" -eq 1 ]; then
         gate_ok "signing: --allow-dev-signing, so the core is signed by this host's development identity and loads only where that identity exists"
         return 0
     fi
     signing_key="$(signing_value signing_key)"
     namespace="$(signing_value namespace)"
-    if [ -z "$signing_key" ] || [ -z "$namespace" ]; then
-        gate_fail "$CONFIG_FILE has no uncommented [publishing] signing_key and namespace. A core signed by this host's development identity carries a publisher profile that exists only here, so it loads nowhere else once this host is destroyed. Add both values (runbook-glm53flash-tp4.md section 6), or pass --allow-dev-signing to export a core that loads only on this host."
+    official_source="$(signing_value official_source)"
+    missing=""
+    [ -n "$signing_key" ] || missing="signing_key"
+    [ -n "$namespace" ] || missing="${missing:+$missing, }namespace"
+    [ -n "$official_source" ] || missing="${missing:+$missing, }official_source"
+    if [ -n "$missing" ]; then
+        gate_fail "$CONFIG_FILE has no uncommented [publishing] $missing. The exporter builds one publisher identity from signing_key, namespace, and official_source, so a table naming only some of them aborts the export with a KeyError instead of signing with the keys it has. A core signed by this host's development identity carries a publisher profile that exists only here, so it loads nowhere else once this host is destroyed. Add all three values (runbook-glm53flash-tp4.md section 6), or pass --allow-dev-signing to export a core that loads only on this host."
         return 0
     fi
     if [ ! -r "$signing_key" ]; then
         gate_fail "$CONFIG_FILE names signing_key $signing_key, which is not a readable file. Place the key there or correct signing_key; this script neither creates nor writes a key."
         return 0
     fi
-    gate_ok "signing: [publishing] names signing_key $signing_key (readable) and namespace $namespace"
+    source_prefix="https://huggingface.co/$namespace/"
+    repository="${official_source#"$source_prefix"}"
+    if [ "$repository" = "$official_source" ] || [ -z "$repository" ]; then
+        gate_fail "$CONFIG_FILE names namespace $namespace with official_source $official_source. official_source must be https://huggingface.co/$namespace/<repository>: the publisher repository sits under the namespace it is signed with, and any other source fails the publisher check."
+        return 0
+    fi
+    gate_ok "signing: [publishing] names signing_key $signing_key (readable), namespace $namespace, and official_source $official_source"
 }
 
 newest_core_entry() {
@@ -1062,7 +1079,7 @@ print_plan() {
     log "sync:    (cd $RECIPES && uv sync)"
     log "patch:   (cd <site-packages> && git apply -p1 $PATCH_SOURCE)   [$PATCH_SHA256]"
     check_patch_source
-    log "signing: [publishing] signing_key and namespace are required in $CONFIG_FILE unless --allow-dev-signing is passed"
+    log "signing: [publishing] signing_key, namespace, and official_source are required in $CONFIG_FILE unless --allow-dev-signing is passed"
     check_signing_identity
     log "editable: uv pip install --python $VENV/bin/python --no-deps -e $ENGINE"
     log "heliopause: uv pip install --python $VENV/bin/python --no-deps $ENGINE/heliopause"
