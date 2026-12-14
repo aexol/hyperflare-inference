@@ -74,6 +74,8 @@ impl ServicePrice {
 }
 
 /// Values share one positive scaling factor across all candidates in a plan.
+/// `delivery` is a served-time fairness price (value per served millisecond);
+/// `reference_delivery_ms` is the expected excluded wait per served round `sigma_i`.
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct LaneValue {
     pub prefill_token: f64,
@@ -83,17 +85,59 @@ pub(super) struct LaneValue {
     pub age_price: f64,
     pub age_ms: f64,
     pub reference_delivery_ms: f64,
+    /// Scaled first-output waiting credit for a prompt competing against active decoders:
+    /// `unit * decode_age_price * (b_served * T_dec) * age_ms`.
+    pub first_output_value: f64,
 }
 
 impl LaneValue {
-    pub fn prefill(&self, consumed: usize, first_output: bool) -> f64 {
-        self.prefill_token * consumed as f64 + self.output_token * f64::from(first_output)
+    pub fn rescale(&mut self, factor: f64) {
+        self.prefill_token *= factor;
+        self.output_token *= factor;
+        self.delivery *= factor;
+        self.terminal *= factor;
+        self.age_price *= factor;
+        self.first_output_value *= factor;
+    }
+
+    pub fn prefill_within(&self, consumed: usize, initial_prefill: usize, first_output: bool) -> f64 {
+        let mut value =
+            self.prefill_token * consumed as f64 + self.output_token * f64::from(first_output);
+        if self.first_output_value > 0.0 && (consumed > 0 || first_output) {
+            let fraction = if first_output {
+                1.0
+            } else {
+                consumed as f64 / initial_prefill.max(consumed).max(1) as f64
+            };
+            value += self.first_output_value * fraction;
+        }
+        value
     }
 
     pub fn decode(&self, expected_output: f64, duration_ms: f64) -> f64 {
-        self.output_token * expected_output
-            + self.delivery
-            + self.age_price * self.reference_delivery_ms * (self.age_ms + duration_ms)
+        self.decode_within(expected_output, 0.0, duration_ms)
+    }
+
+    /// Decode value when the lane waits during `[0, preceding_ms]` and is served
+    /// during `[preceding_ms, horizon_ms]`.
+    pub fn decode_within(
+        &self,
+        expected_output: f64,
+        preceding_ms: f64,
+        horizon_ms: f64,
+    ) -> f64 {
+        debug_assert!(horizon_ms == 0.0 || preceding_ms <= horizon_ms);
+        let service_ms = (horizon_ms - preceding_ms).max(0.0);
+        let mut value = self.output_token * expected_output
+            + self.delivery * service_ms
+            + self.age_price * self.reference_delivery_ms * (self.age_ms + horizon_ms);
+        if service_ms > 0.0 {
+            // Only excluded lanes pay waiting age; serving removes waiting during service_ms.
+            value += self.age_price
+                * service_ms
+                * (self.age_ms + (horizon_ms + preceding_ms) / 2.0);
+        }
+        value
     }
 
     pub fn finish(&self, completion_ms: f64, horizon_ms: f64) -> f64 {
@@ -101,10 +145,8 @@ impl LaneValue {
         let mut value = self.terminal
             + self.age_price * self.reference_delivery_ms * (self.age_ms + horizon_ms);
         if horizon_ms > 0.0 {
-            // A terminal delivery stops its age clock before the sequence ends.
-            value += self.age_price
-                * (horizon_ms - completion_ms)
-                * (self.age_ms + (horizon_ms + completion_ms) / 2.0);
+            // A selected terminal row is being retired and then absent, so it is never excluded.
+            value += self.age_price * horizon_ms * (self.age_ms + horizon_ms / 2.0);
         }
         value
     }
@@ -113,7 +155,7 @@ impl LaneValue {
 /// Expected net value per time, up to terms common to every candidate.
 /// Zero duration marks an optimistic exploration candidate, not a divisor.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct ValueRate {
+pub struct ValueRate {
     pub duration_ns: u64,
     pub score: f64,
 }
@@ -128,6 +170,23 @@ impl ValueRate {
             } else {
                 expected_value / duration_ms - decode_age_price * duration_ms / 2.0
             },
+        }
+    }
+
+    /// Rate of a measured launch that starts a longer sequence: the value and duration of the
+    /// whole sequence. Only the launch itself delays other lanes, because planning runs again
+    /// after it completes.
+    pub fn sequence(
+        duration_ns: u64,
+        sequence_ns: u64,
+        sequence_value: f64,
+        decode_age_price: f64,
+    ) -> Self {
+        debug_assert!(duration_ns != 0 && sequence_ns >= duration_ns);
+        Self {
+            duration_ns,
+            score: sequence_value / (sequence_ns as f64 / 1e6)
+                - decode_age_price * (duration_ns as f64 / 1e6) / 2.0,
         }
     }
 
@@ -332,18 +391,32 @@ mod tests {
             reference_delivery_ms: 27.0,
             ..Default::default()
         };
+        let excluded = LaneValue {
+            age_price: 0.4,
+            age_ms: 17.0,
+            reference_delivery_ms: 19.0,
+            ..Default::default()
+        };
         let total = 6.0;
-        for finish in [1.0, 3.0, 6.0] {
-            let value = terminal.finish(finish, total) + continuing.decode(8.0, total);
-            let selected = ValueRate::new(6_000_000, value, 0.5).score;
-            let mut reward = 256.0 + 6.0 + 8.0 * 64.0;
+        let total_age_price = terminal.age_price + continuing.age_price + excluded.age_price;
+        for finish in [0.0, 1.0, 3.0, 6.0] {
+            let value =
+                terminal.finish(finish, total) + continuing.decode_within(8.0, finish, total);
+            let selected = ValueRate::new(6_000_000, value, total_age_price).score;
+            let mut reward = 256.0 + 6.0 * (total - finish) + 8.0 * 64.0;
             let mut potential = 0.0;
-            let mut common = 0.0;
-            for (lane, until) in [(terminal, finish), (continuing, total)] {
-                reward -= lane.age_price * (lane.age_ms * until + until * until / 2.0);
-                potential += lane.age_price * lane.reference_delivery_ms * lane.age_ms;
-                common += lane.age_price * (lane.age_ms + lane.reference_delivery_ms);
-            }
+            // Selected terminal lane is never excluded; continuing lane waits only during [0, finish].
+            potential += terminal.age_price * terminal.reference_delivery_ms * terminal.age_ms;
+            reward -= continuing.age_price * (continuing.age_ms * finish + finish * finish / 2.0);
+            potential +=
+                continuing.age_price * continuing.reference_delivery_ms * continuing.age_ms;
+            // Excluded lane waits for the full horizon and advances its continuation age by total.
+            reward -= excluded.age_price * (excluded.age_ms * total + total * total / 2.0);
+            potential -= excluded.age_price * excluded.reference_delivery_ms * total;
+            let common: f64 = [terminal, continuing, excluded]
+                .into_iter()
+                .map(|lane| lane.age_price * (lane.age_ms + lane.reference_delivery_ms))
+                .sum();
             assert!((selected - (reward + potential) / total - common).abs() < 1e-12);
         }
     }
@@ -355,10 +428,22 @@ mod tests {
             output_token: 64.0,
             ..Default::default()
         };
-        assert_eq!(value.prefill(64, true), 128.0);
-        let small = ValueRate::new(3_000_000, value.prefill(64, true), 0.0);
-        let padded = ValueRate::new(66_000_000, value.prefill(64, true), 0.0);
+        assert_eq!(value.prefill_within(64, 64, true), 128.0);
+        let small = ValueRate::new(3_000_000, value.prefill_within(64, 64, true), 0.0);
+        let padded = ValueRate::new(66_000_000, value.prefill_within(64, 64, true), 0.0);
         assert!(small.compare(padded).is_gt());
+    }
+
+    #[test]
+    fn sequence_rate_spreads_the_value_over_the_whole_sequence() {
+        let alone = ValueRate::new(4_000_000, 96.0, 0.5);
+        let same = ValueRate::sequence(4_000_000, 4_000_000, 96.0, 0.5);
+        assert_eq!((alone.duration_ns, alone.score), (same.duration_ns, same.score));
+        let first = ValueRate::sequence(4_000_000, 12_000_000, 96.0, 0.5);
+        assert_eq!(
+            (first.duration_ns, first.score),
+            (4_000_000, 96.0 / 12.0 - 0.5 * 4.0 / 2.0)
+        );
     }
 
     #[test]

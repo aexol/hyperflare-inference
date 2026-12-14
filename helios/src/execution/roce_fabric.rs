@@ -10,6 +10,9 @@
 //! hosts are cabled differ between clusters and even between launches. Each rank discovers its
 //! active RoCEv2 devices, ranks exchange those endpoint lists at the rendezvous, and every rank
 //! plans the same routes from them: which local and remote device carries each rail to each peer.
+//! A host can restrict discovery to named devices (`Selection`), for example to keep collectives
+//! off a port cabled to a separate best-effort network. Its endpoint list then holds only those
+//! devices, so every rank plans over the same restricted lists without exchanging the selection.
 //!
 //! Routing follows b12x's `_routes.py`. On a switched fabric rail `h` pairs device `h` at both
 //! ends. Hosts cabled point to point (three Sparks in a ring) reach a neighbour only through
@@ -27,12 +30,16 @@
 //! rank's endpoints, including in ring and chain mode, so both ends of each link see the same
 //! breadths and choose the same devices.
 //!
-//! Each endpoint also records its PCIe link (PCI domain:bus:device): a Spark's ConnectX-7 exposes
-//! each port as two functions, one behind each of its two PCIe x4 links, and the functions behind
-//! one link share its bandwidth. Index pairing requires distinct links among every rank's rail
-//! devices, and per-peer pairing prefers rails on distinct links at both ends before it compares
-//! breadth, so two ranks that hold every subnet in common (a cabled pair that also shares a switch)
-//! still place one rail behind each link.
+//! Each endpoint also records its PCIe link (PCI domain:bus:device) and physical network port
+//! (`phys_switch_id:phys_port_name` from sysfs) when available. A Spark's ConnectX-7 exposes each
+//! physical QSFP port as two PCIe functions, one behind each of its two PCIe x4 links; functions
+//! behind one PCIe link share that link's bandwidth, and functions on one physical port share that
+//! port's wire rate. Index pairing requires distinct PCIe links and distinct physical ports among
+//! every rank's rail devices. Per-peer pairing prefers rails on distinct PCIe links at both ends
+//! before it compares LLDP adjacency and breadth, and among equally narrow links prefers rails on
+//! distinct physical ports at both ends before breaking ties by network and address. On a dual-rail
+//! switched fabric, each pair therefore places its two rails behind separate PCIe links and across
+//! separate physical ports rather than saturating one wire while leaving the second port idle.
 //!
 //! Subnet breadth cannot identify a cable between two ranks that hold every subnet in common, such
 //! as a two-rank group on a cabled pair of Sparks that also share a switch. Each endpoint therefore
@@ -66,8 +73,8 @@ fn failure(message: impl Into<String>) -> crate::Error {
 
 /// One RDMA device: its name, the address and prefix length when its GID is IPv4-mapped, the PCIe
 /// link it shares with sibling functions (PCI domain:bus:device) when known, its network device's
-/// MAC address when known, and the MAC addresses its LLDP neighbors advertise as port IDs (sorted,
-/// lowercase).
+/// MAC address when known, the MAC addresses its LLDP neighbors advertise as port IDs (sorted,
+/// lowercase), and its physical port identifier (`phys_switch_id:phys_port_name`) when known.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Endpoint {
     pub name: String,
@@ -75,6 +82,7 @@ pub struct Endpoint {
     pub link: Option<String>,
     pub mac: Option<String>,
     pub neighbors: Vec<String>,
+    pub port: Option<String>,
 }
 
 /// The PCI domain:bus:device of an RDMA function's `device` entry under `root/name`.
@@ -86,6 +94,17 @@ fn pcie_link(root: &Path, name: &str) -> Option<String> {
         && !function.is_empty()
         && function.bytes().all(|b| b.is_ascii_digit()))
     .then(|| base.to_owned())
+}
+
+/// `text` as a physical port identifier (`<phys_switch_id>:<phys_port_name>`), or None.
+fn physical_port(text: &str) -> Option<String> {
+    let text = text.trim();
+    let (switch_id, port_name) = text.split_once(':')?;
+    let valid = !switch_id.is_empty()
+        && !port_name.is_empty()
+        && !port_name.contains(':')
+        && !text.bytes().any(|b| b.is_ascii_whitespace());
+    valid.then(|| text.to_owned())
 }
 
 /// `text` as a lowercase MAC address (six colon-separated pairs of hex digits), or None.
@@ -202,10 +221,47 @@ pub fn ipv4_subnet_mask(prefix: u8) -> u32 {
     u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0)
 }
 
-/// This host's RoCE devices in name order, and the GID index and traffic class they use.
+/// A host's restriction of discovery to named RDMA devices, and the IP traffic class of the
+/// packets its queue pairs send. Device names and switch QoS are properties of each host and its
+/// fabric, so every host supplies its own selection rather than following another rank's.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Selection {
+    /// The devices this host may use. Empty selects every eligible device, as discovery does
+    /// without a selection.
+    pub devices: Vec<String>,
+    /// The IP traffic class byte (DSCP in the upper six bits, ECN in the lower two) of every queue
+    /// pair's packets. Zero sends best-effort traffic.
+    pub traffic_class: u8,
+}
+
+impl Selection {
+    /// Checks the device list alone, before any device is opened: at most `MAX_DEVICES` names,
+    /// each a nonempty bare device name, none twice. Discovery checks the rest against the host.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        let devices = &self.devices;
+        if devices.len() > MAX_DEVICES {
+            return Err(format!(
+                "names {} devices; a host opens at most {MAX_DEVICES}",
+                devices.len()
+            ));
+        }
+        for (index, name) in devices.iter().enumerate() {
+            if name.is_empty() || name.trim() != name || name.contains('/') {
+                return Err(format!("{name:?} is not an RDMA device name"));
+            }
+            if devices[..index].contains(name) {
+                return Err(format!("names {name} twice"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// This host's RoCE devices in name order, and the per-device RoCEv2 GID indices and traffic class
+/// they use.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fabric {
-    pub gid_index: u32,
+    pub gid_indices: Vec<u32>,
     pub traffic_class: u32,
     pub endpoints: Vec<Endpoint>,
 }
@@ -221,17 +277,61 @@ pub enum Shape {
     /// Experimental chain in rank order: a ring with no link between rank 0 and the last rank, so
     /// the ends have one neighbor and the proxy forwards along the chain.
     Chain,
+    /// Experimental hardware-hairpin ring in rank order: hosts are cabled as a physical ring,
+    /// intermediate ConnectX-7 NICs forward non-neighbor RoCEv2 packets in hardware (`skip_sw`
+    /// `in_hw`), and every rank opens direct queue pairs to every peer without CPU proxy relaying.
+    HairpinRing,
+    /// Experimental hardware-hairpin chain in rank order: hosts are cabled as an open physical
+    /// chain (`0 - 1 - ... - (N-1)` with no closing link between rank 0 and rank `N-1`),
+    /// intermediate ConnectX-7 NICs forward non-neighbor RoCEv2 packets in hardware (`skip_sw`
+    /// `in_hw`), and every rank opens direct queue pairs to every peer without CPU proxy relaying.
+    HairpinChain,
 }
 
 impl Shape {
-    /// The shape two command-line flags select; the chain flag wins because it implies relaying.
-    pub fn from_flags(ring: bool, chain: bool) -> Self {
+    /// The shape three command-line flags select; mutually exclusive topology flags (`ring`,
+    /// `chain`) and the `--roce-proxy` modifier are checked by the CLI. Both `--roce-ring` and
+    /// `--roce-chain` default to hardware hairpin (`HairpinRing` / `HairpinChain`); `proxy`
+    /// selects the host CPU proxy relay (`Ring` / `Chain`).
+    pub fn from_flags(ring: bool, chain: bool, proxy: bool) -> Self {
         if chain {
-            Shape::Chain
+            if proxy {
+                Shape::Chain
+            } else {
+                Shape::HairpinChain
+            }
         } else if ring {
-            Shape::Ring
+            if proxy {
+                Shape::Ring
+            } else {
+                Shape::HairpinRing
+            }
         } else {
             Shape::Mesh
+        }
+    }
+
+    /// The shape recorded by persisted booleans (`ring`, `chain`, `hairpin`) such as Orbit
+    /// grants/specs or distribution topologies. Rejects contradictory combinations (`ring && chain`,
+    /// or `hairpin && !ring && !chain`).
+    pub fn from_persisted(ring: bool, chain: bool, hairpin: bool) -> Result<Self> {
+        if ring && chain {
+            return Err(failure("RoCE topology selects both ring and chain"));
+        }
+        if hairpin && !ring && !chain {
+            return Err(failure("RoCE hardware hairpin requires ring or chain"));
+        }
+        Ok(Self::from_flags(ring, chain, !hairpin))
+    }
+
+    /// The command-line flags that round-trip through [`Shape::from_flags`].
+    pub fn flags(self) -> &'static [&'static str] {
+        match self {
+            Shape::Mesh => &[],
+            Shape::HairpinRing => &["--roce-ring"],
+            Shape::Ring => &["--roce-ring", "--roce-proxy"],
+            Shape::HairpinChain => &["--roce-chain"],
+            Shape::Chain => &["--roce-chain", "--roce-proxy"],
         }
     }
 
@@ -240,18 +340,55 @@ impl Shape {
             Shape::Mesh => "mesh",
             Shape::Ring => "ring",
             Shape::Chain => "chain",
+            Shape::HairpinRing => "hairpin-ring",
+            Shape::HairpinChain => "hairpin-chain",
         }
+    }
+
+    /// Whether this shape routes multi-hop peers through intermediate NIC hardware hairpinning.
+    pub fn is_hairpin(self) -> bool {
+        matches!(self, Shape::HairpinRing | Shape::HairpinChain)
     }
 
     /// Whether the native proxy relays writes between ranks that hold no direct link.
     pub fn relays(self) -> bool {
-        self != Shape::Mesh
+        matches!(self, Shape::Ring | Shape::Chain)
     }
 
-    /// Whether `rank` holds a direct link to `peer` among `world` ranks; a rank never links to itself.
+    /// Validate that `world` ranks can serve under this RoCE shape.
+    pub fn validate_serving_world(self, world: usize) -> Result<()> {
+        if self == Shape::Mesh {
+            return Ok(());
+        }
+        if !(2..=16).contains(&world) {
+            return Err(failure("experimental RoCE ring requires 2..16 ranks"));
+        }
+        if self.is_hairpin() && world > 4 {
+            return Err(failure(
+                "hardware-hairpin RoCE ring/chain supports at most 4 ranks; use --roce-proxy for 5..16 ranks",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate that a core's captured RoCE collectives can replay under this shape.
+    /// Closed-ring 1-hop kernels (`KIND_RING2_STEP1/2`, `KIND_RING_RS/AG/RSAG`) require
+    /// `Shape::Ring` (`ring.is_some() && !ring_open` in `helios::execution::roce_proxy`).
+    pub fn validate_serving_collectives(self, requires_closed_ring_proxy: bool) -> Result<()> {
+        if requires_closed_ring_proxy && self != Shape::Ring {
+            return Err(failure(format!(
+                "core contains closed-ring 1-hop RoCE collective kernels that cannot replay with {}; relaunch with --roce-ring --roce-proxy",
+                self.name()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether `rank` holds a direct queue pair to `peer` among `world` ranks; a rank never links
+    /// to itself.
     pub fn linked(self, rank: usize, peer: usize, world: usize) -> bool {
         match self {
-            Shape::Mesh => peer != rank,
+            Shape::Mesh | Shape::HairpinRing | Shape::HairpinChain => peer != rank,
             Shape::Ring => {
                 peer != rank && (peer == (rank + 1) % world || peer == (rank + world - 1) % world)
             }
@@ -290,7 +427,7 @@ impl Links {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Topology {
     pub hcas: Vec<String>,
-    pub gid_index: u32,
+    pub gid_indices: Vec<u32>,
     pub traffic_class: u32,
     pub rails: usize,
     pub routes: Vec<Vec<(u32, u32)>>,
@@ -298,6 +435,10 @@ pub struct Topology {
     /// devices that are LLDP neighbors, or, with three or more ranks, a subnet held by fewer ranks
     /// than the world. It does not verify that the cable carries traffic.
     pub direct: Vec<bool>,
+    /// Per peer, whether traffic rides intermediate NIC hardware hairpin transit (as opposed to a
+    /// direct neighbor cable or an end-to-end switched subnet). Only true for non-neighbor peers
+    /// under `Shape::HairpinRing` or `Shape::HairpinChain` that lack a direct end-to-end route.
+    pub hairpin_transit: Vec<bool>,
     pub shape: Shape,
     pub links: Links,
 }
@@ -361,12 +502,16 @@ fn has_rocev2_ipv4_gid(device: &Path, index: u32) -> bool {
 }
 
 /// Discover the RoCE devices under `root` (normally /sys/class/infiniband): every device whose
-/// port 1 is active and holds a RoCEv2 GID at the chosen index. The index is 3 when every active
-/// device has a RoCEv2 IPv4 GID there, otherwise the lowest index at which one does. `prefix`
-/// gives a network device's prefix length for an address it holds, and `lldp` the LLDP neighbor
-/// MAC addresses of each listed network device (see `parse_lldp`).
+/// port 1 is active and holds a RoCEv2 IPv4 GID, restricted to `selection.devices` when it names
+/// any. A named device that does not exist, whose port 1 is not active, or that holds no RoCEv2
+/// IPv4 GID is an error naming it rather than a device silently left out. Each active device
+/// selects index 3 when it has a RoCEv2 IPv4 GID there, otherwise its own lowest index with a
+/// RoCEv2 IPv4 GID. The fabric carries `selection.traffic_class`. `prefix` gives a network
+/// device's prefix length for an address it holds, and `lldp` the LLDP neighbor MAC addresses of
+/// each listed network device (see `parse_lldp`).
 pub fn discover_in(
     root: &Path,
+    selection: &Selection,
     prefix: impl Fn(&str, Ipv4Addr) -> Option<u8>,
     lldp: impl Fn(&[String]) -> std::collections::BTreeMap<String, Vec<String>>,
 ) -> Result<Fabric> {
@@ -382,50 +527,77 @@ pub fn discover_in(
                 .ok()
                 .map(|entry| entry.file_name().to_string_lossy().into_owned())
         })
-        .filter(|name| port1_active(&root.join(name)).unwrap_or(false))
         .collect();
     names.sort();
     let roce_v2_ipv4 = |name: &str, index: u32| has_rocev2_ipv4_gid(&root.join(name), index);
-    let gid_index = if !names.is_empty()
-        && names
-            .iter()
-            .all(|name| roce_v2_ipv4(name, PREFERRED_GID_INDEX))
-    {
-        PREFERRED_GID_INDEX
-    } else {
-        (0..GID_TABLE)
-            .find(|&index| names.iter().any(|name| roce_v2_ipv4(name, index)))
-            .ok_or_else(|| failure("no active RDMA device has a RoCEv2 IPv4 GID"))?
+    let pick_gid_index = |name: &str| {
+        if roce_v2_ipv4(name, PREFERRED_GID_INDEX) {
+            Some(PREFERRED_GID_INDEX)
+        } else {
+            (0..GID_TABLE).find(|&index| roce_v2_ipv4(name, index))
+        }
     };
-    let devices: Vec<(&String, Option<String>)> = names
+    selection
+        .validate()
+        .map_err(|problem| failure(format!("the RoCE device selection {problem}")))?;
+    for name in &selection.devices {
+        let problem = if !names.contains(name) {
+            "is not an RDMA device on this host"
+        } else if !port1_active(&root.join(name)).unwrap_or(false) {
+            "has no active port 1"
+        } else if pick_gid_index(name).is_none() {
+            "has no RoCEv2 IPv4 GID"
+        } else {
+            continue;
+        };
+        return Err(failure(format!("selected RoCE device {name} {problem}")));
+    }
+    names.retain(|name| {
+        (selection.devices.is_empty() || selection.devices.contains(name))
+            && port1_active(&root.join(name)).unwrap_or(false)
+    });
+    let devices: Vec<(&String, u32, Option<String>)> = names
         .iter()
-        .filter(|name| roce_v2_ipv4(name, gid_index))
-        .take(MAX_DEVICES)
-        .map(|name| {
+        .filter_map(|name| {
+            let gid = pick_gid_index(name)?;
             let port = root.join(name).join("ports/1");
-            (
+            Some((
                 name,
-                read(&port.join(format!("gid_attrs/ndevs/{gid_index}"))),
-            )
+                gid,
+                read(&port.join(format!("gid_attrs/ndevs/{gid}"))),
+            ))
         })
+        .take(MAX_DEVICES)
         .collect();
-    let netdevs: Vec<String> = devices.iter().filter_map(|(_, n)| n.clone()).collect();
+    if devices.is_empty() {
+        return Err(failure("no active RDMA device has a RoCEv2 IPv4 GID"));
+    }
+    let gid_indices: Vec<u32> = devices.iter().map(|(_, gid, _)| *gid).collect();
+    let netdevs: Vec<String> = devices.iter().filter_map(|(_, _, n)| n.clone()).collect();
     let mut neighbors = lldp(&netdevs);
     let endpoints: Vec<Endpoint> = devices
         .into_iter()
-        .map(|(name, netdev)| {
+        .map(|(name, gid, netdev)| {
             let port = root.join(name).join("ports/1");
-            let address = read(&port.join(format!("gids/{gid_index}")))
+            let address = read(&port.join(format!("gids/{gid}")))
                 .as_deref()
                 .and_then(mapped_ipv4);
             let ipv4 = address
                 .zip(netdev.as_deref())
                 .and_then(|(address, netdev)| prefix(netdev, address).map(|p| (address, p)));
             // The network device sits under the RDMA device's PCI function.
-            let mac = netdev.as_deref().and_then(|netdev| {
-                read(&root.join(name).join(format!("device/net/{netdev}/address")))
-                    .as_deref()
-                    .and_then(mac_address)
+            let net_dir = netdev
+                .as_deref()
+                .map(|netdev| root.join(name).join(format!("device/net/{netdev}")));
+            let mac = net_dir
+                .as_deref()
+                .and_then(|dir| read(&dir.join("address")))
+                .as_deref()
+                .and_then(mac_address);
+            let phys_port = net_dir.as_deref().and_then(|dir| {
+                let switch_id = read(&dir.join("phys_switch_id"))?;
+                let port_name = read(&dir.join("phys_port_name"))?;
+                physical_port(&format!("{switch_id}:{port_name}"))
             });
             Endpoint {
                 name: name.clone(),
@@ -435,12 +607,13 @@ pub fn discover_in(
                 neighbors: netdev
                     .and_then(|netdev| neighbors.remove(&netdev))
                     .unwrap_or_default(),
+                port: phys_port,
             }
         })
         .collect();
     Ok(Fabric {
-        gid_index,
-        traffic_class: 0,
+        gid_indices,
+        traffic_class: u32::from(selection.traffic_class),
         endpoints,
     })
 }
@@ -482,21 +655,23 @@ fn interface_prefix(device: &str, address: Ipv4Addr) -> Option<u8> {
     }
 }
 
-/// Discover this host's RoCE devices.
+/// Discover this host's RoCE devices within `selection`.
 #[cfg(target_os = "linux")]
-pub fn discover() -> Result<Fabric> {
+pub fn discover(selection: &Selection) -> Result<Fabric> {
     discover_in(
         Path::new("/sys/class/infiniband"),
+        selection,
         interface_prefix,
         lldp_neighbors,
     )
 }
 
 /// Encode endpoints for the rendezvous exchange, one line per device: its name; `address/prefix`,
-/// or `-` without an IPv4 GID; its PCIe link (domain:bus:device); then its network device's MAC
-/// address and its comma-separated LLDP neighbor MAC addresses. Unknown fields are `-`, and
-/// unknown trailing fields after the PCIe link are omitted. Every line has at least three fields,
-/// so builds that read only a name and an address reject it instead of planning other rails.
+/// or `-` without an IPv4 GID; its PCIe link (domain:bus:device); its network device's MAC
+/// address; its comma-separated LLDP neighbor MAC addresses; and its physical port identifier
+/// (`phys_switch_id:phys_port_name`). Unknown fields are `-`, and unknown trailing fields after the
+/// PCIe link are omitted. Every line has at least three fields, so builds that read only a name and
+/// an address reject it instead of planning other rails.
 pub fn encode(endpoints: &[Endpoint]) -> Vec<u8> {
     endpoints
         .iter()
@@ -515,6 +690,7 @@ pub fn encode(endpoints: &[Endpoint]) -> Vec<u8> {
                 } else {
                     e.neighbors.join(",")
                 },
+                e.port.clone().unwrap_or_else(|| "-".into()),
             ];
             while fields.len() > 3 && fields.last().is_some_and(|f| f == "-") {
                 fields.pop();
@@ -540,10 +716,11 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<Endpoint>> {
                 ));
             }
             let mut fields = line.split(' ');
-            let (Some(name), Some(address), Some(link), mac, neighbors, None) = (
+            let (Some(name), Some(address), Some(link), mac, neighbors, port, None) = (
                 fields.next(),
                 fields.next(),
                 fields.next(),
+                fields.next().filter(|f| *f != "-"),
                 fields.next().filter(|f| *f != "-"),
                 fields.next().filter(|f| *f != "-"),
                 fields.next(),
@@ -568,6 +745,12 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<Endpoint>> {
                 })
                 .transpose()?
                 .unwrap_or_default();
+            let port = port
+                .map(|port| {
+                    physical_port(port)
+                        .ok_or_else(|| failure("malformed RoCE endpoint physical port"))
+                })
+                .transpose()?;
             let ipv4 = match address {
                 "-" => None,
                 _ => {
@@ -592,6 +775,7 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<Endpoint>> {
                 link: link.map(str::to_owned),
                 mac,
                 neighbors,
+                port,
             })
         })
         .collect()
@@ -657,12 +841,22 @@ fn shared_links<'a>(devices: impl IntoIterator<Item = &'a Endpoint>) -> usize {
     known.len() - distinct.len()
 }
 
+/// How many of `devices` share a known physical network port with an earlier one.
+fn shared_ports<'a>(devices: impl IntoIterator<Item = &'a Endpoint>) -> usize {
+    let known: Vec<&str> = devices
+        .into_iter()
+        .filter_map(|d| d.port.as_deref())
+        .collect();
+    let distinct: std::collections::BTreeSet<&str> = known.iter().copied().collect();
+    known.len() - distinct.len()
+}
+
 /// True when rail `h` can pair device `h` with device `h` between every pair of ranks, no rank's
-/// rail devices share a PCIe link, no devices of two ranks are LLDP neighbors (a cable that
-/// per-peer pairing prefers or, with `Links::Shared`, avoids), and, when `links` admits direct
-/// cables, no subnet links some ranks but not all of them (a direct cable that per-peer pairing
-/// prefers). No rail device may have a link-local address, which links only LLDP neighbors, and
-/// LLDP neighbors already rule index pairing out. With `Links::Shared`, every rail device must
+/// rail devices share a PCIe link or physical port, no devices of two ranks are LLDP neighbors (a
+/// cable that per-peer pairing prefers or, with `Links::Shared`, avoids), and, when `links` admits
+/// direct cables, no subnet links some ranks but not all of them (a direct cable that per-peer
+/// pairing prefers). No rail device may have a link-local address, which links only LLDP neighbors,
+/// and LLDP neighbors already rule index pairing out. With `Links::Shared`, every rail device must
 /// also have a known address, so that each rail verifiably rides a subnet every rank holds.
 fn index_pairing_valid(
     endpoints: &[Vec<Endpoint>],
@@ -686,7 +880,7 @@ fn index_pairing_valid(
     }
     if endpoints
         .iter()
-        .any(|devices| shared_links(&devices[..rails]) != 0)
+        .any(|devices| shared_links(&devices[..rails]) != 0 || shared_ports(&devices[..rails]) != 0)
     {
         return false;
     }
@@ -719,14 +913,15 @@ type Key = (u32, u32, u64, u64, u64, u64);
 /// The `rails` candidates with distinct local and remote devices that use the most verified
 /// links, then the fewest rails sharing a PCIe link at either end (`local` and `remote` name the
 /// devices), then the most links between LLDP neighbors, then the narrowest subnets (smallest
-/// total breadth), ties broken by the smallest sorted keys; None when no such set exists.
+/// total breadth), then the fewest rails sharing a physical port at either end, ties broken by the
+/// smallest sorted keys; None when no such set exists.
 fn best_matching(
     candidates: &[(Key, u32, u32)],
     rails: usize,
     local: &[Endpoint],
     remote: &[Endpoint],
 ) -> Option<Vec<(u32, u32)>> {
-    let mut best: Option<((u32, usize, u32, u64, Vec<Key>), Vec<(u32, u32)>)> = None;
+    let mut best: Option<((u32, usize, u32, u64, usize, Vec<Key>), Vec<(u32, u32)>)> = None;
     let mut visit = |combo: &[usize]| {
         let chosen: Vec<_> = combo.iter().map(|&i| candidates[i]).collect();
         let locals: std::collections::BTreeSet<_> = chosen.iter().map(|c| c.1).collect();
@@ -736,11 +931,14 @@ fn best_matching(
         }
         let shared = shared_links(chosen.iter().filter_map(|c| local.get(c.1 as usize)))
             + shared_links(chosen.iter().filter_map(|c| remote.get(c.2 as usize)));
+        let shared_port = shared_ports(chosen.iter().filter_map(|c| local.get(c.1 as usize)))
+            + shared_ports(chosen.iter().filter_map(|c| remote.get(c.2 as usize)));
         let score = (
             chosen.iter().map(|c| c.0.0).sum(),
             shared,
             chosen.iter().map(|c| c.0.1).sum(),
             chosen.iter().map(|c| c.0.2).sum(),
+            shared_port,
             chosen.iter().map(|c| c.0).collect(),
         );
         if best.as_ref().is_none_or(|(current, _)| score < *current) {
@@ -898,8 +1096,9 @@ pub fn plan_link(
     Planner::new(endpoints, rails, links)?.peer(rank, peer)
 }
 
-/// Per peer of `rank`, whether every rail rides a direct cable: its two devices are LLDP neighbors,
-/// or, with three or more ranks, its subnet is narrower than the world.
+/// Per peer of `rank`, whether every rail rides a direct 1-hop physical cable (not a multi-hop
+/// hardware-hairpin transit route): its two devices are LLDP neighbors, or, with three or more
+/// ranks, both ends share a subnet narrower than the world.
 fn direct_peers(endpoints: &[Vec<Endpoint>], rank: usize, routes: &[Vec<(u32, u32)>]) -> Vec<bool> {
     let world = endpoints.len();
     let breadths = breadths(endpoints);
@@ -910,8 +1109,10 @@ fn direct_peers(endpoints: &[Vec<Endpoint>], rank: usize, routes: &[Vec<(u32, u3
             !links.is_empty()
                 && links.iter().all(|&(local, remote)| {
                     let x = &endpoints[rank][local as usize];
-                    lldp_adjacent(x, &endpoints[peer][remote as usize])
+                    let y = &endpoints[peer][remote as usize];
+                    lldp_adjacent(x, y)
                         || (world > 2
+                            && same_link(x, y)
                             && x.network()
                                 .is_some_and(|network| breadths[&network] < world))
                 })
@@ -919,26 +1120,248 @@ fn direct_peers(endpoints: &[Vec<Endpoint>], rank: usize, routes: &[Vec<(u32, u3
         .collect()
 }
 
-/// The routes of `shape` for `rank`: a mesh routes to every rank; a ring or chain routes only to
-/// the ranks `shape` links, and the native proxy forwards writes to the others. The same plan works
-/// over a switch while keeping unlinked QPs unconnected. Routes are planned over every rank's
-/// endpoints, so both ends of an edge see the same subnet breadths and index-pairing validity.
-pub fn plan_shape_routes(
+/// Pair rails for two opposite ranks (`dist_cw == dist_ccw`) in a hardware-hairpin ring.
+/// Rail 0 rides the clockwise arc from `a` to `b`; when a second rail is present, Rail 1 rides
+/// the opposite counter-clockwise arc. Searches all clockwise and counter-clockwise rail slots so
+/// hybrid topologies never emit duplicate HCAs (`l0 == l1` or `r0 == r1`), preferring distinct
+/// PCIe links and physical ports at both ends. Callers pass `a < b` and mirror pairs when
+/// `rank > peer` so both ends agree.
+fn hairpin_equal_arc_pair(
+    endpoints: &[Vec<Endpoint>],
+    a: usize,
+    b: usize,
+    cw_a: &[u32],
+    ccw_a: &[u32],
+    cw_b: &[u32],
+    ccw_b: &[u32],
+    rails: usize,
+) -> Result<Vec<(u32, u32)>> {
+    if rails > 2 {
+        return Err(failure(format!(
+            "equal-arc hairpin pairing supports at most 2 rails, got {rails}"
+        )));
+    }
+    if rails == 1 {
+        return Ok(vec![(cw_a[0], ccw_b[0])]);
+    }
+    let mut best: Option<((usize, usize, usize, usize, usize), [(u32, u32); 2])> = None;
+    for i in 0..rails {
+        let (l0, r0) = (cw_a[i], ccw_b[i]);
+        for j in 0..rails {
+            let (l1, r1) = (ccw_a[j], cw_b[j]);
+            if l0 == l1 || r0 == r1 {
+                continue;
+            }
+            let shared_link = shared_links([&endpoints[a][l0 as usize], &endpoints[a][l1 as usize]])
+                + shared_links([&endpoints[b][r0 as usize], &endpoints[b][r1 as usize]]);
+            let shared_port = shared_ports([&endpoints[a][l0 as usize], &endpoints[a][l1 as usize]])
+                + shared_ports([&endpoints[b][r0 as usize], &endpoints[b][r1 as usize]]);
+            let same_slot = usize::from(i == j);
+            let score = (shared_link, shared_port, same_slot, i, j);
+            if best.as_ref().is_none_or(|(current, _)| score < *current) {
+                best = Some((score, [(l0, r0), (l1, r1)]));
+            }
+        }
+    }
+    best.map(|(_, pairs)| pairs.to_vec()).ok_or_else(|| {
+        failure(format!(
+            "ranks {a} and {b} lack distinct RoCE devices across equal-arc hairpin rails"
+        ))
+    })
+}
+
+/// Try to route `(rank, peer)` directly end to end over a shared switched subnet (or direct link)
+/// without stitching intermediate hairpin hops. Returns `Some(pairs)` when `planner.peer` finds a
+/// complete `rails`-wide verified matching (or index pairing applies), so both endpoints of every
+/// rail share a subnet and both ranks agree symmetrically.
+fn direct_end_to_end_pair(
+    planner: &Planner<'_>,
+    rank: usize,
+    peer: usize,
+) -> Option<Vec<(u32, u32)>> {
+    let pairs = planner.peer(rank, peer).ok()?;
+    if planner.index_pairing
+        || pairs.iter().all(|&(l, r)| {
+            same_link(
+                &planner.endpoints[rank][l as usize],
+                &planner.endpoints[peer][r as usize],
+            )
+        })
+    {
+        Some(pairs)
+    } else {
+        None
+    }
+}
+
+/// Plan direct all-to-all routes and per-peer hardware-hairpin transit flags for a hardware-hairpin
+/// ring: switch-only or directly reachable non-neighbor pairs are planned end to end without
+/// hairpin transit; remaining non-neighbors pair each rank's arc-entry device with the peer's
+/// arc-exit device so intermediate ConnectX-7 NICs hairpin transit RoCEv2 packets in hardware.
+fn plan_hairpin_ring_routes(
+    endpoints: &[Vec<Endpoint>],
+    rank: usize,
+    rails: usize,
+    links: Links,
+) -> Result<(Vec<Vec<(u32, u32)>>, Vec<bool>)> {
+    let world = endpoints.len();
+    let planner = Planner::new(endpoints, rails, links)?;
+    if links == Links::Shared {
+        let routes = (0..world)
+            .map(|peer| planner.peer(rank, peer))
+            .collect::<Result<Vec<_>>>()?;
+        return Ok((routes, vec![false; world]));
+    }
+    let cw_edges: Vec<Vec<(u32, u32)>> = (0..world)
+        .map(|r| planner.peer(r, (r + 1) % world))
+        .collect::<Result<Vec<_>>>()?;
+    let cw_out: Vec<Vec<u32>> = cw_edges
+        .iter()
+        .map(|edge| edge.iter().map(|&(l, _)| l).collect())
+        .collect();
+    let ccw_out: Vec<Vec<u32>> = (0..world)
+        .map(|r| {
+            cw_edges[(r + world - 1) % world]
+                .iter()
+                .map(|&(_, rem)| rem)
+                .collect()
+        })
+        .collect();
+    let mut routes = Vec::with_capacity(world);
+    let mut transit = vec![false; world];
+    for peer in 0..world {
+        if peer == rank {
+            routes.push(Vec::new());
+            continue;
+        }
+        let dist_cw = (peer + world - rank) % world;
+        let dist_ccw = world - dist_cw;
+        if dist_cw == 1 {
+            routes.push(cw_edges[rank].clone());
+        } else if dist_ccw == 1 {
+            routes.push(cw_edges[peer].iter().map(|&(l, r)| (r, l)).collect());
+        } else if let Some(direct) = direct_end_to_end_pair(&planner, rank, peer) {
+            routes.push(direct);
+        } else if dist_cw < dist_ccw {
+            transit[peer] = true;
+            routes.push(
+                (0..rails)
+                    .map(|h| (cw_out[rank][h], ccw_out[peer][h]))
+                    .collect(),
+            );
+        } else if dist_ccw < dist_cw {
+            transit[peer] = true;
+            routes.push(
+                (0..rails)
+                    .map(|h| (ccw_out[rank][h], cw_out[peer][h]))
+                    .collect(),
+            );
+        } else {
+            transit[peer] = true;
+            let (a, b) = if rank < peer {
+                (rank, peer)
+            } else {
+                (peer, rank)
+            };
+            let mut pairs = hairpin_equal_arc_pair(
+                endpoints, a, b, &cw_out[a], &ccw_out[a], &cw_out[b], &ccw_out[b], rails,
+            )?;
+            if rank > peer {
+                for pair in &mut pairs {
+                    *pair = (pair.1, pair.0);
+                }
+            }
+            routes.push(pairs);
+        }
+    }
+    Ok((routes, transit))
+}
+
+/// Plan direct all-to-all routes and per-peer hardware-hairpin transit flags for a hardware-hairpin
+/// open chain (`0 - 1 - ... - (N-1)` with no closing link between rank 0 and rank `N-1`):
+/// switch-only or directly reachable non-neighbor pairs are planned end to end without hairpin
+/// transit; remaining non-neighbors pair each rank's chain-facing exit device with the peer's
+/// facing entry device so intermediate ConnectX-7 NICs hairpin transit RoCEv2 packets in hardware.
+fn plan_hairpin_chain_routes(
+    endpoints: &[Vec<Endpoint>],
+    rank: usize,
+    rails: usize,
+    links: Links,
+) -> Result<(Vec<Vec<(u32, u32)>>, Vec<bool>)> {
+    let world = endpoints.len();
+    let planner = Planner::new(endpoints, rails, links)?;
+    if links == Links::Shared {
+        let routes = (0..world)
+            .map(|peer| planner.peer(rank, peer))
+            .collect::<Result<Vec<_>>>()?;
+        return Ok((routes, vec![false; world]));
+    }
+    let edges: Vec<Vec<(u32, u32)>> = (0..world - 1)
+        .map(|r| planner.peer(r, r + 1))
+        .collect::<Result<Vec<_>>>()?;
+    let right_out: Vec<Vec<u32>> = edges
+        .iter()
+        .map(|edge| edge.iter().map(|&(l, _)| l).collect())
+        .collect();
+    let left_out: Vec<Vec<u32>> = edges
+        .iter()
+        .map(|edge| edge.iter().map(|&(_, r)| r).collect())
+        .collect();
+    let mut routes = Vec::with_capacity(world);
+    let mut transit = vec![false; world];
+    for peer in 0..world {
+        if peer == rank {
+            routes.push(Vec::new());
+        } else if peer == rank + 1 {
+            routes.push(edges[rank].clone());
+        } else if rank == peer + 1 {
+            routes.push(edges[peer].iter().map(|&(l, r)| (r, l)).collect());
+        } else if let Some(direct) = direct_end_to_end_pair(&planner, rank, peer) {
+            routes.push(direct);
+        } else if peer > rank {
+            transit[peer] = true;
+            routes.push(
+                (0..rails)
+                    .map(|h| (right_out[rank][h], left_out[peer - 1][h]))
+                    .collect(),
+            );
+        } else {
+            transit[peer] = true;
+            routes.push(
+                (0..rails)
+                    .map(|h| (left_out[rank - 1][h], right_out[peer][h]))
+                    .collect(),
+            );
+        }
+    }
+    Ok((routes, transit))
+}
+
+/// Plan every peer route and mark the ones that require NIC transit rather than a direct link.
+pub fn plan_shape_routes_with_transit(
     endpoints: &[Vec<Endpoint>],
     rank: usize,
     rails: usize,
     shape: Shape,
     links: Links,
-) -> Result<Vec<Vec<(u32, u32)>>> {
+) -> Result<(Vec<Vec<(u32, u32)>>, Vec<bool>)> {
     if shape == Shape::Mesh {
-        return plan_routes(endpoints, rank, rails, links);
+        let routes = plan_routes(endpoints, rank, rails, links)?;
+        return Ok((routes, vec![false; endpoints.len()]));
     }
-    if !(2..=16).contains(&endpoints.len()) || rank >= endpoints.len() {
+    shape.validate_serving_world(endpoints.len())?;
+    if rank >= endpoints.len() {
         return Err(failure("experimental RoCE ring requires 2..16 ranks"));
+    }
+    if shape == Shape::HairpinRing {
+        return plan_hairpin_ring_routes(endpoints, rank, rails, links);
+    }
+    if shape == Shape::HairpinChain {
+        return plan_hairpin_chain_routes(endpoints, rank, rails, links);
     }
     let world = endpoints.len();
     let planner = Planner::new(endpoints, rails, links)?;
-    (0..world)
+    let routes = (0..world)
         .map(|peer| {
             if peer != rank && shape.linked(rank, peer, world) {
                 planner.peer(rank, peer)
@@ -946,10 +1369,47 @@ pub fn plan_shape_routes(
                 Ok(Vec::new())
             }
         })
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    Ok((routes, vec![false; world]))
+}
+
+/// The routes of `shape` for `rank`: a mesh routes to every rank; a CPU-proxy ring or chain routes
+/// only to the ranks `shape` links, and the native proxy forwards writes to the others; a hairpin
+/// ring or hairpin chain routes every rank directly using neighbor links for adjacent ranks,
+/// end-to-end direct or switched links when available, and arc/chain entry-exit device pairs for
+/// non-neighbors forwarded by ConnectX-7 hardware hairpin.
+/// The same plan works over a switch while keeping unlinked QPs unconnected in proxy ring/chain
+/// mode. Routes are planned over every rank's endpoints, so both ends of an edge see the same
+/// subnet breadths and index-pairing validity.
+pub fn plan_shape_routes(
+    endpoints: &[Vec<Endpoint>],
+    rank: usize,
+    rails: usize,
+    shape: Shape,
+    links: Links,
+) -> Result<Vec<Vec<(u32, u32)>>> {
+    plan_shape_routes_with_transit(endpoints, rank, rails, shape, links).map(|(routes, _)| routes)
+}
+
+/// Number of rails opened by every rank during serving bootstrap.
+pub fn serving_rails(endpoints: &[Vec<Endpoint>]) -> usize {
+    endpoints.iter().map(Vec::len).min().unwrap_or(0).min(MAX_RAILS)
 }
 
 impl Fabric {
+    /// The first selected device's RoCEv2 GID index, or `PREFERRED_GID_INDEX` when empty.
+    pub fn gid_index(&self) -> u32 {
+        self.gid_indices
+            .first()
+            .copied()
+            .unwrap_or(PREFERRED_GID_INDEX)
+    }
+
+    /// The RoCEv2 GID index selected for endpoint `index`.
+    pub fn gid_index_for(&self, index: usize) -> Option<u32> {
+        self.gid_indices.get(index).copied()
+    }
+
     /// The topology this rank opens for `shape` over `links`, from every rank's endpoints in rank
     /// order.
     pub fn topology(
@@ -962,14 +1422,23 @@ impl Fabric {
         if endpoints.get(rank) != Some(&self.endpoints) || endpoints.iter().any(Vec::is_empty) {
             return Err(failure("every rank needs at least one RoCE device"));
         }
-        let rails = endpoints.iter().map(Vec::len).min().unwrap().min(MAX_RAILS);
-        let routes = plan_shape_routes(endpoints, rank, rails, shape, links)?;
+        if self.gid_indices.len() != self.endpoints.len() {
+            return Err(failure(format!(
+                "RoCE fabric has {} GID indices for {} devices",
+                self.gid_indices.len(),
+                self.endpoints.len()
+            )));
+        }
+        let rails = serving_rails(endpoints);
+        let (routes, hairpin_transit) =
+            plan_shape_routes_with_transit(endpoints, rank, rails, shape, links)?;
         Ok(Topology {
             hcas: self.endpoints.iter().map(|e| e.name.clone()).collect(),
-            gid_index: self.gid_index,
+            gid_indices: self.gid_indices.clone(),
             traffic_class: self.traffic_class,
             rails,
             direct: direct_peers(endpoints, rank, &routes),
+            hairpin_transit,
             routes,
             shape,
             links,
@@ -1016,6 +1485,16 @@ mod tests {
         }
     }
 
+    /// Discovery without a selection, with every network device holding `prefix`-bit subnets.
+    fn discover_every(root: &Path, prefix: u8) -> Result<Fabric> {
+        discover_in(
+            root,
+            &Selection::default(),
+            |_, _| Some(prefix),
+            |_| Default::default(),
+        )
+    }
+
     fn scratch(label: &str) -> std::path::PathBuf {
         let root =
             std::env::temp_dir().join(format!("helios-fabric-{label}-{}", std::process::id()));
@@ -1023,6 +1502,7 @@ mod tests {
         root
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn active_roce_v2_devices_are_found_in_name_order_with_their_prefixes() {
         let root = scratch("found");
@@ -1038,13 +1518,19 @@ mod tests {
         let function = root.join("pci/0002:01:00.0");
         std::fs::create_dir_all(&function).unwrap();
         std::os::unix::fs::symlink(&function, root.join("roceP2p1s0f0/device")).unwrap();
-        // The network device and its MAC address sit under the PCI function.
+        // The network device, MAC address, and physical port sit under the PCI function.
         std::fs::create_dir_all(function.join("net/net-roceP2p1s0f0")).unwrap();
         std::fs::write(
             function.join("net/net-roceP2p1s0f0/address"),
             "4C:BB:47:2C:1E:AA\n",
         )
         .unwrap();
+        std::fs::write(
+            function.join("net/net-roceP2p1s0f0/phys_switch_id"),
+            "c6d47f000347bb4c\n",
+        )
+        .unwrap();
+        std::fs::write(function.join("net/net-roceP2p1s0f0/phys_port_name"), "p0\n").unwrap();
         device(
             &root,
             "rocep1s0f1",
@@ -1054,6 +1540,7 @@ mod tests {
         let asked = std::cell::RefCell::new(Vec::new());
         let fabric = discover_in(
             &root,
+            &Selection::default(),
             |device, _| (device != "net-rocep1s0f0").then_some(24),
             |netdevs| {
                 asked.borrow_mut().extend_from_slice(netdevs);
@@ -1066,7 +1553,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(*asked.borrow(), ["net-roceP2p1s0f0", "net-rocep1s0f0"]);
-        assert_eq!(fabric.gid_index, 3);
+        assert_eq!(fabric.gid_index(), 3);
+        assert_eq!(fabric.gid_indices, vec![3, 3]);
         assert_eq!(
             fabric.endpoints,
             vec![
@@ -1076,6 +1564,7 @@ mod tests {
                     link: Some("0002:01:00".into()),
                     mac: Some("4c:bb:47:2c:1e:aa".into()),
                     neighbors: vec!["4c:bb:47:7f:c3:c6".into()],
+                    port: Some("c6d47f000347bb4c:p0".into()),
                 },
                 // A device whose netmask cannot be read has no checkable address.
                 Endpoint {
@@ -1097,11 +1586,79 @@ mod tests {
             "4: ACTIVE",
             &[(1, "RoCE v2", a), (3, "IB/RoCE v1", a)],
         );
-        let fabric = discover_in(&root, |_, _| Some(16), |_| Default::default()).unwrap();
-        assert_eq!((fabric.gid_index, fabric.endpoints.len()), (1, 1));
+        let fabric = discover_every(&root, 16).unwrap();
+        assert_eq!((fabric.gid_index(), fabric.endpoints.len()), (1, 1));
+        assert_eq!(fabric.gid_indices, vec![1]);
         std::fs::remove_dir_all(&root).unwrap();
         std::fs::create_dir_all(&root).unwrap();
-        assert!(discover_in(&root, |_, _| Some(16), |_| Default::default()).is_err());
+        assert!(discover_every(&root, 16).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mixed_per_hca_gid_indices_discover_both_ipv4_rails() {
+        let root = scratch("mixed-gid");
+        let a = Ipv4Addr::new(10, 200, 1, 10);
+        let b = Ipv4Addr::new(10, 200, 2, 10);
+        device(&root, "roceP2p1s0f0", "4: ACTIVE", &[(3, "RoCE v2", b)]);
+        device(&root, "rocep1s0f0", "4: ACTIVE", &[(5, "RoCE v2", a)]);
+        // Link-local IPv6 occupies index 3 on rocep1s0f0, while its IPv4 RoCEv2 GID sits at 5.
+        let port = root.join("rocep1s0f0/ports/1");
+        std::fs::write(
+            port.join("gids/3"),
+            "fe80:0000:0000:0000:0200:00ff:fe00:0001\n",
+        )
+        .unwrap();
+        std::fs::write(port.join("gid_attrs/types/3"), "RoCE v2\n").unwrap();
+        std::fs::write(port.join("gid_attrs/ndevs/3"), "net-rocep1s0f0\n").unwrap();
+
+        let fabric = discover_every(&root, 24).unwrap();
+        assert_eq!(fabric.endpoints.len(), 2);
+        assert_eq!(fabric.gid_index(), 3);
+        assert_eq!(fabric.gid_indices, vec![3, 5]);
+        assert_eq!(fabric.gid_index_for(0), Some(3));
+        assert_eq!(fabric.gid_index_for(1), Some(5));
+        assert_eq!(fabric.gid_index_for(2), None);
+        assert_eq!(fabric.endpoints[0].name, "roceP2p1s0f0");
+        assert_eq!(fabric.endpoints[0].ipv4, Some((b, 24)));
+        assert_eq!(fabric.endpoints[1].name, "rocep1s0f0");
+        assert_eq!(fabric.endpoints[1].ipv4, Some((a, 24)));
+
+        let peer = vec![
+            endpoint("roceP2p1s0f0", "10.200.2.11/24"),
+            endpoint("rocep1s0f0", "10.200.1.11/24"),
+        ];
+        let topology = fabric
+            .topology(
+                &[fabric.endpoints.clone(), peer],
+                0,
+                Shape::Mesh,
+                Links::All,
+            )
+            .unwrap();
+        assert_eq!(topology.rails, 2);
+        assert_eq!(topology.gid_indices, vec![3, 5]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn preferred_gid_index_wins_per_hca_over_lower_roce_v2_index() {
+        let root = scratch("prefer-three-per-hca");
+        let a = Ipv4Addr::new(10, 200, 1, 10);
+        let b = Ipv4Addr::new(10, 200, 2, 10);
+        // First HCA has valid RoCE v2 IPv4 GIDs at both 1 and 3: preferred index 3 must win.
+        device(
+            &root,
+            "roceP2p1s0f0",
+            "4: ACTIVE",
+            &[(1, "RoCE v2", a), (3, "RoCE v2", b)],
+        );
+        // Sibling HCA only has its RoCE v2 IPv4 GID at index 5.
+        device(&root, "rocep1s0f0", "4: ACTIVE", &[(5, "RoCE v2", a)]);
+        let fabric = discover_every(&root, 24).unwrap();
+        assert_eq!(fabric.gid_indices, vec![3, 5]);
+        assert_eq!(fabric.endpoints[0].ipv4, Some((b, 24)));
+        assert_eq!(fabric.endpoints[1].ipv4, Some((a, 24)));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1152,6 +1709,22 @@ mod tests {
         assert!(decode(b"rocep1s0f0 10.0.0.1/24 - 4c:bb:47:2c:1e:a7 4c:bb\n").is_err());
         assert!(
             decode(b"rocep1s0f0 10.0.0.1/24 - 4c:bb:47:2c:1e:a7 4c:bb:47:2c:1e:a6 x\n").is_err()
+        );
+        assert!(
+            decode(b"rocep1s0f0 10.0.0.1/24 - 4c:bb:47:2c:1e:a7 - c6d47f000347bb4c:p0 extra\n")
+                .is_err()
+        );
+        let with_port = Endpoint {
+            port: Some("c6d47f000347bb4c:p0".into()),
+            ..spark("roceP2p1s0f0", "10.200.0.12/24")
+        };
+        assert_eq!(
+            String::from_utf8(encode(&[with_port.clone()])).unwrap(),
+            "roceP2p1s0f0 10.200.0.12/24 0002:01:00 - - c6d47f000347bb4c:p0\n"
+        );
+        assert_eq!(
+            decode(&encode(&[with_port.clone()])).unwrap(),
+            vec![with_port]
         );
     }
 
@@ -1434,7 +2007,7 @@ mod tests {
             assert_eq!(route_devices(&pair, rank, switched), sorted(SWITCH_DEVICES));
         }
         let fabric = Fabric {
-            gid_index: 3,
+            gid_indices: vec![3; pair[0].len()],
             traffic_class: 0,
             endpoints: pair[0].clone(),
         };
@@ -1548,7 +2121,7 @@ mod tests {
     fn a_topology_marks_and_lists_each_peer_route() {
         let endpoints = switch_with_partner_cables();
         let fabric = Fabric {
-            gid_index: 3,
+            gid_indices: vec![3; endpoints[1].len()],
             traffic_class: 0,
             endpoints: endpoints[1].clone(),
         };
@@ -1699,7 +2272,7 @@ mod tests {
     #[test]
     fn a_topology_opens_every_device_and_caps_rails_at_the_smallest_rank() {
         let fabric = Fabric {
-            gid_index: 3,
+            gid_indices: vec![3, 3],
             traffic_class: 0,
             endpoints: vec![endpoint("a", "10.0.0.1/24"), endpoint("b", "10.0.1.1/24")],
         };
@@ -1944,5 +2517,748 @@ mod tests {
             bounded_output(std::process::Command::new("/nonexistent/lldpctl"), limit),
             None
         );
+    }
+
+    fn spark_with_port(rank: usize, name: &str, address: &str) -> Endpoint {
+        let port_name = if name.ends_with("f0") { "p0" } else { "p1" };
+        Endpoint {
+            port: Some(format!("switch{rank:02x}:{port_name}")),
+            ..spark(name, address)
+        }
+    }
+
+    #[test]
+    fn dual_rail_switch_spreads_rails_across_pcie_links_and_physical_ports() {
+        // Four Sparks with both ConnectX-7 ports on a dual-rail switch: all four subnets join every
+        // rank, so placing one rail on each PCIe link and physical port avoids both PCIe x4
+        // contention and single-wire saturation.
+        let endpoints: Vec<Vec<Endpoint>> = (0..4)
+            .map(|rank| {
+                let host = 11 + rank;
+                vec![
+                    spark_with_port(rank, "roceP2p1s0f0", &format!("10.200.0.{host}/24")),
+                    spark_with_port(rank, "roceP2p1s0f1", &format!("10.200.2.{host}/24")),
+                    spark_with_port(rank, "rocep1s0f0", &format!("10.200.1.{host}/24")),
+                    spark_with_port(rank, "rocep1s0f1", &format!("10.200.3.{host}/24")),
+                ]
+            })
+            .collect();
+        for links in [Links::All, Links::Shared] {
+            let plans: Vec<_> = (0..4)
+                .map(|rank| plan_routes(&endpoints, rank, 2, links).unwrap())
+                .collect();
+            assert_both_ends_agree(&plans, "dual-rail switch");
+            for rank in 0..4 {
+                for peer in (0..4).filter(|&p| p != rank) {
+                    let chosen = &plans[rank][peer];
+                    assert_eq!(
+                        route_devices(&endpoints, rank, chosen),
+                        sorted(["roceP2p1s0f0", "rocep1s0f1"]),
+                        "{links:?} rank {rank} to {peer}"
+                    );
+                    let pcie: std::collections::BTreeSet<_> = chosen
+                        .iter()
+                        .map(|&(l, _)| endpoints[rank][l as usize].link.clone())
+                        .collect();
+                    let ports: std::collections::BTreeSet<_> = chosen
+                        .iter()
+                        .map(|&(l, _)| endpoints[rank][l as usize].port.clone())
+                        .collect();
+                    assert_eq!((pcie.len(), ports.len()), (2, 2));
+                }
+            }
+        }
+        // When only port 0 is active on a single-rail switch, both functions of port 0 still pair.
+        let single_rail: Vec<Vec<Endpoint>> = endpoints
+            .iter()
+            .map(|devices| vec![devices[0].clone(), devices[2].clone()])
+            .collect();
+        for rank in 0..4 {
+            let routes = plan_routes(&single_rail, rank, 2, Links::All).unwrap();
+            for peer in (0..4).filter(|&p| p != rank) {
+                assert_eq!(
+                    route_devices(&single_rail, rank, &routes[peer]),
+                    sorted(SWITCH_DEVICES)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn physical_port_separation_preserves_direct_partner_cable_routing() {
+        let with_ports: Vec<Vec<Endpoint>> = switch_with_partner_cables()
+            .into_iter()
+            .enumerate()
+            .map(|(rank, devices)| {
+                devices
+                    .into_iter()
+                    .map(|e| {
+                        let port_name = if e.name.ends_with("f0") { "p0" } else { "p1" };
+                        Endpoint {
+                            port: Some(format!("switch{rank:02x}:{port_name}")),
+                            ..e
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        for endpoints in [with_ports.clone(), with_lldp(&with_ports, &PARTNER)] {
+            let plans: Vec<_> = (0..4)
+                .map(|rank| plan_routes(&endpoints, rank, 2, Links::All).unwrap())
+                .collect();
+            assert_both_ends_agree(&plans, "hybrid with physical ports");
+            for rank in 0..4 {
+                for peer in (0..4).filter(|&p| p != rank) {
+                    let expected = if peer == PARTNER[rank] {
+                        DIRECT_DEVICES
+                    } else {
+                        SWITCH_DEVICES
+                    };
+                    assert_eq!(
+                        route_devices(&endpoints, rank, &plans[rank][peer]),
+                        sorted(expected),
+                        "rank {rank} to {peer}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hairpin_ring_on_four_sparks_splits_diagonals_across_both_arcs_and_pcie_links() {
+        // Four Sparks cabled in a physical ring: each host's port 0 connects to (rank + 1) % 4's
+        // port 1 across two PCIe Gen5 x4 functions on distinct /30 subnets.
+        let endpoints: Vec<Vec<Endpoint>> = (0..4)
+            .map(|rank| {
+                let prev = (rank + 3) % 4;
+                vec![
+                    Endpoint {
+                        link: Some("0000:01:00".into()),
+                        port: Some(format!("sw{rank}:p0")),
+                        ..endpoint("p0f0", &format!("10.{}.0.1/30", rank + 1))
+                    },
+                    Endpoint {
+                        link: Some("0002:01:00".into()),
+                        port: Some(format!("sw{rank}:p0")),
+                        ..endpoint("p0f1", &format!("10.{}.1.1/30", rank + 1))
+                    },
+                    Endpoint {
+                        link: Some("0000:01:00".into()),
+                        port: Some(format!("sw{rank}:p1")),
+                        ..endpoint("p1f0", &format!("10.{}.0.2/30", prev + 1))
+                    },
+                    Endpoint {
+                        link: Some("0002:01:00".into()),
+                        port: Some(format!("sw{rank}:p1")),
+                        ..endpoint("p1f1", &format!("10.{}.1.2/30", prev + 1))
+                    },
+                ]
+            })
+            .collect();
+        let plans: Vec<_> = (0..4)
+            .map(|r| plan_shape_routes(&endpoints, r, 2, Shape::HairpinRing, Links::All).unwrap())
+            .collect();
+        assert_both_ends_agree(&plans, "4-spark hairpin ring");
+        // Direct neighbors ride their physical cables; diagonals split Rail 0 CW and Rail 1 CCW
+        // across disjoint PCIe links and physical ports.
+        assert_eq!(plans[0][1], vec![(0, 2), (1, 3)]);
+        assert_eq!(plans[0][3], vec![(2, 0), (3, 1)]);
+        assert_eq!(plans[0][2], vec![(0, 2), (3, 1)]);
+        assert_eq!(plans[2][0], vec![(2, 0), (1, 3)]);
+        assert_eq!(plans[1][3], vec![(0, 2), (3, 1)]);
+        assert_eq!(plans[3][1], vec![(2, 0), (1, 3)]);
+        for rank in 0..4 {
+            let fabric = Fabric {
+                gid_indices: vec![3; endpoints[rank].len()],
+                traffic_class: 0,
+                endpoints: endpoints[rank].clone(),
+            };
+            let topo = fabric
+                .topology(&endpoints, rank, Shape::HairpinRing, Links::All)
+                .unwrap();
+            assert!(!topo.shape.relays());
+            assert_eq!(topo.rails, 2);
+            for peer in 0..4 {
+                if peer == rank {
+                    assert!(topo.routes[peer].is_empty());
+                    assert!(!topo.direct[peer]);
+                    continue;
+                }
+                let is_neighbor = peer == (rank + 1) % 4 || peer == (rank + 3) % 4;
+                assert_eq!(topo.direct[peer], is_neighbor, "rank {rank} to {peer}");
+                assert_eq!(
+                    topo.hairpin_transit[peer], !is_neighbor,
+                    "rank {rank} to {peer}"
+                );
+                let local_devs: Vec<&Endpoint> = topo.routes[peer]
+                    .iter()
+                    .map(|&(l, _)| &endpoints[rank][l as usize])
+                    .collect();
+                assert_eq!(shared_links(local_devs.iter().copied()), 0);
+                if !is_neighbor {
+                    assert_eq!(shared_ports(local_devs.iter().copied()), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn variable_size_hairpin_rings_route_all_peers_symmetrically() {
+        for world in [2, 3, 4] {
+            for switched in [false, true] {
+                let endpoints: Vec<Vec<Endpoint>> = (0..world)
+                    .map(|rank| {
+                        if switched {
+                            return vec![
+                                endpoint("f0", &format!("10.1.0.{}/24", rank + 1)),
+                                endpoint("f1", &format!("10.2.0.{}/24", rank + 1)),
+                            ];
+                        }
+                        let previous = (rank + world - 1) % world;
+                        vec![
+                            endpoint("p0f0", &format!("10.{}.0.1/30", rank + 1)),
+                            endpoint("p0f1", &format!("10.{}.1.1/30", rank + 1)),
+                            endpoint("p1f0", &format!("10.{}.0.2/30", previous + 1)),
+                            endpoint("p1f1", &format!("10.{}.1.2/30", previous + 1)),
+                        ]
+                    })
+                    .collect();
+                let plans: Vec<_> = (0..world)
+                    .map(|r| {
+                        plan_shape_routes(&endpoints, r, 2, Shape::HairpinRing, Links::All)
+                            .unwrap()
+                    })
+                    .collect();
+                assert_both_ends_agree(&plans, &format!("hairpin world={world} switched={switched}"));
+                for rank in 0..world {
+                    let fabric = Fabric {
+                        gid_indices: vec![3; endpoints[rank].len()],
+                        traffic_class: 0,
+                        endpoints: endpoints[rank].clone(),
+                    };
+                    let topo = fabric
+                        .topology(&endpoints, rank, Shape::HairpinRing, Links::All)
+                        .unwrap();
+                    assert!(plans[rank][rank].is_empty());
+                    assert!(!topo.hairpin_transit[rank]);
+                    for peer in (0..world).filter(|&p| p != rank) {
+                        assert_eq!(plans[rank][peer].len(), 2);
+                        assert_ne!(plans[rank][peer][0].0, plans[rank][peer][1].0);
+                        assert_ne!(plans[rank][peer][0].1, plans[rank][peer][1].1);
+                        if switched {
+                            assert!(!topo.hairpin_transit[peer]);
+                            for &(l, r) in &plans[rank][peer] {
+                                assert!(
+                                    same_link(&endpoints[rank][l as usize], &endpoints[peer][r as usize]),
+                                    "switched world={world} rank={rank} peer={peer}: rail ({l},{r}) crossed subnets"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Hardware hairpin is capped at 4 ranks (the qualified multi-hop envelope; larger rings and
+        // chains route distinct origin ranks through shared intermediate hairpin RQs and require
+        // --roce-proxy).
+        for world in [5, 8] {
+            let switched: Vec<Vec<Endpoint>> = (0..world)
+                .map(|rank| {
+                    vec![
+                        endpoint("f0", &format!("10.1.0.{}/24", rank + 1)),
+                        endpoint("f1", &format!("10.2.0.{}/24", rank + 1)),
+                    ]
+                })
+                .collect();
+            for shape in [Shape::HairpinRing, Shape::HairpinChain] {
+                let err = plan_shape_routes(&switched, 0, 2, shape, Links::All).unwrap_err();
+                assert!(
+                    err.to_string().contains("at most 4 ranks"),
+                    "{shape:?} world={world}: {err}"
+                );
+            }
+            assert!(plan_shape_routes(&switched, 0, 2, Shape::Ring, Links::All).is_ok());
+            assert!(plan_shape_routes(&switched, 0, 2, Shape::Chain, Links::All).is_ok());
+        }
+        assert!(plan_shape_routes(&[], 0, 2, Shape::HairpinRing, Links::All).is_err());
+        let single = vec![vec![endpoint("f0", "10.0.0.1/30")]; 4];
+        assert!(plan_shape_routes(&single, 0, 2, Shape::HairpinRing, Links::All).is_err());
+    }
+
+    #[test]
+    fn hairpin_equal_arc_pair_searches_all_cw_slots_to_avoid_duplicate_hcas() {
+        // Hybrid 2-rail case where cw slot 0 collides at rank 0 (j=0) and at rank 2 (j=1),
+        // while cw slot 1 paired with ccw slot 0 gives distinct HCAs at both ends.
+        let endpoints = vec![
+            vec![
+                endpoint("d0", "10.1.0.1/24"),
+                endpoint("d1", "10.1.1.1/24"),
+                endpoint("d2", "10.1.2.1/24"),
+            ],
+            vec![
+                endpoint("d0", "10.1.0.2/24"),
+                endpoint("d1", "10.1.1.2/24"),
+            ],
+            vec![
+                endpoint("d0", "10.1.0.3/24"),
+                endpoint("d1", "10.1.1.3/24"),
+                endpoint("d2", "10.1.2.3/24"),
+            ],
+        ];
+        let pairs = hairpin_equal_arc_pair(
+            &endpoints,
+            0,
+            2,
+            &[0, 1],
+            &[0, 2],
+            &[0, 2],
+            &[2, 1],
+            2,
+        )
+        .unwrap();
+        assert_eq!(pairs, vec![(1, 1), (0, 0)]);
+        assert_ne!(pairs[0].0, pairs[1].0);
+        assert_ne!(pairs[0].1, pairs[1].1);
+    }
+
+    #[test]
+    fn hairpin_equal_arc_pair_rejects_topology_with_no_distinct_hca_pair() {
+        let endpoints = vec![
+            vec![endpoint("d0", "10.1.0.1/24"), endpoint("d1", "10.1.1.1/24")],
+            vec![endpoint("d0", "10.1.0.2/24"), endpoint("d1", "10.1.1.2/24")],
+        ];
+        let err = hairpin_equal_arc_pair(
+            &endpoints,
+            0,
+            1,
+            &[0, 1],
+            &[0, 1],
+            &[1, 0],
+            &[0, 1],
+            2,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("distinct RoCE devices"), "{err}");
+        let err = hairpin_equal_arc_pair(
+            &endpoints,
+            0,
+            1,
+            &[0, 1, 2],
+            &[0, 1, 2],
+            &[0, 1, 2],
+            &[0, 1, 2],
+            3,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("at most 2 rails"), "{err}");
+    }
+
+    #[test]
+    fn hairpin_chain_routes_every_pair_without_closing_link() {
+        // Four Sparks cabled in an open chain 0-1-2-3 (no 3 <-> 0 cable).
+        let endpoints: Vec<Vec<Endpoint>> = vec![
+            vec![
+                Endpoint {
+                    link: Some("0000:01:00".into()),
+                    port: Some("sw0:p0".into()),
+                    ..endpoint("p0f0", "10.1.0.1/30")
+                },
+                Endpoint {
+                    link: Some("0002:01:00".into()),
+                    port: Some("sw0:p0".into()),
+                    ..endpoint("p0f1", "10.1.1.1/30")
+                },
+            ],
+            vec![
+                Endpoint {
+                    link: Some("0000:01:00".into()),
+                    port: Some("sw1:p1".into()),
+                    ..endpoint("p1f0", "10.1.0.2/30")
+                },
+                Endpoint {
+                    link: Some("0002:01:00".into()),
+                    port: Some("sw1:p1".into()),
+                    ..endpoint("p1f1", "10.1.1.2/30")
+                },
+                Endpoint {
+                    link: Some("0000:01:00".into()),
+                    port: Some("sw1:p0".into()),
+                    ..endpoint("p0f0", "10.2.0.1/30")
+                },
+                Endpoint {
+                    link: Some("0002:01:00".into()),
+                    port: Some("sw1:p0".into()),
+                    ..endpoint("p0f1", "10.2.1.1/30")
+                },
+            ],
+            vec![
+                Endpoint {
+                    link: Some("0000:01:00".into()),
+                    port: Some("sw2:p1".into()),
+                    ..endpoint("p1f0", "10.2.0.2/30")
+                },
+                Endpoint {
+                    link: Some("0002:01:00".into()),
+                    port: Some("sw2:p1".into()),
+                    ..endpoint("p1f1", "10.2.1.2/30")
+                },
+                Endpoint {
+                    link: Some("0000:01:00".into()),
+                    port: Some("sw2:p0".into()),
+                    ..endpoint("p0f0", "10.3.0.1/30")
+                },
+                Endpoint {
+                    link: Some("0002:01:00".into()),
+                    port: Some("sw2:p0".into()),
+                    ..endpoint("p0f1", "10.3.1.1/30")
+                },
+            ],
+            vec![
+                Endpoint {
+                    link: Some("0000:01:00".into()),
+                    port: Some("sw3:p1".into()),
+                    ..endpoint("p1f0", "10.3.0.2/30")
+                },
+                Endpoint {
+                    link: Some("0002:01:00".into()),
+                    port: Some("sw3:p1".into()),
+                    ..endpoint("p1f1", "10.3.1.2/30")
+                },
+            ],
+        ];
+        // A ring requires the closing 3 <-> 0 cable; a hairpin chain does not.
+        assert!(plan_shape_routes(&endpoints, 0, 2, Shape::HairpinRing, Links::All).is_err());
+        let plans: Vec<_> = (0..4)
+            .map(|r| plan_shape_routes(&endpoints, r, 2, Shape::HairpinChain, Links::All).unwrap())
+            .collect();
+        assert_both_ends_agree(&plans, "4-spark hairpin chain");
+        assert_eq!(plans[0][1], vec![(0, 0), (1, 1)]);
+        assert_eq!(plans[0][2], vec![(0, 0), (1, 1)]);
+        assert_eq!(plans[0][3], vec![(0, 0), (1, 1)]);
+        assert_eq!(plans[1][3], vec![(2, 0), (3, 1)]);
+        assert_eq!(plans[3][0], vec![(0, 0), (1, 1)]);
+        for rank in 0..4 {
+            let fabric = Fabric {
+                gid_indices: vec![3; endpoints[rank].len()],
+                traffic_class: 0,
+                endpoints: endpoints[rank].clone(),
+            };
+            let topo = fabric
+                .topology(&endpoints, rank, Shape::HairpinChain, Links::All)
+                .unwrap();
+            assert!(!topo.shape.relays());
+            assert_eq!(topo.rails, 2);
+            for peer in 0..4 {
+                if peer == rank {
+                    assert!(topo.routes[peer].is_empty());
+                    assert!(!topo.direct[peer]);
+                    continue;
+                }
+                assert_eq!(topo.direct[peer], peer.abs_diff(rank) == 1);
+                assert_eq!(topo.hairpin_transit[peer], peer.abs_diff(rank) > 1);
+                let local_devs: Vec<&Endpoint> = topo.routes[peer]
+                    .iter()
+                    .map(|&(l, _)| &endpoints[rank][l as usize])
+                    .collect();
+                assert_eq!(shared_links(local_devs.iter().copied()), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn shape_flags_round_trip_through_from_flags() {
+        for shape in [
+            Shape::Mesh,
+            Shape::Ring,
+            Shape::Chain,
+            Shape::HairpinRing,
+            Shape::HairpinChain,
+        ] {
+            let flags = shape.flags();
+            assert_eq!(
+                Shape::from_flags(
+                    flags.contains(&"--roce-ring"),
+                    flags.contains(&"--roce-chain"),
+                    flags.contains(&"--roce-proxy"),
+                ),
+                shape
+            );
+            assert_eq!(
+                Shape::from_persisted(
+                    flags.contains(&"--roce-ring"),
+                    flags.contains(&"--roce-chain"),
+                    shape.is_hairpin(),
+                )
+                .unwrap(),
+                shape
+            );
+        }
+        assert!(Shape::from_persisted(true, true, false).is_err());
+        assert!(Shape::from_persisted(false, false, true).is_err());
+    }
+
+    #[test]
+    fn switched_hairpin_ring_and_chain_plan_end_to_end_matching_subnets_without_transit() {
+        // Four ranks on three isolated switched subnets A < B < C, no LLDP neighbors, no port
+        // tie-breaker. On rank 0, A and B share a PCIe link; on ranks 1..3, B and C share a PCIe
+        // link. Neighbor scoring picks A/C for edge 0-1 and A/B for edge 1-2, so stitching
+        // neighbor slots would pair rank 0's C with rank 2's B. End-to-end pair planning must
+        // select A/A and C/C for (0, 2) and clear hairpin_transit for every switched pair.
+        let endpoints: Vec<Vec<Endpoint>> = (0..4)
+            .map(|rank| {
+                let (link_a, link_b, link_c) = if rank == 0 {
+                    ("pcie0", "pcie0", "pcie1")
+                } else {
+                    ("pcie0", "pcie1", "pcie1")
+                };
+                vec![
+                    Endpoint {
+                        link: Some(link_a.into()),
+                        ..endpoint("a", &format!("10.1.0.{}/24", rank + 1))
+                    },
+                    Endpoint {
+                        link: Some(link_b.into()),
+                        ..endpoint("b", &format!("10.2.0.{}/24", rank + 1))
+                    },
+                    Endpoint {
+                        link: Some(link_c.into()),
+                        ..endpoint("c", &format!("10.3.0.{}/24", rank + 1))
+                    },
+                ]
+            })
+            .collect();
+
+        for shape in [Shape::HairpinRing, Shape::HairpinChain] {
+            for links in [Links::All, Links::Shared] {
+                let plans: Vec<_> = (0..4)
+                    .map(|rank| plan_shape_routes(&endpoints, rank, 2, shape, links).unwrap())
+                    .collect();
+                assert_both_ends_agree(&plans, &format!("{shape:?} {links:?}"));
+                assert_eq!(plans[0][2], vec![(0, 0), (2, 2)], "{shape:?} {links:?}");
+                assert_eq!(plans[2][0], vec![(0, 0), (2, 2)], "{shape:?} {links:?}");
+                for rank in 0..4 {
+                    let fabric = Fabric {
+                        gid_indices: vec![3; endpoints[rank].len()],
+                        traffic_class: 0,
+                        endpoints: endpoints[rank].clone(),
+                    };
+                    let topo = fabric.topology(&endpoints, rank, shape, links).unwrap();
+                    assert_eq!(
+                        topo.hairpin_transit,
+                        vec![false; 4],
+                        "{shape:?} {links:?} rank {rank}"
+                    );
+                    for peer in (0..4).filter(|&p| p != rank) {
+                        assert_eq!(topo.routes[peer].len(), 2);
+                        for &(l, r) in &topo.routes[peer] {
+                            assert!(
+                                same_link(
+                                    &endpoints[rank][l as usize],
+                                    &endpoints[peer][r as usize]
+                                ),
+                                "{shape:?} {links:?} rank {rank} -> {peer}: ({l}, {r}) crossed subnets"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The RDMA tree of DGX Spark `host` whose cage B port (p1) joins a lossless RoCE switch with
+    /// both PCIe functions, on 10.77.1.0/24 and 10.77.3.0/24, and whose cage A port (p0) joins a
+    /// separate best-effort transfer network through the function behind PCIe domain 0002, on
+    /// 10.77.2.0/24. The cage A function behind domain 0000 has no IPv4 address, so its only RoCEv2
+    /// GID is IPv6 link-local. Both ports report the adapter's switch ID, as mlx5 does.
+    #[cfg(target_os = "linux")]
+    fn spark_host(root: &Path, host: u8) {
+        for (name, function, port, subnet) in [
+            ("rocep1s0f0", "0000:01:00.0", "p0", None),
+            ("rocep1s0f1", "0000:01:00.1", "p1", Some(1)),
+            ("roceP2p1s0f0", "0002:01:00.0", "p0", Some(2)),
+            ("roceP2p1s0f1", "0002:01:00.1", "p1", Some(3)),
+        ] {
+            match subnet {
+                Some(subnet) => device(
+                    root,
+                    name,
+                    "4: ACTIVE",
+                    &[(3, "RoCE v2", Ipv4Addr::new(10, 77, subnet, host))],
+                ),
+                None => {
+                    device(root, name, "4: ACTIVE", &[]);
+                    let gids = root.join(name).join("ports/1");
+                    std::fs::write(
+                        gids.join("gids/3"),
+                        "fe80:0000:0000:0000:7979:6812:f611:848a\n",
+                    )
+                    .unwrap();
+                    std::fs::write(gids.join("gid_attrs/types/3"), "RoCE v2\n").unwrap();
+                }
+            }
+            let function = root.join("pci").join(function);
+            let net = function.join(format!("net/net-{name}"));
+            std::fs::create_dir_all(&net).unwrap();
+            let switch_id = format!("f96bc0000399c5{host:02x}\n");
+            std::fs::write(net.join("phys_switch_id"), switch_id).unwrap();
+            std::fs::write(net.join("phys_port_name"), format!("{port}\n")).unwrap();
+            std::os::unix::fs::symlink(&function, root.join(name).join("device")).unwrap();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn names(endpoints: &[Endpoint]) -> Vec<&str> {
+        endpoints.iter().map(|e| e.name.as_str()).collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_selection_keeps_rails_off_a_best_effort_port_that_planning_otherwise_uses() {
+        let roots: Vec<_> = (0..4u8)
+            .map(|rank| {
+                let root = scratch(&format!("spark-host-{rank}"));
+                spark_host(&root, 15 + rank);
+                root
+            })
+            .collect();
+        let discover = |selection: &Selection| -> Vec<Fabric> {
+            roots
+                .iter()
+                .map(|root| discover_in(root, selection, |_, _| Some(24), |_| Default::default()))
+                .collect::<Result<_>>()
+                .unwrap()
+        };
+        let every_rank = |fabrics: &[Fabric]| -> Vec<Vec<Endpoint>> {
+            fabrics.iter().map(|f| f.endpoints.clone()).collect()
+        };
+
+        // Every rank holds the transfer subnet, so it is as eligible as the switch's subnets. Rails
+        // behind separate PCIe links on separate physical ports put one rail of every peer on it.
+        let unselected = discover(&Selection::default());
+        let endpoints = every_rank(&unselected);
+        assert_eq!(names(&endpoints[0]), ["roceP2p1s0f0", "roceP2p1s0f1", "rocep1s0f1"]);
+        let plans: Vec<_> = (0..4)
+            .map(|rank| {
+                let topology = unselected[rank]
+                    .topology(&endpoints, rank, Shape::Mesh, Links::All)
+                    .unwrap();
+                assert_eq!(topology.traffic_class, 0);
+                topology.routes
+            })
+            .collect();
+        assert_both_ends_agree(&plans, "unselected");
+        for rank in 0..4 {
+            for peer in (0..4).filter(|&p| p != rank) {
+                assert_eq!(
+                    route_devices(&endpoints, rank, &plans[rank][peer]),
+                    sorted(["roceP2p1s0f0", "rocep1s0f1"]),
+                    "rank {rank} to {peer}"
+                );
+            }
+        }
+        // Without physical port records, the lower transfer subnet (10.77.2.0/24 before
+        // 10.77.3.0/24) breaks the tie the same way.
+        let portless: Vec<Vec<Endpoint>> = endpoints
+            .iter()
+            .map(|devices| {
+                devices
+                    .iter()
+                    .map(|e| Endpoint {
+                        port: None,
+                        ..e.clone()
+                    })
+                    .collect()
+            })
+            .collect();
+        let routes = plan_routes(&portless, 0, 2, Links::All).unwrap();
+        for peer in 1..4 {
+            assert_eq!(
+                route_devices(&portless, 0, &routes[peer]),
+                sorted(["roceP2p1s0f0", "rocep1s0f1"])
+            );
+        }
+
+        // Selecting both functions of the switch port removes the transfer port from every
+        // endpoint list, so every rank plans both rails over the switch, with the selected class.
+        let selection = Selection {
+            devices: vec!["rocep1s0f1".into(), "roceP2p1s0f1".into()],
+            traffic_class: 106,
+        };
+        let selected = discover(&selection);
+        let endpoints = every_rank(&selected);
+        for devices in &endpoints {
+            assert_eq!(names(devices), ["roceP2p1s0f1", "rocep1s0f1"]);
+            assert!(devices.iter().all(|e| e.ipv4.unwrap().0.octets()[2] != 2));
+        }
+        let plans: Vec<_> = (0..4)
+            .map(|rank| {
+                let topology = selected[rank]
+                    .topology(&endpoints, rank, Shape::Mesh, Links::All)
+                    .unwrap();
+                assert_eq!((topology.rails, topology.traffic_class), (2, 106));
+                assert_eq!(topology.hcas, ["roceP2p1s0f1", "rocep1s0f1"]);
+                topology.routes
+            })
+            .collect();
+        assert_both_ends_agree(&plans, "selected");
+        for rank in 0..4 {
+            for peer in (0..4).filter(|&p| p != rank) {
+                assert_eq!(
+                    route_devices(&endpoints, rank, &plans[rank][peer]),
+                    sorted(["roceP2p1s0f1", "rocep1s0f1"]),
+                    "rank {rank} to {peer}"
+                );
+            }
+        }
+        for root in roots {
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_selection_names_the_device_it_cannot_use_instead_of_dropping_it() {
+        let root = scratch("selection-errors");
+        spark_host(&root, 15);
+        device(
+            &root,
+            "rocep9s0f0",
+            "1: DOWN",
+            &[(3, "RoCE v2", Ipv4Addr::new(10, 77, 9, 15))],
+        );
+        let discover = |devices: &[&str]| {
+            let selection = Selection {
+                devices: devices.iter().map(|&name| name.to_owned()).collect(),
+                traffic_class: 106,
+            };
+            discover_in(&root, &selection, |_, _| Some(24), |_| Default::default())
+        };
+        for (name, problem) in [
+            ("mlx5_7", "is not an RDMA device on this host"),
+            ("rocep9s0f0", "has no active port 1"),
+            ("rocep1s0f0", "has no RoCEv2 IPv4 GID"),
+        ] {
+            let error = discover(&["rocep1s0f1", name]).unwrap_err().to_string();
+            assert!(
+                error.contains(&format!("selected RoCE device {name} {problem}")),
+                "{error}"
+            );
+        }
+        let error = discover(&["a", "b", "c", "d", "e"]).unwrap_err().to_string();
+        assert!(error.contains("names 5 devices; a host opens at most 4"), "{error}");
+        // Discovery checks the list as the configuration file does, for callers that skip it.
+        for (devices, problem) in [
+            (&["rocep1s0f1", "rocep1s0f1"][..], "names rocep1s0f1 twice"),
+            (&[" rocep1s0f1"][..], "\" rocep1s0f1\" is not an RDMA device name"),
+            (&["mlx5/0"][..], "\"mlx5/0\" is not an RDMA device name"),
+            (&[""][..], "\"\" is not an RDMA device name"),
+        ] {
+            let error = discover(devices).unwrap_err().to_string();
+            assert!(error.contains(&format!("the RoCE device selection {problem}")), "{error}");
+        }
+        let fabric = discover(&["rocep1s0f1"]).unwrap();
+        assert_eq!(names(&fabric.endpoints), ["rocep1s0f1"]);
+        assert_eq!((fabric.gid_indices.as_slice(), fabric.traffic_class), (&[3][..], 106));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

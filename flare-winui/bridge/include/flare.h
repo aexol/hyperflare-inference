@@ -92,13 +92,14 @@ typedef struct flare_dashboard_point {
    core defaults. Optional booleans: 0 inherit, 1 off, 2 on. Read-only output
    fields are ignored on input; authentication secrets are never returned. */
 typedef struct flare_runtime_settings {
+    int32_t gpu, active_gpu; /* Visible device index; active_gpu is -1 when stopped. */
     flare_string memory_limit, kv_cache_limit, host;
     flare_string prefix_cache_memory, prefix_cache_disk, prefix_cache_disk_limit;
     flare_string embedding_table_storage, embedding_table_cache_size;
     flare_string prefix_cache_max_age, prefix_cache_drain_on_shutdown;
     uint64_t max_concurrency, mtp_draft_tokens;
     uint32_t port, verify_weights, has_max_concurrency, has_mtp_draft_tokens;
-    uint32_t history_drafts, adaptive_verification, pending_reload, has_api_key;
+    uint32_t adaptive_verification, pending_reload, has_api_key;
     uint32_t prefix_cache_disk_enabled;
     uint64_t last_settings_operation;
     flare_string settings_error, active_bind;
@@ -206,6 +207,7 @@ uint32_t flare_snapshot_status(const flare_snapshot* snapshot, flare_status* val
 uint32_t flare_snapshot_dashboard(const flare_snapshot* snapshot, flare_dashboard* value);
 size_t flare_snapshot_dashboard_point_count(const flare_snapshot* snapshot);
 uint32_t flare_snapshot_dashboard_point(const flare_snapshot* snapshot, size_t index, flare_dashboard_point* value);
+uint64_t flare_default_kv_target(void);
 uint32_t flare_snapshot_runtime_settings(const flare_snapshot* snapshot, flare_runtime_settings* value);
 uint64_t flare_app_set_runtime_settings(flare_app* app, const flare_runtime_settings* value);
 size_t flare_snapshot_model_count(const flare_snapshot* snapshot);

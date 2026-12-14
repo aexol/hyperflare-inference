@@ -65,6 +65,21 @@ impl PublishResult {
     }
 }
 
+/// Reuse priority multiplier for cross-request reused checkpoints in GDSF
+/// eviction ordering (`f = 4` for reused entries, `1` for un-reused entries).
+const REUSE_PRIORITY_MULTIPLIER: u128 = 4;
+
+/// Cold-start prefill cost fallback (8,000 tokens/s = 125,000 ns/token) used
+/// when a checkpoint is published before prefill graphs have been measured.
+pub(crate) const FALLBACK_NS_PER_TOKEN: u64 = 125_000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CheckpointCost {
+    pub prefill_ns: u64,
+    pub snapshot_backing_pages: usize,
+    pub host_restore_ns: Option<u64>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Checkpoint {
     id: CheckpointId,
@@ -77,10 +92,17 @@ pub struct Checkpoint {
     ready: bool,
     last_use: Fence,
     child_count: usize,
+    only_child: Option<CheckpointId>,
     direct_pins: u64,
     pins: u64,
     accessed: u64,
     role: RetentionRole,
+    preserve_boundary: bool,
+    reused: bool,
+    prefill_ns: u64,
+    snapshot_backing_pages: usize,
+    host_restore_ns: Option<u64>,
+    clock_base_l: u128,
 }
 
 impl Checkpoint {
@@ -122,9 +144,26 @@ impl Checkpoint {
     pub fn child_count(&self) -> usize {
         self.child_count
     }
+    pub(crate) fn only_child(&self) -> Option<CheckpointId> {
+        self.only_child
+    }
+    pub fn prefill_ns(&self) -> u64 {
+        self.prefill_ns
+    }
+    pub fn host_restore_ns(&self) -> Option<u64> {
+        self.host_restore_ns
+    }
+    #[cfg(test)]
+    pub(crate) fn preserves_boundary(&self) -> bool {
+        self.preserve_boundary
+    }
+    #[cfg(test)]
+    pub(crate) fn last_use_fence(&self) -> Fence {
+        self.last_use
+    }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Lookup {
     pub checkpoint: Option<CheckpointId>,
     pub consumed_tokens: u64,
@@ -213,6 +252,11 @@ pub struct PrefixCheckpointCache {
     ready_checkpoints: usize,
     unready_checkpoints: usize,
     tail_pages: usize,
+    ready_tail_pages: usize,
+    direct_pinned_checkpoints: usize,
+    /// Monotonic GDSF inflation clock (ns per freed VRAM page) advanced on leaf
+    /// evictions so recomputation value and recency unify without turnover cliffs.
+    inflation_l: u128,
 }
 
 impl PrefixCheckpointCache {
@@ -241,6 +285,9 @@ impl PrefixCheckpointCache {
             ready_checkpoints: 0,
             unready_checkpoints: 0,
             tail_pages: 0,
+            ready_tail_pages: 0,
+            direct_pinned_checkpoints: 0,
+            inflation_l: 0,
         })
     }
 
@@ -248,6 +295,7 @@ impl PrefixCheckpointCache {
     fn count(&mut self, node: &Checkpoint) {
         if node.ready {
             self.ready_checkpoints += 1;
+            self.ready_tail_pages += node.tail_pages.len();
         } else {
             self.unready_checkpoints += 1;
         }
@@ -256,8 +304,10 @@ impl PrefixCheckpointCache {
 
     /// Remove a checkpoint leaving `nodes` from the counts `stats` reports.
     fn uncount(&mut self, node: &Checkpoint) {
+        debug_assert_eq!(node.direct_pins, 0);
         if node.ready {
             self.ready_checkpoints -= 1;
+            self.ready_tail_pages -= node.tail_pages.len();
         } else {
             self.unready_checkpoints -= 1;
         }
@@ -277,19 +327,23 @@ impl PrefixCheckpointCache {
         })
     }
 
-    #[cfg(feature = "server")]
     pub(crate) fn has_pins(&self) -> bool {
-        self.nodes.values().any(|node| node.direct_pins != 0)
+        self.direct_pinned_checkpoints != 0
     }
 
     pub(crate) fn single_child(&self, id: CheckpointId) -> Option<CheckpointId> {
-        if self.nodes.get(&id)?.child_count != 1 {
-            return None;
-        }
-        self.nodes
-            .values()
-            .find(|node| node.parent == Some(id))
-            .map(|node| node.id)
+        let node = self.nodes.get(&id)?;
+        debug_assert_eq!(
+            node.only_child,
+            (node.child_count == 1).then(|| {
+                self.nodes
+                    .values()
+                    .find(|child| child.parent == Some(id))
+                    .map(|child| child.id)
+                    .unwrap()
+            })
+        );
+        node.only_child
     }
 
     /// The GPU-ready checkpoint published under `prefix`, if any.
@@ -334,11 +388,114 @@ impl PrefixCheckpointCache {
         Ok(self.clock)
     }
 
+    /// Whether a checkpoint carries cross-request reuse protection weight.
+    fn is_protected(&self, node: &Checkpoint) -> bool {
+        node.reused
+    }
+
+    fn node_span_tokens(&self, node: &Checkpoint) -> u64 {
+        let parent_tokens = node
+            .parent
+            .and_then(|parent| self.nodes.get(&parent))
+            .map_or(0, |parent| parent.prefix.consumed_tokens);
+        node.prefix.consumed_tokens.saturating_sub(parent_tokens)
+    }
+
+    fn effective_prefill_ns(&self, node: &Checkpoint) -> u64 {
+        if node.prefill_ns > 0 {
+            node.prefill_ns
+        } else {
+            self.node_span_tokens(node)
+                .saturating_mul(FALLBACK_NS_PER_TOKEN)
+        }
+    }
+
+    fn miss_cost_ns(&self, node: &Checkpoint, role_preserving: bool) -> u64 {
+        if role_preserving {
+            return 0;
+        }
+        let prefill = self.effective_prefill_ns(node);
+        match node.host_restore_ns {
+            Some(restore_ns) => prefill.min(restore_ns),
+            None => prefill,
+        }
+    }
+
+    fn freed_pages(node: &Checkpoint, freeable_snapshot_pages: Option<usize>) -> u64 {
+        let snap = freeable_snapshot_pages.unwrap_or(node.snapshot_backing_pages);
+        if node.child_count == 0 {
+            node.tail_pages.len().saturating_add(snap).max(1) as u64
+        } else {
+            snap.max(1) as u64
+        }
+    }
+
+    /// GDSF eviction priority (ns per freed VRAM page, smallest evicted first).
+    pub(crate) fn gdsf_priority(
+        &self,
+        node: &Checkpoint,
+        role_preserving: bool,
+        freeable_snapshot_pages: Option<usize>,
+    ) -> u128 {
+        let miss = self.miss_cost_ns(node, role_preserving);
+        if miss == 0 {
+            return 0;
+        }
+        let mult = if node.reused {
+            REUSE_PRIORITY_MULTIPLIER
+        } else {
+            1
+        };
+        let freed = u128::from(Self::freed_pages(node, freeable_snapshot_pages));
+        let density = u128::from(miss).saturating_mul(mult) / freed;
+        node.clock_base_l.saturating_add(density)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn eviction_key(&self, node: &Checkpoint) -> (u128, RetentionRank, CheckpointId) {
+        let role_preserving = self.is_role_preserving(node);
+        (
+            self.gdsf_priority(node, role_preserving, None),
+            node.retention_rank(),
+            node.id,
+        )
+    }
+
+    /// Record or clear the host-RAM restore latency for a checkpoint without
+    /// advancing its recency clock.
+    pub fn set_host_restore_ns(&mut self, id: CheckpointId, restore_ns: Option<u64>) {
+        if let Some(node) = self.nodes.get_mut(&id) {
+            node.host_restore_ns = restore_ns;
+        }
+    }
+
+    /// Clear all host-resident restore latency hints (for example, after the host
+    /// store evicts or expires records so VRAM eviction never relies on stale hints).
+    pub fn clear_host_restore_hints(&mut self) {
+        for node in self.nodes.values_mut() {
+            node.host_restore_ns = None;
+        }
+    }
+
+    fn mark_reused(&mut self, id: CheckpointId) {
+        let node = self.nodes.get_mut(&id).unwrap();
+        node.reused = true;
+    }
+
     /// Refresh this snapshot's demand; sharing ancestor pages does not reuse their snapshots.
     pub fn touch(&mut self, id: CheckpointId, use_epoch: u64) -> Result<()> {
         self.checkpoint(id)?;
+        let base_l = self.inflation_l;
         let node = self.nodes.get_mut(&id).unwrap();
         node.accessed = node.accessed.max(use_epoch);
+        node.clock_base_l = node.clock_base_l.max(base_l);
+        Ok(())
+    }
+
+    /// Refresh demand recency and record a cross-request prefix reuse hit.
+    pub fn touch_hit(&mut self, id: CheckpointId, use_epoch: u64) -> Result<()> {
+        self.touch(id, use_epoch)?;
+        self.mark_reused(id);
         Ok(())
     }
 
@@ -349,12 +506,40 @@ impl PrefixCheckpointCache {
         Ok(())
     }
 
+    /// Marks an interior boundary checkpoint (such as a message anchor preceding
+    /// an open reasoning block) so single-child compaction into a descendant is
+    /// not treated as role-preserving cost-zero compaction.
+    pub(crate) fn preserve_boundary(&mut self, id: CheckpointId) -> Result<()> {
+        self.checkpoint(id)?;
+        self.nodes.get_mut(&id).unwrap().preserve_boundary = true;
+        Ok(())
+    }
+
     pub fn publish_with_retention(
         &mut self,
         history: &PrefixHistory,
         proposal: &Publication,
         role: RetentionRole,
         use_epoch: u64,
+    ) -> Result<PublishResult> {
+        self.publish_with_retention_and_cost(
+            history,
+            proposal,
+            role,
+            use_epoch,
+            true,
+            CheckpointCost::default(),
+        )
+    }
+
+    pub(crate) fn publish_with_retention_and_cost(
+        &mut self,
+        history: &PrefixHistory,
+        proposal: &Publication,
+        role: RetentionRole,
+        use_epoch: u64,
+        record_existing_hit: bool,
+        cost: CheckpointCost,
     ) -> Result<PublishResult> {
         self.history_matches(history)?;
         let prefix = history.key_at(proposal.consumed_tokens).ok_or(
@@ -419,16 +604,31 @@ impl PrefixCheckpointCache {
         }
         if let Some(id) = self.prefixes.get(&prefix).copied() {
             let existing = self.nodes.get_mut(&id).unwrap();
-            existing.accessed = existing.accessed.max(use_epoch);
             existing.role = existing.role.max(role);
+            existing.prefill_ns = existing.prefill_ns.max(cost.prefill_ns);
+            if let Some(restore_ns) = cost.host_restore_ns {
+                existing.host_restore_ns = Some(
+                    existing
+                        .host_restore_ns
+                        .map_or(restore_ns, |prev| prev.min(restore_ns)),
+                );
+            }
             let ready = existing.ready;
-            self.touch(id, use_epoch)?;
+            if record_existing_hit {
+                self.touch_hit(id, use_epoch)?;
+            } else {
+                self.touch(id, use_epoch)?;
+            }
             for ancestor in parent_chain {
                 let node = self.nodes.get_mut(&ancestor).unwrap();
                 node.last_use = node.last_use.max(proposal.ready_after);
             }
             return Ok(PublishResult::Existing { id, ready });
         }
+        let inherited_reuse = proposal.parent.is_some_and(|parent_id| {
+            let parent = &self.nodes[&parent_id];
+            self.is_protected(parent) && parent_len.saturating_mul(2) >= tail_tokens
+        });
         let next_id = self
             .next_id
             .checked_add(1)
@@ -446,16 +646,29 @@ impl PrefixCheckpointCache {
             ready,
             last_use: proposal.ready_after,
             child_count: 0,
+            only_child: None,
             direct_pins: 0,
             pins: 0,
             accessed: use_epoch,
             role,
+            preserve_boundary: false,
+            reused: inherited_reuse,
+            prefill_ns: cost.prefill_ns,
+            snapshot_backing_pages: cost.snapshot_backing_pages,
+            host_restore_ns: cost.host_restore_ns,
+            clock_base_l: self.inflation_l,
         };
         self.next_id = next_id;
         self.owned_pages.extend(candidate_pages);
         self.owned_snapshots.insert(proposal.snapshot.id);
         if let Some(parent) = proposal.parent {
-            self.nodes.get_mut(&parent).unwrap().child_count += 1;
+            let parent_node = self.nodes.get_mut(&parent).unwrap();
+            parent_node.child_count += 1;
+            parent_node.only_child = if parent_node.child_count == 1 {
+                Some(id)
+            } else {
+                None
+            };
         }
         for ancestor in parent_chain {
             let node = self.nodes.get_mut(&ancestor).unwrap();
@@ -478,12 +691,7 @@ impl PrefixCheckpointCache {
             .max_by_key(|node| node.prefix.consumed_tokens)
             .map(|node| node.id);
         match selected {
-            None => Ok(Lookup {
-                checkpoint: None,
-                consumed_tokens: 0,
-                pages: Vec::new(),
-                snapshot: None,
-            }),
+            None => Ok(Lookup::default()),
             Some(id) => {
                 let node = &self.nodes[&id];
                 Ok(Lookup {
@@ -514,7 +722,11 @@ impl PrefixCheckpointCache {
         {
             return Err("checkpoint reference count exhausted".into());
         }
-        self.nodes.get_mut(&id).unwrap().direct_pins += 1;
+        let node = self.nodes.get_mut(&id).unwrap();
+        if node.direct_pins == 0 {
+            self.direct_pinned_checkpoints += 1;
+        }
+        node.direct_pins += 1;
         for ancestor in chain {
             self.nodes.get_mut(&ancestor).unwrap().pins += 1;
         }
@@ -526,7 +738,11 @@ impl PrefixCheckpointCache {
             return Err("checkpoint has no direct pin to release".into());
         }
         let chain = self.chain(id)?;
-        self.nodes.get_mut(&id).unwrap().direct_pins -= 1;
+        let node = self.nodes.get_mut(&id).unwrap();
+        node.direct_pins -= 1;
+        if node.direct_pins == 0 {
+            self.direct_pinned_checkpoints -= 1;
+        }
         for ancestor in chain {
             self.nodes.get_mut(&ancestor).unwrap().pins -= 1;
         }
@@ -545,12 +761,239 @@ impl PrefixCheckpointCache {
         Ok(())
     }
 
+    fn demotion_subtree_state(
+        &self,
+        exclude_leaf: Option<CheckpointId>,
+    ) -> (
+        HashSet<CheckpointId>,
+        HashMap<CheckpointId, u64>,
+        HashMap<CheckpointId, bool>,
+    ) {
+        let excluded: HashSet<CheckpointId> = exclude_leaf
+            .and_then(|leaf| self.chain(leaf).ok())
+            .map(|chain| chain.into_iter().collect())
+            .unwrap_or_default();
+        let mut subtree_accessed: HashMap<CheckpointId, u64> =
+            HashMap::with_capacity(self.nodes.len());
+        let mut subtree_protected: HashMap<CheckpointId, bool> =
+            HashMap::with_capacity(self.nodes.len());
+        for node in self.nodes.values().rev() {
+            let acc = subtree_accessed
+                .get(&node.id)
+                .copied()
+                .unwrap_or(0)
+                .max(node.accessed);
+            subtree_accessed.insert(node.id, acc);
+            let prot = subtree_protected
+                .get(&node.id)
+                .copied()
+                .unwrap_or(false)
+                || self.is_protected(node);
+            subtree_protected.insert(node.id, prot);
+            if let Some(parent) = node.parent {
+                debug_assert!(parent < node.id);
+                let p_acc = subtree_accessed.entry(parent).or_insert(0);
+                *p_acc = (*p_acc).max(acc);
+                let p_prot = subtree_protected.entry(parent).or_insert(false);
+                *p_prot |= prot;
+            }
+        }
+        (excluded, subtree_accessed, subtree_protected)
+    }
+
+    fn demotion_key(
+        node: &Checkpoint,
+        subtree_accessed: &HashMap<CheckpointId, u64>,
+        subtree_protected: &HashMap<CheckpointId, bool>,
+    ) -> (bool, u64, bool, RetentionRole, CheckpointId) {
+        (
+            subtree_protected.get(&node.id).copied().unwrap_or(false),
+            subtree_accessed.get(&node.id).copied().unwrap_or(node.accessed),
+            node.child_count > 0,
+            node.role,
+            node.id,
+        )
+    }
+
+    /// Returns all idle, unpinned, GPU-quiescent checkpoints that still hold at least one
+    /// device-VRAM page (`page_id < device_pages`), excluding `exclude_leaf` and its ancestor
+    /// chain when specified, ordered from lowest to highest demotion priority.
+    ///
+    /// Descendant reuse protection and access recency propagate upward in one pass so shared
+    /// system-prompt roots reflect active child sessions and every descendant demotes before its
+    /// own ancestor (tie-breaking equal `subtree_accessed` via `child_count > 0`). Within each
+    /// protection tier, access recency precedes `child_count > 0` and `RetentionRole`, so hot
+    /// session leaves are not demoted ahead of cold sessions' interior checkpoints.
+    pub fn demotable_device_checkpoints_excluding(
+        &self,
+        device_pages: u32,
+        exclude_leaf: Option<CheckpointId>,
+    ) -> Vec<CheckpointId> {
+        let (excluded, subtree_accessed, subtree_protected) =
+            self.demotion_subtree_state(exclude_leaf);
+        let mut candidates: Vec<_> = self
+            .nodes
+            .values()
+            .filter(|node| {
+                node.ready
+                    && node.pins == 0
+                    && node.last_use <= self.completed
+                    && !excluded.contains(&node.id)
+                    && node.tail_pages.iter().any(|p| p.0 < device_pages)
+            })
+            .map(|node| {
+                (
+                    Self::demotion_key(node, &subtree_accessed, &subtree_protected),
+                    node.id,
+                )
+            })
+            .collect();
+        candidates.sort_unstable_by_key(|&(key, _)| key);
+        candidates.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// Selects the lowest-priority idle, unpinned, GPU-quiescent checkpoint that still holds at
+    /// least one device-VRAM page (`page_id < device_pages`), excluding `exclude_leaf` and its
+    /// ancestor chain when specified.
+    pub fn demotable_device_checkpoint_excluding(
+        &self,
+        device_pages: u32,
+        exclude_leaf: Option<CheckpointId>,
+    ) -> Option<CheckpointId> {
+        let (excluded, subtree_accessed, subtree_protected) =
+            self.demotion_subtree_state(exclude_leaf);
+        self.nodes
+            .values()
+            .filter(|node| {
+                node.ready
+                    && node.pins == 0
+                    && node.last_use <= self.completed
+                    && !excluded.contains(&node.id)
+                    && node.tail_pages.iter().any(|p| p.0 < device_pages)
+            })
+            .min_by_key(|node| Self::demotion_key(node, &subtree_accessed, &subtree_protected))
+            .map(|node| node.id)
+    }
+
+    /// Selects the nearest idle, unpinned, GPU-quiescent ancestor in `leaf`'s chain (from leaf
+    /// toward root) that still holds at least one host VMM page (`page_id >= device_pages`).
+    pub fn promotable_host_checkpoint(
+        &self,
+        leaf: CheckpointId,
+        device_pages: u32,
+    ) -> Option<CheckpointId> {
+        let chain = self.chain(leaf).ok()?;
+        chain.into_iter().find(|id| {
+            let node = &self.nodes[id];
+            node.ready
+                && node.pins == 0
+                && node.last_use <= self.completed
+                && node.tail_pages.iter().any(|p| p.0 >= device_pages)
+        })
+    }
+
+    /// Counts host VMM pages (`page_id >= device_pages`) held by idle, unpinned, GPU-quiescent
+    /// checkpoints along `leaf`'s ancestor chain.
+    pub fn promotable_host_page_count(&self, leaf: CheckpointId, device_pages: u32) -> usize {
+        let Ok(chain) = self.chain(leaf) else {
+            return 0;
+        };
+        chain
+            .into_iter()
+            .filter_map(|id| {
+                let node = &self.nodes[&id];
+                (node.ready && node.pins == 0 && node.last_use <= self.completed)
+                    .then(|| node.tail_pages.iter().filter(|p| p.0 >= device_pages).count())
+            })
+            .sum()
+    }
+
+    /// Atomically replaces physical page IDs owned by an idle, unpinned, GPU-quiescent
+    /// checkpoint after its KV planes have been copied to the destination page slots.
+    pub fn remap_tail_pages(
+        &mut self,
+        id: CheckpointId,
+        swaps: &[(PageId, PageId)],
+    ) -> Result<()> {
+        if swaps.is_empty() {
+            return Ok(());
+        }
+        let node = self.checkpoint(id)?;
+        if !node.ready || node.pins != 0 || node.last_use > self.completed {
+            return Err("cannot remap pages of an active, pinned, or unreadied checkpoint".into());
+        }
+        let mut mapping = HashMap::with_capacity(swaps.len());
+        let mut destinations = HashSet::with_capacity(swaps.len());
+        for &(old, new) in swaps {
+            if old == new || new.0 >= self.page_capacity {
+                return Err("invalid page migration destination".into());
+            }
+            if mapping.insert(old, new).is_some() || !destinations.insert(new) {
+                return Err("duplicate source or destination page in migration".into());
+            }
+            if !self.owned_pages.contains(&old) || self.owned_pages.contains(&new) {
+                return Err("page migration violates cache ownership".into());
+            }
+        }
+        let node = self.nodes.get_mut(&id).unwrap();
+        let mut matched = 0usize;
+        for page in &node.tail_pages {
+            if mapping.contains_key(page) {
+                matched += 1;
+            }
+        }
+        if matched != swaps.len() {
+            return Err("page migration source does not belong to target checkpoint".into());
+        }
+        for page in &mut node.tail_pages {
+            if let Some(&new) = mapping.get(page) {
+                self.owned_pages.remove(page);
+                self.owned_pages.insert(new);
+                *page = new;
+            }
+        }
+        Ok(())
+    }
+
     fn retire_leaf(&mut self, id: CheckpointId) -> RetiredResources {
+        self.retire_leaf_with_only_child(id, None, None)
+    }
+
+    fn retire_leaf_with_only_child(
+        &mut self,
+        id: CheckpointId,
+        known_only_child: Option<Option<CheckpointId>>,
+        freeable_snapshot_pages: Option<usize>,
+    ) -> RetiredResources {
+        let leaf_priority = self
+            .nodes
+            .get(&id)
+            .filter(|node| node.ready)
+            .map(|node| self.gdsf_priority(node, false, freeable_snapshot_pages))
+            .unwrap_or(0);
         let node = self.nodes.remove(&id).unwrap();
         self.uncount(&node);
+        if node.ready && leaf_priority > 0 {
+            self.inflation_l = self.inflation_l.max(leaf_priority);
+        }
         self.prefixes.remove(&node.prefix);
         if let Some(parent) = node.parent {
-            self.nodes.get_mut(&parent).unwrap().child_count -= 1;
+            let new_count = {
+                let parent_node = self.nodes.get_mut(&parent).unwrap();
+                parent_node.child_count -= 1;
+                parent_node.child_count
+            };
+            let only_child = if let Some(known) = known_only_child {
+                known
+            } else if new_count == 1 {
+                self.nodes
+                    .values()
+                    .find(|child| child.parent == Some(parent))
+                    .map(|child| child.id)
+            } else {
+                None
+            };
+            self.nodes.get_mut(&parent).unwrap().only_child = only_child;
         }
         let retired = RetiredResources {
             checkpoint: id,
@@ -565,25 +1008,73 @@ impl PrefixCheckpointCache {
     }
 
     fn compact_ancestor(&mut self, id: CheckpointId) -> RetiredResources {
+        self.compact_ancestor_with_freeable_snapshot_pages(id, None)
+    }
+
+    fn compact_ancestor_with_freeable_snapshot_pages(
+        &mut self,
+        id: CheckpointId,
+        freeable_snapshot_pages: Option<usize>,
+    ) -> RetiredResources {
+        let (compaction_priority, node_eff_prefill_ns, child_eff_prefill_ns) = {
+            let node = &self.nodes[&id];
+            let role_preserving = self.is_role_preserving(node);
+            let prio = if node.ready {
+                self.gdsf_priority(node, role_preserving, freeable_snapshot_pages)
+            } else {
+                0
+            };
+            let heir = node
+                .only_child
+                .expect("single-child ancestor must track its heir");
+            (
+                prio,
+                self.effective_prefill_ns(node),
+                self.effective_prefill_ns(&self.nodes[&heir]),
+            )
+        };
         let node = self.nodes.remove(&id).unwrap();
+        let moved_pages = node.tail_pages.len();
+        let moved_prefill_ns = node.prefill_ns;
+        let moved_unoffloaded_pages = moved_pages > 0 && node.host_restore_ns.is_none();
         // The ancestor leaves the counts, while its pages stay cached in its heir.
         self.uncount(&node);
-        self.tail_pages += node.tail_pages.len();
-        let child = self
-            .nodes
-            .values_mut()
-            .find(|child| child.parent == Some(id))
-            .unwrap();
-        debug_assert_eq!(node.direct_pins, 0);
-        debug_assert_eq!(node.child_count, 1);
-        debug_assert_eq!(node.pins, child.pins);
-        let heir = child.id;
-        let mut pages = node.tail_pages;
-        pages.append(&mut child.tail_pages);
-        child.tail_pages = pages;
-        child.parent = node.parent;
-        // Transferred pages retain outstanding reads from the removed ancestor.
-        child.last_use = child.last_use.max(node.last_use).max(node.ready_after);
+        self.tail_pages += moved_pages;
+        let (heir, child_ready) = {
+            let heir = node
+                .only_child
+                .expect("single-child ancestor must track its heir");
+            let child = self.nodes.get_mut(&heir).unwrap();
+            debug_assert_eq!(child.parent, Some(id));
+            debug_assert_eq!(node.direct_pins, 0);
+            debug_assert_eq!(node.child_count, 1);
+            debug_assert_eq!(node.pins, child.pins);
+            let mut pages = node.tail_pages;
+            pages.append(&mut child.tail_pages);
+            child.tail_pages = pages;
+            child.parent = node.parent;
+            if child.prefill_ns > 0 || moved_prefill_ns > 0 {
+                child.prefill_ns = child_eff_prefill_ns.saturating_add(node_eff_prefill_ns);
+            }
+            if moved_unoffloaded_pages {
+                child.host_restore_ns = None;
+            }
+            // Transferred pages retain outstanding reads from the removed ancestor.
+            child.last_use = child.last_use.max(node.last_use).max(node.ready_after);
+            (heir, child.ready)
+        };
+        if let Some(parent) = node.parent {
+            let parent_node = self.nodes.get_mut(&parent).unwrap();
+            if parent_node.only_child == Some(id) {
+                parent_node.only_child = Some(heir);
+            }
+        }
+        if child_ready {
+            self.ready_tail_pages += moved_pages;
+        }
+        if node.ready && compaction_priority > 0 {
+            self.inflation_l = self.inflation_l.max(compaction_priority);
+        }
         self.prefixes.remove(&node.prefix);
         let retired = RetiredResources {
             checkpoint: id,
@@ -615,33 +1106,106 @@ impl PrefixCheckpointCache {
         })
     }
 
-    /// Age-discounted protected token cost incurred if `node` is evicted by an optional capture
-    /// of `rank`. Role-preserving single-child compactions (`child.role >= node.role`, or
-    /// `node.role == Endpoint`) preserve all cached KV pages and reusable boundaries (0), and
-    /// evicting a non-root `Endpoint` leaf preserves its parent prefix (0). Evicting a
-    /// higher-role (`Anchor`, `Message`) leaf, a root leaf, or compacting a higher-role ancestor
-    /// into a strictly lower-role child charges `leaf_tokens / (1 + age)` where `age =
-    /// rank.use_epoch - node.accessed`.
-    fn protected_eviction_tokens(&self, node: &Checkpoint, rank: RetentionRank) -> u64 {
-        if node.child_count != 0 {
-            let child_preserves_role = self
-                .nodes
-                .values()
-                .find(|child| child.parent == Some(node.id))
-                .is_some_and(|child| child.role >= node.role);
-            if child_preserves_role || node.role == RetentionRole::Endpoint {
-                return 0;
-            }
-        } else if node.role == RetentionRole::Endpoint && node.parent.is_some() {
+    fn age_discounted_protected_cost_ns(&self, node: &Checkpoint, rank: RetentionRank) -> u64 {
+        let miss = self.miss_cost_ns(node, false);
+        if miss == 0 {
             return 0;
         }
-        let parent_tokens = node
-            .parent
-            .and_then(|parent| self.nodes.get(&parent))
-            .map_or(0, |parent| parent.prefix.consumed_tokens);
-        let leaf_tokens = node.prefix.consumed_tokens.saturating_sub(parent_tokens);
         let age = rank.use_epoch.saturating_sub(node.accessed);
-        leaf_tokens / age.saturating_add(1)
+        miss / age.saturating_add(1)
+    }
+
+    fn is_role_preserving(&self, node: &Checkpoint) -> bool {
+        !node.preserve_boundary
+            && node.child_count != 0
+            && (node.role == RetentionRole::Endpoint
+                || node
+                    .only_child
+                    .and_then(|child_id| self.nodes.get(&child_id))
+                    .is_some_and(|child| child.role >= node.role))
+    }
+
+    fn eligible_eviction_candidates(
+        &self,
+        below: Option<RetentionRank>,
+        immediate: bool,
+        protected_cost_budget_ns: Option<u64>,
+        track_role_preserving: bool,
+    ) -> impl Iterator<Item = (&Checkpoint, u64, bool)> {
+        self.eviction_candidates()
+            .filter(move |node| {
+                below.is_none_or(|rank| {
+                    (node.retention_rank(), node.id.value()) < (rank, self.next_id)
+                })
+            })
+            .filter(move |node| !immediate || node.last_use.max(node.ready_after) <= self.completed)
+            .filter_map(move |node| {
+                let role_preserving = track_role_preserving && self.is_role_preserving(node);
+                let cost = match (below, protected_cost_budget_ns) {
+                    (Some(rank), Some(budget_ns)) => {
+                        let cost_ns = if role_preserving
+                            || (node.child_count == 0
+                                && node.role == RetentionRole::Endpoint
+                                && node.parent.is_some())
+                        {
+                            0
+                        } else {
+                            self.age_discounted_protected_cost_ns(node, rank)
+                        };
+                        if cost_ns > budget_ns {
+                            return None;
+                        }
+                        cost_ns
+                    }
+                    _ => 0,
+                };
+                Some((node, cost, role_preserving))
+            })
+    }
+
+    pub(crate) fn evictable_snapshots(
+        &self,
+        below: Option<RetentionRank>,
+        immediate: bool,
+        protected_token_budget: Option<u64>,
+    ) -> impl Iterator<Item = SnapshotId> {
+        let track_role_preserving = below.is_some() && protected_token_budget.is_some();
+        self.eligible_eviction_candidates(
+            below,
+            immediate,
+            protected_token_budget,
+            track_role_preserving,
+        )
+        .map(|(node, _, _)| node.snapshot)
+    }
+
+    fn select_eviction_candidate<K: Ord>(
+        &self,
+        below: Option<RetentionRank>,
+        immediate: bool,
+        protected_token_budget: Option<u64>,
+        mut priority: impl FnMut(&Checkpoint, bool, bool) -> K,
+    ) -> Option<(CheckpointId, u64)> {
+        self.eligible_eviction_candidates(below, immediate, protected_token_budget, true)
+            .min_by_key(|(node, cost, role_preserving)| {
+                let spends_protected_budget = protected_token_budget.is_some() && *cost > 0;
+                (
+                    priority(node, *role_preserving, spends_protected_budget),
+                    node.retention_rank(),
+                    node.id,
+                )
+            })
+            .map(|(node, cost, _)| (node.id, cost))
+    }
+
+    pub(crate) fn eviction_candidate_with_priority<K: Ord>(
+        &self,
+        below: Option<RetentionRank>,
+        immediate: bool,
+        protected_token_budget: Option<u64>,
+        priority: impl FnMut(&Checkpoint, bool, bool) -> K,
+    ) -> Option<(CheckpointId, u64)> {
+        self.select_eviction_candidate(below, immediate, protected_token_budget, priority)
     }
 
     pub(crate) fn eviction_candidate_within_budget(
@@ -650,28 +1214,17 @@ impl PrefixCheckpointCache {
         immediate: bool,
         protected_token_budget: Option<u64>,
     ) -> Option<(CheckpointId, u64)> {
-        self.eviction_candidates()
-            .filter(|node| {
-                below.is_none_or(|rank| {
-                    (node.retention_rank(), node.id.value()) < (rank, self.next_id)
-                })
-            })
-            .filter(|node| !immediate || node.last_use.max(node.ready_after) <= self.completed)
-            .filter_map(|node| {
-                let cost = match (below, protected_token_budget) {
-                    (Some(rank), Some(budget)) => {
-                        let tokens = self.protected_eviction_tokens(node, rank);
-                        if tokens > budget {
-                            return None;
-                        }
-                        tokens
-                    }
-                    _ => 0,
-                };
-                Some((node, cost))
-            })
-            .min_by_key(|(node, _)| (node.retention_rank(), node.id))
-            .map(|(node, cost)| (node.id, cost))
+        self.select_eviction_candidate(
+            below,
+            immediate,
+            protected_token_budget,
+            |node, role_preserving, spends_protected_budget| {
+                (
+                    spends_protected_budget,
+                    self.gdsf_priority(node, role_preserving, None),
+                )
+            },
+        )
     }
 
     pub(crate) fn eviction_candidate(
@@ -684,23 +1237,53 @@ impl PrefixCheckpointCache {
     }
 
     pub(crate) fn evict_checkpoint(&mut self, id: CheckpointId) -> Result<RetiredResources> {
+        self.evict_checkpoint_with_freeable_snapshot_pages(id, None)
+    }
+
+    pub(crate) fn evict_checkpoint_with_freeable_snapshot_pages(
+        &mut self,
+        id: CheckpointId,
+        freeable_snapshot_pages: Option<usize>,
+    ) -> Result<RetiredResources> {
         if !self.eviction_candidates().any(|node| node.id == id) {
             return Err("checkpoint is pinned or required by cache branches".into());
         }
         Ok(if self.nodes[&id].child_count == 0 {
-            self.retire_leaf(id)
+            self.retire_leaf_with_only_child(id, None, freeable_snapshot_pages)
         } else {
-            self.compact_ancestor(id)
+            self.compact_ancestor_with_freeable_snapshot_pages(id, freeable_snapshot_pages)
         })
     }
 
-    /// Retire removable checkpoints in demand-recency and retention-role order.
-    /// Only advance_completed permits reuse of the returned storage.
+    /// Retire removable checkpoints ordered by GDSF priority (cost-zero
+    /// role-preserving compactions first when only snapshots are needed, and
+    /// page-releasing victims first when KV pages are required). Only
+    /// advance_completed permits reuse of the returned storage.
     pub fn evict(&mut self, target: EvictionTarget) -> EvictionReport {
         let mut report = EvictionReport::default();
         while report.pages_scheduled < target.pages || report.snapshots_scheduled < target.snapshots
         {
-            let Some(id) = self.eviction_candidate(None, false) else {
+            let need_pages = report.pages_scheduled < target.pages;
+            let id = if need_pages {
+                self.eviction_candidate_with_priority(
+                    None,
+                    false,
+                    None,
+                    |node, role_preserving, spends_protected_budget| {
+                        let can_free_page = (node.child_count == 0 && !node.tail_pages.is_empty())
+                            || node.snapshot_backing_pages > 0;
+                        (
+                            !can_free_page,
+                            spends_protected_budget,
+                            self.gdsf_priority(node, role_preserving, None),
+                        )
+                    },
+                )
+                .map(|(id, _)| id)
+            } else {
+                self.eviction_candidate(None, false)
+            };
+            let Some(id) = id else {
                 break;
             };
             let retired = self.evict_checkpoint(id).unwrap();
@@ -714,12 +1297,94 @@ impl PrefixCheckpointCache {
         report
     }
 
+    /// Retire every removable ready checkpoint (unpinned leaves and compactable ancestors)
+    /// in O(N) bottom-up worklist order without disturbing pinned entries or bypassing GPU
+    /// read retirement fences.
+    pub fn evict_all_unpinned(&mut self) -> EvictionReport {
+        let mut report = EvictionReport::default();
+        if self.nodes.is_empty() {
+            return report;
+        }
+        let mut children: HashMap<CheckpointId, Vec<CheckpointId>> = HashMap::new();
+        let mut worklist: Vec<CheckpointId> = Vec::new();
+        for node in self.nodes.values() {
+            if let Some(parent) = node.parent {
+                children.entry(parent).or_default().push(node.id);
+            }
+            if node.ready
+                && ((node.pins == 0 && node.child_count == 0)
+                    || (node.direct_pins == 0 && node.child_count == 1))
+            {
+                worklist.push(node.id);
+            }
+        }
+        while let Some(id) = worklist.pop() {
+            let Some((ready, pins, direct_pins, child_count, parent)) = self.nodes.get(&id).map(
+                |node| {
+                    (
+                        node.ready,
+                        node.pins,
+                        node.direct_pins,
+                        node.child_count,
+                        node.parent,
+                    )
+                },
+            ) else {
+                continue;
+            };
+            if !ready {
+                continue;
+            }
+            let retired = if pins == 0 && child_count == 0 {
+                let only_child = if let Some(parent_id) = parent {
+                    let list = children.entry(parent_id).or_default();
+                    if let Some(pos) = list.iter().position(|&c| c == id) {
+                        list.swap_remove(pos);
+                    }
+                    Some(if list.len() == 1 { Some(list[0]) } else { None })
+                } else {
+                    None
+                };
+                children.remove(&id);
+                let retired = self.retire_leaf_with_only_child(id, only_child, None);
+                if let Some(parent_id) = parent {
+                    worklist.push(parent_id);
+                }
+                retired
+            } else if direct_pins == 0 && child_count == 1 {
+                let retired = self.compact_ancestor(id);
+                let heir = retired.heir.expect("compact_ancestor must report heir");
+                children.remove(&id);
+                if let Some(parent_id) = parent {
+                    let list = children.entry(parent_id).or_default();
+                    if let Some(slot) = list.iter_mut().find(|c| **c == id) {
+                        *slot = heir;
+                    }
+                    worklist.push(parent_id);
+                }
+                worklist.push(heir);
+                retired
+            } else {
+                continue;
+            };
+            report.pages_scheduled += retired.pages.len();
+            report.snapshots_scheduled += 1;
+            report.retired.push(retired);
+        }
+        report
+    }
+
     /// What `evict` could retire if `pin(id)` had happened: both of its rules
     /// run to a fixpoint on the pin-adjusted counts, read-only. A node's
     /// unready children count as live; compaction keeps a node's pages (they
     /// move to its child and are reclaimed with it) and reclaims its snapshot.
     pub fn reclaimable_if_pinned(&self, id: CheckpointId) -> Result<Reclaimable> {
         Ok(self.reclaimable(&self.chain(id)?))
+    }
+
+    /// Read-only projection of what `evict` could retire without pinning any additional chain.
+    pub fn reclaimable_unpinned(&self) -> Reclaimable {
+        self.reclaimable(&[])
     }
 
     fn reclaimable(&self, chain: &[CheckpointId]) -> Reclaimable {
@@ -797,6 +1462,7 @@ impl PrefixCheckpointCache {
         for node in self.nodes.values_mut() {
             if !node.ready && node.ready_after <= completed {
                 node.ready = true;
+                self.ready_tail_pages += node.tail_pages.len();
                 update.published.push(node.id);
             }
         }
@@ -817,18 +1483,54 @@ impl PrefixCheckpointCache {
         Ok(update)
     }
 
+    /// True when the cache holds zero published, pending, owned, or retiring resources.
+    pub fn is_empty(&self) -> bool {
+        self.ready_checkpoints == 0
+            && self.unready_checkpoints == 0
+            && self.owned_pages.is_empty()
+            && self.owned_snapshots.is_empty()
+            && self.retirement.is_empty()
+    }
+
     pub fn stats(&self) -> CacheStats {
         // Tests check the kept counts against a full scan on every read.
         #[cfg(test)]
         assert_eq!(
-            (self.ready_checkpoints, self.unready_checkpoints, self.tail_pages),
+            (
+                self.ready_checkpoints,
+                self.unready_checkpoints,
+                self.tail_pages,
+                self.ready_tail_pages,
+                self.direct_pinned_checkpoints,
+            ),
             (
                 self.nodes.values().filter(|node| node.ready).count(),
                 self.nodes.values().filter(|node| !node.ready).count(),
                 self.nodes.values().map(|node| node.tail_pages.len()).sum::<usize>(),
+                self.nodes
+                    .values()
+                    .filter(|node| node.ready)
+                    .map(|node| node.tail_pages.len())
+                    .sum::<usize>(),
+                self.nodes.values().filter(|node| node.direct_pins != 0).count(),
             ),
             "cache counts drifted from the checkpoints they count"
         );
+        #[cfg(test)]
+        for node in self.nodes.values() {
+            let expected = (node.child_count == 1).then(|| {
+                self.nodes
+                    .values()
+                    .find(|child| child.parent == Some(node.id))
+                    .map(|child| child.id)
+                    .expect("single-child checkpoint missing its child")
+            });
+            assert_eq!(
+                node.only_child, expected,
+                "only_child drifted for checkpoint {:?}",
+                node.id
+            );
+        }
         CacheStats {
             published_checkpoints: self.ready_checkpoints,
             pending_checkpoints: self.unready_checkpoints,

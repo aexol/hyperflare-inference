@@ -247,3 +247,94 @@ def test_guard_serialization_roundtrips_tensor_user_attributes():
     wrong_scale.weight.scale = torch.ones((2, 2), dtype=torch.float32)
     assert restored.guard_check(forward)
     assert not restored.guard_check(wrong_scale)
+
+
+class _UnpicklableHandle:
+    def __reduce__(self):
+        raise TypeError("compiled kernel handles cannot be pickled")
+
+
+class _BoundRecipeKernelOwner:
+    __module__ = "custom_recipe_pkg.components.synthetic"
+
+    def __init__(self, scale):
+        self.scale = scale
+        self.compiled_handle = _UnpicklableHandle()
+
+    def apply(self, value):
+        return value * self.scale
+
+
+class _BoundRecipeForward:
+    def __init__(self, scale):
+        self.value = torch.ones(2)
+        self.owner = _BoundRecipeKernelOwner(scale)
+
+    def __call__(self):
+        return self.owner.apply(self.value)
+
+
+def test_guard_pickler_strips_unguarded_attributes_across_bound_source_roots(monkeypatch, tmp_path):
+    import types
+    from torch._dynamo.aot_compile_types import GraphModuleSerializableCallable
+    from ignition.preparation.rebuild_manifest import weight_views
+    from ignition.preparation.source_identity import source_roots
+
+    pkg_dir = tmp_path / "custom_recipe_pkg"
+    pkg_dir.mkdir()
+    root_mod = types.ModuleType("custom_recipe_pkg")
+    root_mod.__path__ = [str(pkg_dir)]
+    comp_mod = types.ModuleType("custom_recipe_pkg.components")
+    comp_mod.__path__ = [str(pkg_dir / "components")]
+    root_mod.components = comp_mod
+    module_name = _BoundRecipeKernelOwner.__module__
+    synthetic = types.ModuleType(module_name)
+    synthetic._BoundRecipeKernelOwner = _BoundRecipeKernelOwner
+    comp_mod.synthetic = synthetic
+    monkeypatch.setitem(sys.modules, "custom_recipe_pkg", root_mod)
+    monkeypatch.setitem(sys.modules, "custom_recipe_pkg.components", comp_mod)
+    monkeypatch.setitem(sys.modules, module_name, synthetic)
+
+    forward = _BoundRecipeForward(3)
+    # Without source_roots bound, unguarded unpicklable attributes are not stripped.
+    with pytest.raises(TypeError, match="cannot be pickled"):
+        with _guard_serialization():
+            compiled = torch.compile(
+                _execute,
+                backend=lambda graph, inputs: GraphModuleSerializableCallable(graph),
+                fullgraph=True,
+                dynamic=False,
+            ).aot_compile(((forward,), {}))
+            type(compiled).serialize(compiled)
+
+    with source_roots((("custom_recipe_pkg", pkg_dir),)):
+        with _guard_serialization():
+            compiled = torch.compile(
+                _execute,
+                backend=lambda graph, inputs: GraphModuleSerializableCallable(graph),
+                fullgraph=True,
+                dynamic=False,
+            ).aot_compile(((forward,), {}))
+            data = type(compiled).serialize(compiled).serialized_data
+        # rebuild_manifest.weight_views also walks objects from bound source_roots.
+        owner_with_weight = _BoundRecipeKernelOwner(1)
+        owner_with_weight.weight = torch.ones(4)
+        views = list(weight_views({"root": owner_with_weight}))
+        assert any(name == "root.weight" for name, _, _ in views)
+
+    loaded = type(compiled).deserialize(data)
+    torch.testing.assert_close(loaded(forward), torch.full((2,), 3.0))
+    assert loaded.guard_check(forward) is True
+    forward.owner.scale = 5
+    assert loaded.guard_check(forward) is False
+    forward.owner.scale = 3
+    assert loaded.guard_check(forward) is True
+
+
+def test_guard_pickler_rejects_guarded_triton_compiled_kernel():
+    from triton.compiler import CompiledKernel
+
+    kernel = CompiledKernel.__new__(CompiledKernel)
+    kernel.module = None
+    with pytest.raises(TypeError, match="cannot serialize a compiled Triton kernel"):
+        _roundtrip_guard(kernel, guard_tree_values={id(kernel): kernel})

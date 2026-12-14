@@ -30,49 +30,65 @@ pub struct Topology {
     #[serde(default)]
     pub chain: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hairpin: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub switch_only: bool,
     pub links: Vec<Vec<Vec<Link>>>,
 }
 
-pub fn discover() -> Result<Vec<u8>, Failure> {
+/// This host's endpoint record over the devices `selection` admits, the same devices that carry its
+/// RDMA rails.
+pub fn discover(selection: &roce_fabric::Selection) -> Result<Vec<u8>, Failure> {
     #[cfg(target_os = "linux")]
     {
-        let fabric = roce_fabric::discover().map_err(|e| e.to_string())?;
+        let fabric = roce_fabric::discover(selection).map_err(|e| e.to_string())?;
         Ok(roce_fabric::encode(&fabric.endpoints))
     }
     #[cfg(not(target_os = "linux"))]
-    Err("fabric transfers require Linux hosts with active RoCE interfaces".into())
+    {
+        let _ = selection;
+        Err("fabric transfers require Linux hosts with active RoCE interfaces".into())
+    }
 }
 
 impl Topology {
     #[cfg(test)]
     pub fn plan(records: &[Vec<u8>], ports: &[u16], ring: bool) -> Result<Self, Failure> {
-        Self::plan_shape(records, ports, ring, false, false)
+        Self::plan_shape(records, ports, ring, false, false, false)
     }
 
-    /// Plans direct, ring or chain links; at most one of `ring` and `chain` is set. Each edge uses
-    /// the devices the RDMA transport routes between the same two ranks, planned over every rank's
-    /// endpoints: a cabled partner over its cable, other peers over the switch, and with
-    /// `switch_only` every peer over subnets that every rank holds.
+    /// Plans direct, ring, or chain links; `ring` and `chain` exclude each other, and `hairpin`
+    /// selects NIC hardware hairpinning for `ring` or `chain` (omitted or `false` preserves legacy
+    /// host CPU proxy relaying; TCP core distribution always uses neighbor-relayed links in ring
+    /// and chain modes so ConnectX-7 hardware hairpin filters need only forward RoCEv2 traffic).
+    /// Each edge uses the RDMA route planner over every rank's IPv4 endpoints:
+    /// a cabled partner over its cable, other peers over the switch,
+    /// and with `switch_only` every peer over subnets that every rank holds.
     pub fn plan_shape(
         records: &[Vec<u8>],
         ports: &[u16],
         ring: bool,
         chain: bool,
+        hairpin: bool,
         switch_only: bool,
     ) -> Result<Self, Failure> {
         if ring && chain {
-            return Err("fabric transfers use a ring or a chain, not both".into());
+            return Err("fabric transfers select at most one of ring or chain".into());
         }
         let world = records.len();
         if !(2..=16).contains(&world) || ports.len() != world || ports.contains(&0) {
             return Err("fabric transfers need 2..16 ranks and their listener ports".into());
         }
-        let endpoints = records
+        let mut endpoints = records
             .iter()
             .map(|r| roce_fabric::decode(r))
             .collect::<flare_helios::Result<Vec<_>>>()
             .map_err(|e| e.to_string())?;
+        // RDMA can pair devices by index without an address. Such a pair cannot carry TCP
+        // and must not displace an addressed rail when counting links between ranks.
+        for devices in &mut endpoints {
+            devices.retain(|device| device.ipv4.is_some());
+        }
         let mut links = vec![vec![Vec::new(); world]; world];
         for from in 0..world {
             for to in from + 1..world {
@@ -113,6 +129,7 @@ impl Topology {
         let topology = Self {
             ring,
             chain,
+            hairpin,
             switch_only,
             links,
         };
@@ -126,7 +143,10 @@ impl Topology {
             return Err("invalid fabric topology dimensions".into());
         }
         if self.ring && self.chain {
-            return Err("fabric topology is both a ring and a chain".into());
+            return Err("fabric topology selects both ring and chain".into());
+        }
+        if self.hairpin && !self.ring && !self.chain {
+            return Err("fabric topology hardware hairpin requires ring or chain".into());
         }
         for from in 0..world {
             for to in 0..world {
@@ -270,7 +290,7 @@ mod tests {
     #[test]
     fn transfer_links_follow_the_partner_cable_or_the_switch_when_switch_only() {
         let records = switch_with_partner_cables();
-        let topology = Topology::plan_shape(&records, &[29900; 4], false, false, false).unwrap();
+        let topology = Topology::plan_shape(&records, &[29900; 4], false, false, false, false).unwrap();
         // Each partner uses both cable functions, one on each PCIe root port; the rest use the switch.
         assert_eq!(third_octets(&topology, 1, 2), [2, 3]);
         assert_eq!(third_octets(&topology, 0, 3), [4, 5]);
@@ -280,7 +300,7 @@ mod tests {
         let encoded = serde_json::to_string(&topology).unwrap();
         assert!(!encoded.contains("switch_only"), "{encoded}");
 
-        let switched = Topology::plan_shape(&records, &[29900; 4], false, false, true).unwrap();
+        let switched = Topology::plan_shape(&records, &[29900; 4], false, false, false, true).unwrap();
         for (from, to) in [(1, 2), (0, 3), (1, 0), (2, 3)] {
             assert_eq!(third_octets(&switched, from, to), [0, 1], "{from} to {to}");
         }
@@ -328,7 +348,7 @@ mod tests {
                 .map(|rank| format!("a 10.0.0.{rank}/24 -\n").into_bytes())
                 .collect::<Vec<_>>();
             let topology =
-                Topology::plan_shape(&records, &vec![29900; world], false, true, false).unwrap();
+                Topology::plan_shape(&records, &vec![29900; world], false, true, false, false).unwrap();
             assert_eq!(topology.links[0][world - 1].is_empty(), world > 2);
             for source in 0..world {
                 for destination in 0..world {
@@ -357,16 +377,50 @@ mod tests {
             "b 10.0.2.2/24 -\n",
         ]
         .map(|s| s.as_bytes().to_vec());
-        let topology = Topology::plan_shape(&records, &[29900; 4], false, true, false).unwrap();
+        let topology = Topology::plan_shape(&records, &[29900; 4], false, true, false, false).unwrap();
         assert_eq!(topology.path(3, 0).unwrap(), [3, 2, 1, 0]);
         assert!(topology.hop(0, 3, 0).is_err());
         assert!(Topology::plan(&records, &[29900; 4], true).is_err());
-        assert!(Topology::plan_shape(&records, &[29900; 4], true, true, false).is_err());
+        assert!(Topology::plan_shape(&records, &[29900; 4], true, true, false, false).is_err());
+        assert!(Topology::plan_shape(&records, &[29900; 4], true, false, true, false).is_err());
+        assert!(Topology::plan_shape(&records, &[29900; 4], false, false, true, false).is_err());
+        let chain_hairpin =
+            Topology::plan_shape(&records, &[29900; 4], false, true, true, false).unwrap();
+        assert!(chain_hairpin.chain && chain_hairpin.hairpin && !chain_hairpin.ring);
+        assert_eq!(chain_hairpin.links, topology.links);
         let mut both = topology.clone();
         both.ring = true;
         assert!(both.validate().is_err());
         let mut direct = topology;
         direct.chain = false;
         assert!(direct.validate().is_err());
+    }
+
+    #[test]
+    fn ring_and_ring_proxy_use_neighbor_relays_for_tcp_distribution() {
+        let records: Vec<Vec<u8>> = (0..4)
+            .map(|rank| {
+                let prev = (rank + 3) % 4;
+                format!(
+                    "p0f0 10.{}.0.1/30 -\np0f1 10.{}.1.1/30 -\np1f0 10.{}.0.2/30 -\np1f1 10.{}.1.2/30 -\n",
+                    rank + 1,
+                    rank + 1,
+                    prev + 1,
+                    prev + 1
+                )
+                .into_bytes()
+            })
+            .collect();
+        let ring_proxy =
+            Topology::plan_shape(&records, &[29900; 4], true, false, false, false).unwrap();
+        let ring_hairpin =
+            Topology::plan_shape(&records, &[29900; 4], true, false, true, false).unwrap();
+        assert!(ring_proxy.ring && !ring_proxy.hairpin && !ring_proxy.chain);
+        assert!(ring_hairpin.ring && ring_hairpin.hairpin && !ring_hairpin.chain);
+        assert_eq!(ring_proxy.links, ring_hairpin.links);
+        assert_eq!(ring_hairpin.path(0, 2).unwrap(), vec![0, 1, 2]);
+        assert_eq!(ring_hairpin.path(0, 3).unwrap(), vec![0, 3]);
+        assert!(ring_hairpin.links[0][2].is_empty());
+        assert_eq!(ring_hairpin.links[0][1].len(), 2);
     }
 }

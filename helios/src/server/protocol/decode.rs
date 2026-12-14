@@ -181,10 +181,19 @@ fn chat_messages(body: &Value) -> Result<Vec<Message>> {
             let role = serde_json::from_value(v["role"].clone())
                 .map_err(|_| "unsupported message role")?;
             let mut parts = vec![];
-            if let Some(text) = v.get("reasoning_content").filter(|v| !v.is_null()) {
+            let reasoning_field = if role == Role::Assistant {
+                ["reasoning_content", "thinking", "reasoning"]
+                    .into_iter()
+                    .find_map(|key| v.get(key).filter(|v| !v.is_null()).map(|value| (key, value)))
+            } else {
+                v.get("reasoning_content")
+                    .filter(|v| !v.is_null())
+                    .map(|value| ("reasoning_content", value))
+            };
+            if let Some((key, text)) = reasoning_field {
                 parts.push(Part::Reasoning(
                     text.as_str()
-                        .ok_or("reasoning_content must be text")?
+                        .ok_or_else(|| format!("{key} must be text"))?
                         .into(),
                 ));
             }
@@ -286,17 +295,17 @@ fn anthropic_messages(body: &Value, hints: &mut Vec<(usize, usize)>) -> Result<V
     }
     Ok(messages)
 }
-fn responses_messages(body: &Value) -> Result<Vec<Message>> {
-    let mut messages = vec![];
-    if present(body, "instructions") {
-        messages.push(Message {
-            role: Role::System,
-            parts: vec![Part::Text(field(body, "instructions")?.into())],
-            phase: None,
-        });
-    }
+fn responses_messages(body: &Value, allow_empty_input: bool) -> Result<(Option<String>, Vec<Message>)> {
+    let instructions = if present(body, "instructions") {
+        Some(field(body, "instructions")?.to_owned())
+    } else {
+        None
+    };
+    let mut messages: Vec<Message> = vec![];
     let items = if let Some(text) = body["input"].as_str() {
         vec![json!({"role":"user","content":text})]
+    } else if allow_empty_input && !present(body, "input") {
+        vec![]
     } else {
         array(body, "input")?.to_vec()
     };
@@ -340,22 +349,51 @@ fn responses_messages(body: &Value) -> Result<Vec<Message>> {
                     id: Some(field(&item, "call_id")?.into()),
                     name: None,
                     content: plain_parts(&item["output"], Protocol::Responses)?,
-                    is_error: false,
+                    is_error: flag(&item, "is_error", false)?,
                 }],
             ),
+            "agent_message" => {
+                if present(&item, "author") {
+                    field(&item, "author")?;
+                }
+                if present(&item, "recipient") {
+                    field(&item, "recipient")?;
+                }
+                let has_encrypted = present(&item, "encrypted_content")
+                    || item
+                        .get("content")
+                        .and_then(Value::as_array)
+                        .is_some_and(|parts| {
+                            parts.iter().any(|part| {
+                                part.get("type").and_then(Value::as_str)
+                                    == Some("encrypted_content")
+                                    || present(part, "encrypted_content")
+                            })
+                        });
+                if has_encrypted {
+                    return Err(unsupported(
+                        "encrypted agent_message content cannot be rendered",
+                    ));
+                }
+                (
+                    Role::User,
+                    plain_parts(&item["content"], Protocol::Responses)?,
+                )
+            }
             "reasoning" => {
-                let source = item
-                    .get("content")
-                    .and_then(Value::as_array)
-                    .filter(|v| !v.is_empty())
-                    .or_else(|| item.get("summary").and_then(Value::as_array));
                 let mut parts = vec![];
-                if let Some(source) = source {
+                for key in ["content", "summary"] {
+                    let Some(source) = item.get(key).and_then(Value::as_array) else {
+                        continue;
+                    };
                     for part in source {
                         let text = field(part, "text")?;
                         if !text.is_empty() {
                             parts.push(Part::Reasoning(text.into()));
                         }
+                    }
+                    if !parts.is_empty() {
+                        break;
                     }
                 }
                 if parts.is_empty() && present(&item, "encrypted_content") {
@@ -382,7 +420,7 @@ fn responses_messages(body: &Value) -> Result<Vec<Message>> {
             });
         }
     }
-    Ok(messages)
+    Ok((instructions, messages))
 }
 fn tool(v: &Value, protocol: Protocol, namespace: Option<&str>) -> Result<Tool> {
     if protocol == Protocol::Messages && present(v, "type") && v["type"] != "custom" {
@@ -439,12 +477,14 @@ fn tool(v: &Value, protocol: Protocol, namespace: Option<&str>) -> Result<Tool> 
     Ok(Tool {
         name: field(definition, "name")?.into(),
         namespace: namespace.map(str::to_owned),
+        namespace_description: None,
         description: definition
             .get("description")
             .and_then(Value::as_str)
             .unwrap_or("")
             .into(),
         parameters,
+        raw_parameters: None,
         declared_parameters: custom || declared.is_some(),
         strict,
         custom,
@@ -462,7 +502,49 @@ fn thinking_budget(value: &Value) -> Result<u32> {
     Ok(budget)
 }
 
-fn options(body: &Value, protocol: Protocol) -> Result<Options> {
+fn responses_text_format(body: &Value) -> Result<Option<(Option<Constraint>, Value)>> {
+    if !present(body, "text") {
+        return Ok(None);
+    }
+    let text = &body["text"];
+    if !text.is_object() {
+        return Err("text must be a JSON object".into());
+    }
+    if !present(text, "format") {
+        return Ok(None);
+    }
+    let format = &text["format"];
+    if !format.is_object() {
+        return Err("text.format must be a JSON object".into());
+    }
+    match field(format, "type")? {
+        "text" => Ok(Some((None, json!({"type": "text"})))),
+        "json_object" => Ok(Some((
+            Some(Constraint::JsonObject),
+            json!({"type": "json_object"}),
+        ))),
+        "json_schema" => {
+            let schema = format
+                .get("schema")
+                .filter(|schema| schema.is_object() || schema.is_boolean())
+                .ok_or("text.format.schema must be a JSON object or boolean")?;
+            let mut echoed = json!({"type": "json_schema", "schema": schema});
+            if let Some(name) = optional_id(format, "name")? {
+                echoed["name"] = json!(name);
+            }
+            if let Some(description) = optional_id(format, "description")? {
+                echoed["description"] = json!(description);
+            }
+            if present(format, "strict") {
+                echoed["strict"] = json!(flag(format, "strict", false)?);
+            }
+            Ok(Some((Some(Constraint::Json(schema.clone())), echoed)))
+        }
+        _ => Err(unsupported("unsupported output format")),
+    }
+}
+
+fn options(body: &Value, protocol: Protocol) -> Result<(Options, Option<Value>)> {
     let mut options = Options::default();
     options.sampling = serde_json::from_value(body.clone())
         .map_err(|e| format!("invalid sampling options: {e}"))?;
@@ -506,36 +588,54 @@ fn options(body: &Value, protocol: Protocol) -> Result<Options> {
             .extend(ids.into_iter().map(|id| vec![id]));
     }
     options.ignore_eos = flag(body, "ignore_eos", false)?;
-    let format = match protocol {
-        Protocol::Responses => &body["text"]["format"],
-        Protocol::Messages => &body["output_config"]["format"],
-        _ => &body["response_format"],
-    };
-    if !format.is_null() {
-        options.constraint = match field(format, "type")? {
-            "text" => None,
-            "json_object" => Some(Constraint::JsonObject),
-            "json_schema" => Some(Constraint::Json(
-                if protocol == Protocol::Chat {
-                    &format["json_schema"]["schema"]
-                } else {
-                    &format["schema"]
-                }
-                .clone(),
-            )),
-            _ => return Err(unsupported("unsupported output format")),
+    let (has_format, text_format) = if protocol == Protocol::Responses {
+        if let Some((constraint, echoed)) = responses_text_format(body)? {
+            options.constraint = constraint;
+            (true, Some(echoed))
+        } else {
+            (false, None)
+        }
+    } else {
+        let format = match protocol {
+            Protocol::Messages => &body["output_config"]["format"],
+            _ => &body["response_format"],
         };
-    }
-    if present(body, "grammar") {
         if !format.is_null() {
+            options.constraint = match field(format, "type")? {
+                "text" => None,
+                "json_object" => Some(Constraint::JsonObject),
+                "json_schema" => Some(Constraint::Json(
+                    if protocol == Protocol::Chat {
+                        &format["json_schema"]["schema"]
+                    } else {
+                        &format["schema"]
+                    }
+                    .clone(),
+                )),
+                _ => return Err(unsupported("unsupported output format")),
+            };
+        }
+        (!format.is_null(), None)
+    };
+    if present(body, "grammar") {
+        if has_format {
             return Err("grammar and output format are mutually exclusive".into());
         }
         options.constraint = Some(Constraint::Lark(field(body, "grammar")?.into()));
     }
+    let chat_nested_effort = protocol == Protocol::Chat
+        && !present(body, "reasoning_effort")
+        && present(&body["reasoning"], "effort");
     let effort = if protocol == Protocol::Responses {
         body["reasoning"].get("effort")
     } else if protocol == Protocol::Messages {
         body["output_config"].get("effort")
+    } else if protocol == Protocol::Chat {
+        if chat_nested_effort {
+            body["reasoning"].get("effort")
+        } else {
+            body.get("reasoning_effort").filter(|v| v.is_string())
+        }
     } else {
         None
     };
@@ -549,8 +649,12 @@ fn options(body: &Value, protocol: Protocol) -> Result<Options> {
             }
             Some("minimal") => Some(Effort::Minimal),
             Some("low") => Some(Effort::Low),
+            Some("medium") if protocol == Protocol::Chat && !chat_nested_effort => {
+                Some(Effort::Medium)
+            }
             Some("medium" | "high") => Some(Effort::High),
             Some("xhigh" | "max") => Some(Effort::Max),
+            _ if protocol == Protocol::Chat && !chat_nested_effort => None,
             _ => return Err("unsupported reasoning effort".into()),
         };
         if let Some(native) = native {
@@ -600,6 +704,12 @@ fn options(body: &Value, protocol: Protocol) -> Result<Options> {
             });
         }
     }
+    let withheld_chat_effort = protocol == Protocol::Chat
+        && (chat_nested_effort
+            || matches!(
+                body.get("reasoning_effort").and_then(Value::as_str),
+                Some("none" | "minimal" | "low" | "medium" | "high" | "max")
+            ));
     for key in [
         "documents",
         "enable_thinking",
@@ -607,6 +717,9 @@ fn options(body: &Value, protocol: Protocol) -> Result<Options> {
         "continue_final_message",
         "add_generation_prompt",
     ] {
+        if key == "reasoning_effort" && withheld_chat_effort {
+            continue;
+        }
         if let Some(value) = body.get(key) {
             options.template.insert(key.into(), value.clone());
         }
@@ -622,7 +735,7 @@ fn options(body: &Value, protocol: Protocol) -> Result<Options> {
                 .clone(),
         );
     }
-    Ok(options)
+    Ok((options, text_format))
 }
 fn raw_prompts(value: &Value) -> Result<Vec<RawPrompt>> {
     if let Some(text) = value.as_str() {
@@ -732,16 +845,15 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
         &body,
         &["logit_bias", "guided_json"],
     )?;
+    let mut previous_response_id = None;
+    let mut generate = true;
     if protocol == Protocol::Responses {
-        reject(
-            &body,
-            &[
-                "previous_response_id",
-                "conversation",
-                "background",
-                "store",
-            ],
-        )?;
+        reject(&body, &["conversation", "background", "store"])?;
+        generate = flag(&body, "generate", true)?;
+        previous_response_id = optional_id(&body, "previous_response_id")?;
+        if previous_response_id.as_deref() == Some("") {
+            return Err("previous_response_id must be a nonempty string".into());
+        }
         if present(&body, "truncation") && body["truncation"] != "disabled" {
             return Err(unsupported("automatic truncation is not supported"));
         }
@@ -845,14 +957,21 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
     }
     let mut tools = vec![];
     if present(&body, "tools") {
+        let mut namespaces = std::collections::HashSet::new();
         for v in array(&body, "tools")? {
             if protocol == Protocol::Responses && v["type"] == "namespace" {
                 let namespace = field(v, "name")?;
+                if !namespaces.insert(namespace) {
+                    return Err(format!("duplicate tool namespace {namespace:?}").into());
+                }
+                let namespace_description = v
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
                 for nested in array(v, "tools")? {
                     let mut t = tool(nested, protocol, Some(namespace))?;
-                    if let Some(description) = v["description"].as_str() {
-                        t.description = format!("{description}\n{}", t.description);
-                    }
+                    t.namespace_description = namespace_description.clone();
                     tools.push(t);
                 }
             } else {
@@ -860,11 +979,12 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
             }
         }
     }
-    let mut options = options(&body, protocol)?;
+    let (mut options, text_format) = options(&body, protocol)?;
     if protocol == Protocol::Messages && !count && options.output_limit.is_none() {
         return Err("max_tokens is required".into());
     }
     let mut checkpoint_hints = Vec::new();
+    let mut instructions = None;
     let input = match protocol {
         Protocol::Chat => Input::Conversation(chat_messages(&body)?),
         Protocol::Messages => {
@@ -877,7 +997,24 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
             }
             Input::Conversation(messages)
         }
-        Protocol::Responses => Input::Conversation(responses_messages(&body)?),
+        Protocol::Responses => {
+            let (inst, mut messages) =
+                responses_messages(&body, previous_response_id.is_some())?;
+            if previous_response_id.is_none()
+                && let Some(ref text) = inst
+            {
+                messages.insert(
+                    0,
+                    Message {
+                        role: Role::System,
+                        parts: vec![Part::Text(text.clone())],
+                        phase: None,
+                    },
+                );
+            }
+            instructions = inst;
+            Input::Conversation(messages)
+        }
         Protocol::Completions => Input::Raw(raw_prompts(&body["prompt"])?),
     };
     options.logprobs = logprobs;
@@ -914,7 +1051,111 @@ pub(crate) fn decode(protocol: Protocol, body: Value, count: bool) -> Result<Dec
         echo: flag(&body, "echo", false)?,
         observation,
         metadata: body.get("metadata").cloned().unwrap_or_else(|| json!({})),
+        text_format,
+        previous_response_id,
+        generate,
+        instructions,
     })
+}
+
+pub(crate) fn attach_raw_strict_tool_parameters(
+    protocol: Protocol,
+    raw_bytes: &[u8],
+    tools: &mut [Tool],
+) -> Result<()> {
+    if !tools.iter().any(|t| t.strict && t.declared_parameters) {
+        return Ok(());
+    }
+    if !matches!(protocol, Protocol::Chat | Protocol::Responses) {
+        return Err(unsupported(
+            "strict tool schemas are supported only on Chat Completions and Responses function tools",
+        ));
+    }
+    let raw = std::str::from_utf8(raw_bytes)
+        .map_err(|_| "strict tool request body must be valid UTF-8")?;
+    let root = crate::grammar::strict::raw_json_object_fields(raw)
+        .ok_or("failed to scan strict tool request JSON object")?;
+    let raw_tools = root
+        .get("tools")
+        .and_then(|v| crate::grammar::strict::raw_json_array_elements(v))
+        .ok_or("failed to scan strict tool declarations from request JSON")?;
+    let mut index = 0usize;
+    for raw_entry in raw_tools {
+        let entry = crate::grammar::strict::raw_json_object_fields(raw_entry)
+            .ok_or("failed to scan strict tool entry JSON")?;
+        let is_namespace = protocol == Protocol::Responses
+            && entry
+                .get("type")
+                .and_then(|v| serde_json::from_str::<String>(v).ok())
+                .as_deref()
+                == Some("namespace");
+        if is_namespace {
+            let raw_namespace = entry
+                .get("name")
+                .and_then(|v| serde_json::from_str::<String>(v).ok())
+                .ok_or("missing strict tool namespace name in raw request JSON")?;
+            let nested_tools = entry
+                .get("tools")
+                .and_then(|v| crate::grammar::strict::raw_json_array_elements(v))
+                .ok_or("failed to scan namespaced strict tool entries")?;
+            for raw_nested in nested_tools {
+                let tool = tools
+                    .get_mut(index)
+                    .ok_or("strict tool count mismatch while scanning request JSON")?;
+                if tool.strict && tool.declared_parameters {
+                    if tool.namespace.as_deref() != Some(raw_namespace.as_str()) {
+                        return Err(
+                            "strict tool namespace mismatch while scanning request JSON".into()
+                        );
+                    }
+                    let nested = crate::grammar::strict::raw_json_object_fields(raw_nested)
+                        .ok_or("failed to scan namespaced strict tool object")?;
+                    let raw_name = nested
+                        .get("name")
+                        .and_then(|v| serde_json::from_str::<String>(v).ok())
+                        .ok_or("missing namespaced strict tool name in raw request JSON")?;
+                    if raw_name != tool.name {
+                        return Err("strict tool name mismatch while scanning request JSON".into());
+                    }
+                    let params = nested
+                        .get("parameters")
+                        .ok_or("missing strict tool parameters in raw request JSON")?;
+                    tool.raw_parameters = Some((*params).to_owned());
+                }
+                index += 1;
+            }
+        } else {
+            let tool = tools
+                .get_mut(index)
+                .ok_or("strict tool count mismatch while scanning request JSON")?;
+            if tool.strict && tool.declared_parameters {
+                let definition = match protocol {
+                    Protocol::Chat => entry
+                        .get("function")
+                        .and_then(|v| crate::grammar::strict::raw_json_object_fields(v))
+                        .ok_or("failed to scan strict chat tool function object")?,
+                    Protocol::Responses => entry,
+                    Protocol::Completions | Protocol::Messages => unreachable!(),
+                };
+                let raw_name = definition
+                    .get("name")
+                    .and_then(|v| serde_json::from_str::<String>(v).ok())
+                    .ok_or("missing strict tool name in raw request JSON")?;
+                if raw_name != tool.name {
+                    return Err("strict tool name mismatch while scanning request JSON".into());
+                }
+                let params = definition
+                    .get("parameters")
+                    .ok_or("missing strict tool parameters in raw request JSON")?;
+                tool.raw_parameters = Some((*params).to_owned());
+            }
+            index += 1;
+        }
+    }
+    if index != tools.len() {
+        return Err("strict tool count mismatch while scanning request JSON".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -926,7 +1167,7 @@ mod tests {
             json!({"messages":[{"role":"user","content":"x"}],"stop":value}),
             false,
         )?;
-        crate::server::stops::validate_strings(&decoded.request.options.stops, false, false)?;
+        crate::server::stops::validate_strings(&decoded.request.options.stops, false)?;
         Ok(decoded.request.options.stops)
     }
     fn normalize_tool_arguments(message: &mut Value) -> Result<()> {
@@ -1250,6 +1491,7 @@ mod native_prompt_tests {
                 max_images: 2,
                 patches_per_feature: 4,
                 patch_capacities: vec![geometry.patches],
+                patch_features: 0,
             };
             config.contract.frontend.image_layout = Some(layout);
             config.contract.frontend.position_dimensions = if layout == ImageLayoutKind::Qwen {
@@ -1559,7 +1801,7 @@ mod native_prompt_tests {
         config.contract.graphs.push(crate::model::contract::GraphContract { tuned_bindings: vec![],
             graph: "score".into(), kind: crate::model::contract::GraphOperation::ScoredPrefill,
             inputs: vec![], state: vec![], state_rows_per_request: 1,
-            draft_cursor: None, embedding_tables: vec![], pending_token: None,
+            draft_cursor: None, embedding_tables: vec![], pending_token: None, outputs: vec![],
         });
         let completion = decode(Protocol::Completions,
             json!({"prompt":[7,42],"max_tokens":0,"prompt_logprobs":0}), false).unwrap();
@@ -1837,7 +2079,7 @@ mod native_prompt_tests {
                     (budget < 32).then_some(16)
                 );
                 if let Some(cut) = prepared.prompt.reasoning_cut {
-                    assert_eq!(frontend.encode("</think>", false).unwrap(), vec![cut.close]);
+                    assert_eq!(frontend.encode("</think>", false).unwrap(), cut.close);
                 }
             }
         }
@@ -2026,6 +2268,853 @@ mod native_prompt_tests {
                 prepared.output.unwrap().content.start,
                 crate::output::tagged::OutputStart::Reasoning
             );
+        }
+    }
+
+    fn tml_frontend(include_image_pad: bool) -> Frontend {
+        let mut alphabet: Vec<_> = tokenizers::pre_tokenizers::byte_level::ByteLevel::alphabet()
+            .into_iter()
+            .collect();
+        alphabet.sort_unstable();
+        let vocabulary = alphabet
+            .into_iter()
+            .enumerate()
+            .map(|(id, c)| (c.to_string(), id as u32))
+            .collect::<tokenizers::models::bpe::Vocab>();
+        let model = tokenizers::models::bpe::BPE::builder()
+            .vocab_and_merges(vocabulary, vec![])
+            .build()
+            .unwrap();
+        let mut tokenizer = Tokenizer::new(model);
+        tokenizer.with_pre_tokenizer(Some(
+            tokenizers::pre_tokenizers::byte_level::ByteLevel::new(false, true, false),
+        ));
+        tokenizer.with_decoder(Some(tokenizers::decoders::byte_level::ByteLevel::default()));
+        let mut markers: Vec<&str> = crate::output::tml::CONTROL_MARKERS.to_vec();
+        if include_image_pad {
+            markers.push("<|image_pad|>");
+        }
+        tokenizer
+            .add_special_tokens(markers.into_iter().map(|s| AddedToken::from(s, true)))
+            .unwrap();
+        let eos = tokenizer
+            .token_to_id("<|content_model_end_sampling|>")
+            .unwrap();
+        let bytes = tokenizer.to_string(false).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "flare-tml-fixture-{}-{:?}-{}.json",
+            std::process::id(),
+            std::thread::current().id(),
+            include_image_pad
+        ));
+        std::fs::write(&path, &bytes).unwrap();
+        let mut settings_json = json!({
+            "tokenizer": {},
+            "eos_token_ids": [eos],
+            "prompt_encoder": i32::from(PromptEncoder::TmlV0),
+        });
+        if include_image_pad {
+            settings_json["image_placeholder_token_id"] =
+                json!(tokenizer.token_to_id("<|image_pad|>").unwrap());
+        }
+        let settings: FrontendSettings = serde_json::from_value(settings_json).unwrap();
+        let frontend = Frontend::load_with_settings(
+            FrontendAssets {
+                tokenizer: Asset {
+                    path: path.clone(),
+                    sha256: format!("{:x}", Sha256::digest(bytes.as_bytes())),
+                    range: None,
+                },
+                tokens: TokenizerSettings::default(),
+                chat_template: None,
+            },
+            Default::default(),
+            &settings,
+        )
+        .unwrap();
+        std::fs::remove_file(path).unwrap();
+        frontend
+    }
+
+    #[test]
+    fn tml_content_headers_thinking_budget_prepares_close_and_optional_text_frame_tail() {
+        let frontend = tml_frontend(false);
+        let eos = frontend
+            .tokenizer()
+            .token_to_id("<|content_model_end_sampling|>")
+            .unwrap();
+        let end_message = frontend.tokenizer().token_to_id("<|end_message|>").unwrap();
+        let model_tok = frontend
+            .tokenizer()
+            .token_to_id("<|message_model|>")
+            .unwrap();
+        let text_tok = frontend
+            .tokenizer()
+            .token_to_id("<|content_text|>")
+            .unwrap();
+        let mut config =
+            crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        config.contract.vocabulary = frontend.tokenizer().get_vocab_size(true);
+        config.contract.input_vocabulary = config.contract.vocabulary;
+        let contracts_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/support/contracts/inkling2_frontend.json");
+        let contracts: Value =
+            serde_json::from_slice(&std::fs::read(contracts_path).unwrap()).unwrap();
+        config.contract.frontend = serde_json::from_value(contracts["text"].clone()).unwrap();
+        config.eos_token_ids = vec![eos];
+        let compiler = GrammarCompiler::new(
+            frontend.tokenizer(),
+            config.contract.vocabulary,
+            &config.eos_token_ids,
+            &crate::model::reasoning_delimiter_tokens(&frontend, &config.contract.frontend)
+                .unwrap(),
+        )
+        .unwrap();
+        let prepare = |protocol: Protocol, body: Value| {
+            let decoded = decode(protocol, body, false).unwrap();
+            crate::server::request::prepare_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                &decoded.request,
+                0,
+                false,
+            )
+            .unwrap()
+        };
+
+        // Omitting thinking_token_budget (including effort=none / enable_thinking=false) leaves output uncapped.
+        for body in [
+            json!({"max_tokens": 32, "messages": [{"role": "user", "content": "Hi"}]}),
+            json!({"max_tokens": 32, "reasoning_effort": "none", "messages": [{"role": "user", "content": "Hi"}]}),
+            json!({"max_tokens": 32, "chat_template_kwargs": {"enable_thinking": false}, "messages": [{"role": "user", "content": "Hi"}]}),
+        ] {
+            let prepared = prepare(Protocol::Chat, body);
+            assert!(prepared.prompt.reasoning_cut.is_none());
+            assert_eq!(prepared.prompt.max_new_tokens, 32);
+        }
+
+        // Plain Chat request with after >= 4 attaches close=[<|end_message|>, <|message_model|>, <|content_text|>].
+        let prepared = prepare(
+            Protocol::Chat,
+            json!({"max_tokens": 32, "thinking_token_budget": 16, "messages": [{"role": "user", "content": "Hi"}]}),
+        );
+        let cut = prepared.prompt.reasoning_cut.as_ref().unwrap();
+        assert_eq!(prepared.prompt.max_new_tokens, 16);
+        assert_eq!(cut.close, vec![end_message, model_tok, text_tok]);
+        assert_eq!(cut.after, 16);
+
+        // Tight remaining capacity (after <= 3) emits only <|end_message|> so a partial frame header is never injected.
+        for budget in [29u32, 30, 31] {
+            let prepared = prepare(
+                Protocol::Chat,
+                json!({"max_tokens": 32, "thinking_token_budget": budget, "messages": [{"role": "user", "content": "Hi"}]}),
+            );
+            let cut = prepared.prompt.reasoning_cut.as_ref().unwrap();
+            assert_eq!(cut.close, vec![end_message], "budget={budget}");
+            assert_eq!(cut.after, 32 - budget);
+        }
+
+        // Active tools emit only <|end_message|> so tool frames stay valid; tool_choice=none restores the text frame opener.
+        let tools = json!([{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]);
+        let with_tools = prepare(
+            Protocol::Chat,
+            json!({"max_tokens": 32, "thinking_token_budget": 16, "tools": tools, "messages": [{"role": "user", "content": "Hi"}]}),
+        );
+        let cut = with_tools.prompt.reasoning_cut.as_ref().unwrap();
+        assert_eq!(cut.close, vec![end_message]);
+
+        let tools_disabled = prepare(
+            Protocol::Chat,
+            json!({"max_tokens": 32, "thinking_token_budget": 16, "tools": tools, "tool_choice": "none", "messages": [{"role": "user", "content": "Hi"}]}),
+        );
+        assert_eq!(
+            tools_disabled.prompt.reasoning_cut.as_ref().unwrap().close,
+            vec![end_message, model_tok, text_tok]
+        );
+
+        // Structured output grammar emits only <|end_message|>.
+        let with_grammar = prepare(
+            Protocol::Chat,
+            json!({"max_tokens": 32, "thinking_token_budget": 16, "response_format": {"type": "json_object"}, "messages": [{"role": "user", "content": "Hi"}]}),
+        );
+        assert!(with_grammar.prompt.grammar.is_some());
+        assert_eq!(
+            with_grammar.prompt.reasoning_cut.as_ref().unwrap().close,
+            vec![end_message]
+        );
+
+        // Messages thinking.budget_tokens arms the same ContentHeaders cut.
+        let messages = prepare(
+            Protocol::Messages,
+            json!({"max_tokens": 32, "thinking": {"type": "enabled", "budget_tokens": 16}, "messages": [{"role": "user", "content": "Hi"}]}),
+        );
+        let cut = messages.prompt.reasoning_cut.as_ref().unwrap();
+        assert_eq!(cut.close, vec![end_message, model_tok, text_tok]);
+        assert_eq!(cut.after, 16);
+    }
+
+    #[test]
+    fn responses_tool_result_is_error_matches_chat_and_messages_across_prompt_encoders() {
+        let tml_frontend = tml_frontend(true);
+        let jinja_template = concat!(
+            "{% for m in messages %}<{{ m.role }}>",
+            "{% if m.content is string %}{{ m.content }}{% else %}",
+            "{% for block in m.content %}",
+            "{% if block.type == 'image_url' %}<｜deepseek_image｜>{% else %}{{ block.text }}{% endif %}",
+            "{% if not loop.last %}{{ '\\n\\n' }}{% endif %}{% endfor %}{% endif %}",
+            "</{{ m.role }}>{% mark %}{% endfor %}<assistant>"
+        );
+        let frontends = [
+            (
+                PromptEncoder::Jinja,
+                renderer(PromptEncoder::Jinja, Some(jinja_template), TemplateEncoding::Text).0,
+            ),
+            (PromptEncoder::DeepseekV4, native(PromptEncoder::DeepseekV4).0),
+            (PromptEncoder::DeepseekV41, native(PromptEncoder::DeepseekV41).0),
+            (PromptEncoder::TmlV0, tml_frontend),
+        ];
+        let image_url = "data:image/png;base64,AA==";
+
+        for (encoder, frontend) in &frontends {
+            for multimodal in [false, true] {
+                for is_error in [false, true] {
+                    let chat_content = if multimodal {
+                        json!([
+                            {"type": "text", "text": "disk full"},
+                            {"type": "image_url", "image_url": {"url": image_url}}
+                        ])
+                    } else {
+                        json!("disk full")
+                    };
+                    let msg_content = if multimodal {
+                        json!([
+                            {"type": "text", "text": "disk full"},
+                            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}}
+                        ])
+                    } else {
+                        json!("disk full")
+                    };
+                    let resp_output = if multimodal {
+                        json!([
+                            {"type": "input_text", "text": "disk full"},
+                            {"type": "input_image", "image_url": image_url}
+                        ])
+                    } else {
+                        json!("disk full")
+                    };
+
+                    let render = |protocol: Protocol, body: Value| {
+                        let decoded = decode(protocol, body, false).unwrap();
+                        let (normalized, _, options) =
+                            crate::server::request::template_inputs(frontend, &decoded.request, 0)
+                                .unwrap();
+                        frontend.render_chat(&normalized, &options).unwrap()
+                    };
+
+                    let chat = render(
+                        Protocol::Chat,
+                        json!({
+                            "messages": [
+                                {"role": "user", "content": "Run"},
+                                {"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "exec", "arguments": "{}"}}]},
+                                {"role": "tool", "tool_call_id": "c1", "is_error": is_error, "content": chat_content}
+                            ]
+                        }),
+                    );
+                    let messages = render(
+                        Protocol::Messages,
+                        json!({
+                            "max_tokens": 8,
+                            "messages": [
+                                {"role": "user", "content": "Run"},
+                                {"role": "assistant", "content": [{"type": "tool_use", "id": "c1", "name": "exec", "input": {}}]},
+                                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "is_error": is_error, "content": msg_content}]}
+                            ]
+                        }),
+                    );
+
+                    for kind in ["function_call_output", "custom_tool_call_output"] {
+                        let responses = render(
+                            Protocol::Responses,
+                            json!({
+                                "input": [
+                                    {"role": "user", "content": "Run"},
+                                    {"type": "function_call", "call_id": "c1", "name": "exec", "arguments": "{}"},
+                                    {"type": kind, "call_id": "c1", "is_error": is_error, "output": resp_output}
+                                ]
+                            }),
+                        );
+                        assert_eq!(
+                            responses.text, chat.text,
+                            "{encoder:?} {kind} multimodal={multimodal} is_error={is_error}"
+                        );
+                        assert_eq!(responses.token_ids, chat.token_ids);
+                        assert_eq!(responses.image_sources, chat.image_sources);
+                        assert_eq!(responses.text, messages.text);
+                        assert_eq!(responses.token_ids, messages.token_ids);
+                        assert_eq!(responses.image_sources, messages.image_sources);
+
+                        if multimodal {
+                            assert_eq!(responses.image_sources, vec![image_url]);
+                        } else {
+                            assert!(responses.image_sources.is_empty());
+                        }
+                        if *encoder == PromptEncoder::TmlV0 {
+                            assert_eq!(
+                                responses.text.contains("<|content_tool_error|>"),
+                                is_error,
+                                "{}",
+                                responses.text
+                            );
+                            assert!(!responses.text.contains("Tool execution failed:"));
+                        } else {
+                            assert_eq!(
+                                responses.text.contains("Tool execution failed:"),
+                                is_error,
+                                "{encoder:?}: {}",
+                                responses.text
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chat_preserves_assistant_reasoning_aliases_across_jinja_and_native_encoders() {
+        let jinja_template = "{% for m in messages %}{% if m.reasoning_content is defined %}<think>{{ m.reasoning_content }}</think>{% endif %}{{ m.content }}{% mark %}{% endfor %}";
+        let (jinja_frontend, jinja_compiler, mut jinja_config) = renderer(
+            PromptEncoder::Jinja,
+            Some(jinja_template),
+            TemplateEncoding::Text,
+        );
+        jinja_config.contract.frontend.rejected_tokens.clear();
+        let (ds_frontend, ds_compiler, ds_config) = native(PromptEncoder::DeepseekV41);
+
+        let render = |frontend: &Frontend,
+                      compiler: &GrammarCompiler,
+                      config: &crate::server::ModelConfig,
+                      assistant: Value| {
+            let decoded = decode(
+                Protocol::Chat,
+                json!({
+                    "tools": [{
+                        "type": "function",
+                        "function": {
+                            "name": "grep",
+                            "parameters": {"type": "object", "properties": {"pattern": {"type": "string"}}}
+                        }
+                    }],
+                    "messages": [
+                        {"role": "user", "content": "Find the bug."},
+                        assistant,
+                        {"role": "tool", "tool_call_id": "call_1", "content": "line 42"}
+                    ]
+                }),
+                false,
+            )
+            .unwrap();
+            crate::server::request::prepare_inference(
+                frontend, None, compiler, config, &decoded.request, 0, false,
+            )
+            .unwrap()
+            .rendered_prompt
+        };
+
+        for (frontend, compiler, config) in [
+            (&jinja_frontend, &jinja_compiler, &jinja_config),
+            (&ds_frontend, &ds_compiler, &ds_config),
+        ] {
+            let base = || {
+                json!({
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "grep", "arguments": "{\"pattern\":\"bug\"}"}
+                    }]
+                })
+            };
+            let mut canonical_msg = base();
+            canonical_msg["reasoning_content"] = json!("Inspect callers first.");
+            let canonical = render(frontend, compiler, config, canonical_msg);
+            assert!(canonical.contains("<think>Inspect callers first.</think>"));
+
+            for alias in ["thinking", "reasoning"] {
+                let mut msg = base();
+                msg[alias] = json!("Inspect callers first.");
+                assert_eq!(render(frontend, compiler, config, msg), canonical, "{alias}");
+
+                // Null primary field falls through to the alias.
+                let mut null_primary = base();
+                null_primary["reasoning_content"] = Value::Null;
+                null_primary[alias] = json!("Inspect callers first.");
+                assert_eq!(
+                    render(frontend, compiler, config, null_primary),
+                    canonical,
+                    "null primary -> {alias}"
+                );
+            }
+
+            // Explicit reasoning_content takes precedence over aliases.
+            let mut both = base();
+            both["reasoning_content"] = json!("Inspect callers first.");
+            both["reasoning"] = json!("Ignored fallback.");
+            assert_eq!(render(frontend, compiler, config, both), canonical);
+        }
+
+        // Non-string alias values on assistant messages are rejected with the offending field name.
+        for key in ["reasoning_content", "thinking", "reasoning"] {
+            let mut msg = json!({"role": "assistant", "content": "ok"});
+            msg[key] = json!(123);
+            let err = decode(Protocol::Chat, json!({"messages": [msg]}), false)
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(err.contains(key), "{key}: {err}");
+        }
+
+        // Generic `thinking` and `reasoning` keys on non-assistant roles do not inject Part::Reasoning.
+        let decoded = decode(
+            Protocol::Chat,
+            json!({
+                "messages": [
+                    {"role": "user", "content": "Run", "thinking": "ignored", "reasoning": 42},
+                    {"role": "assistant", "content": "", "tool_calls": [{
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "grep", "arguments": "{}"}
+                    }]},
+                    {"role": "tool", "tool_call_id": "call_1", "content": "ok", "thinking": "meta", "reasoning": {"nested": true}}
+                ]
+            }),
+            false,
+        )
+        .unwrap();
+        let Input::Conversation(messages) = decoded.request.input else {
+            panic!("expected chat messages");
+        };
+        assert!(
+            !messages[0]
+                .parts
+                .iter()
+                .any(|p| matches!(p, Part::Reasoning(_)))
+        );
+        assert!(
+            !messages[2]
+                .parts
+                .iter()
+                .any(|p| matches!(p, Part::Reasoning(_)))
+        );
+    }
+
+    #[test]
+    fn chat_normalizes_reasoning_effort_across_glm_qwen_tml_and_deepseek() {
+        // 1. GLM-style fallback template (`['low', 'high'] else 'max'`).
+        let glm_template = concat!(
+            "{%- set eff = reasoning_effort if reasoning_effort is defined and reasoning_effort in ['low', 'high'] else 'max' -%}",
+            "effort={{ eff }};think={% if enable_thinking is defined and not enable_thinking %}false{% else %}true{% endif %};",
+            "{% for m in messages %}{{ m.content }}{% mark %}{% endfor %}"
+        );
+        let (glm_frontend, glm_compiler, mut glm_config) = renderer(
+            PromptEncoder::Jinja,
+            Some(glm_template),
+            TemplateEncoding::Text,
+        );
+        glm_config.contract.frontend.rejected_tokens.clear();
+
+        let prepare_jinja = |frontend: &Frontend,
+                             compiler: &GrammarCompiler,
+                             config: &crate::server::ModelConfig,
+                             extra: Value| {
+            let mut body = json!({"messages": [{"role": "user", "content": "Hello"}]});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let decoded = decode(Protocol::Chat, body, false).unwrap();
+            crate::server::request::prepare_inference(
+                frontend, None, compiler, config, &decoded.request, 0, false,
+            )
+            .unwrap()
+            .rendered_prompt
+        };
+
+        assert!(prepare_jinja(&glm_frontend, &glm_compiler, &glm_config, json!({})).starts_with("effort=max;think=true;"));
+        assert!(prepare_jinja(&glm_frontend, &glm_compiler, &glm_config, json!({"reasoning_effort": "low"})).starts_with("effort=low;"));
+        assert!(prepare_jinja(&glm_frontend, &glm_compiler, &glm_config, json!({"reasoning_effort": "minimal"})).starts_with("effort=low;"));
+        assert!(prepare_jinja(&glm_frontend, &glm_compiler, &glm_config, json!({"reasoning_effort": "medium"})).starts_with("effort=high;"));
+        assert!(prepare_jinja(&glm_frontend, &glm_compiler, &glm_config, json!({"reasoning_effort": "high"})).starts_with("effort=high;"));
+        assert!(prepare_jinja(&glm_frontend, &glm_compiler, &glm_config, json!({"reasoning_effort": "xhigh"})).starts_with("effort=max;"));
+        assert!(prepare_jinja(&glm_frontend, &glm_compiler, &glm_config, json!({"reasoning_effort": "max"})).starts_with("effort=max;"));
+        assert!(prepare_jinja(&glm_frontend, &glm_compiler, &glm_config, json!({"reasoning_effort": "none"})).starts_with("effort=max;think=false;"));
+        assert!(
+            prepare_jinja(&glm_frontend, &glm_compiler, &glm_config, json!({"reasoning_effort": "none", "enable_thinking": true}))
+                .starts_with("effort=max;think=true;")
+        );
+        assert!(
+            prepare_jinja(&glm_frontend, &glm_compiler, &glm_config, json!({
+                "reasoning_effort": "none",
+                "chat_template_kwargs": {"enable_thinking": true}
+            }))
+            .starts_with("effort=max;think=true;")
+        );
+
+        // Nested OpenAI/Responses-style reasoning.effort works on Chat Completions when top-level is absent or null.
+        assert!(prepare_jinja(&glm_frontend, &glm_compiler, &glm_config, json!({"reasoning": {"effort": "low"}})).starts_with("effort=low;"));
+        assert!(prepare_jinja(&glm_frontend, &glm_compiler, &glm_config, json!({"reasoning": {"effort": "minimal"}})).starts_with("effort=low;"));
+        assert!(prepare_jinja(&glm_frontend, &glm_compiler, &glm_config, json!({"reasoning": {"effort": "medium"}})).starts_with("effort=high;"));
+        assert!(prepare_jinja(&glm_frontend, &glm_compiler, &glm_config, json!({"reasoning": {"effort": "high"}})).starts_with("effort=high;"));
+        assert!(prepare_jinja(&glm_frontend, &glm_compiler, &glm_config, json!({"reasoning": {"effort": "max"}})).starts_with("effort=max;"));
+        assert!(
+            prepare_jinja(&glm_frontend, &glm_compiler, &glm_config, json!({"reasoning": {"effort": "none"}}))
+                .starts_with("effort=max;think=false;")
+        );
+        assert!(
+            prepare_jinja(&glm_frontend, &glm_compiler, &glm_config, json!({"reasoning_effort": null, "reasoning": {"effort": "high"}}))
+                .starts_with("effort=high;")
+        );
+        assert!(
+            prepare_jinja(&glm_frontend, &glm_compiler, &glm_config, json!({"reasoning_effort": "low", "reasoning": {"effort": "high"}}))
+                .starts_with("effort=low;")
+        );
+        assert!(
+            prepare_jinja(&glm_frontend, &glm_compiler, &glm_config, json!({
+                "reasoning": {"effort": "high"},
+                "chat_template_kwargs": {"reasoning_effort": "low"}
+            }))
+            .starts_with("effort=low;")
+        );
+
+        for bad in [json!("bogus"), json!(50)] {
+            assert!(
+                decode(
+                    Protocol::Chat,
+                    json!({"messages": [{"role": "user", "content": "Hi"}], "reasoning": {"effort": bad}}),
+                    false,
+                )
+                .is_err()
+            );
+        }
+
+        // 2. Qwen3.8-style strict Jinja template accepting only `low`, `medium`, `xhigh`.
+        let qwen_template = concat!(
+            "{%- set eff = reasoning_effort | default('xhigh') -%}",
+            "{%- if eff not in ['low', 'medium', 'xhigh'] -%}{{ raise_exception('Unexpected reasoning effort ' ~ eff) }}{%- endif -%}",
+            "effort={{ eff }};think={% if enable_thinking is defined and not enable_thinking %}false{% else %}true{% endif %};",
+            "{% for m in messages %}{{ m.content }}{% mark %}{% endfor %}"
+        );
+        let (qwen_frontend, qwen_compiler, mut qwen_config) = renderer(
+            PromptEncoder::Jinja,
+            Some(qwen_template),
+            TemplateEncoding::Text,
+        );
+        qwen_config.contract.frontend.rejected_tokens.clear();
+        assert!(prepare_jinja(&qwen_frontend, &qwen_compiler, &qwen_config, json!({"reasoning_effort": "minimal"})).starts_with("effort=low;"));
+        assert!(prepare_jinja(&qwen_frontend, &qwen_compiler, &qwen_config, json!({"reasoning_effort": "low"})).starts_with("effort=low;"));
+        assert!(prepare_jinja(&qwen_frontend, &qwen_compiler, &qwen_config, json!({"reasoning_effort": "medium"})).starts_with("effort=medium;"));
+        assert!(prepare_jinja(&qwen_frontend, &qwen_compiler, &qwen_config, json!({"reasoning_effort": "high"})).starts_with("effort=medium;"));
+        assert!(prepare_jinja(&qwen_frontend, &qwen_compiler, &qwen_config, json!({"reasoning_effort": "xhigh"})).starts_with("effort=xhigh;"));
+        assert!(prepare_jinja(&qwen_frontend, &qwen_compiler, &qwen_config, json!({"reasoning_effort": "max"})).starts_with("effort=xhigh;"));
+        assert!(prepare_jinja(&qwen_frontend, &qwen_compiler, &qwen_config, json!({"reasoning_effort": "none"})).starts_with("effort=xhigh;think=false;"));
+
+        // 3. TMLv0 (`Inkling 2`): Chat `medium` preserves native `0.7` while Responses `medium` stays `0.9`.
+        let tml_frontend = tml_frontend(false);
+        let mut tml_config =
+            crate::frontend::test_support::model_config(crate::model::testing::metadata());
+        tml_config.contract.vocabulary = tml_frontend.tokenizer().get_vocab_size(true);
+        tml_config.contract.input_vocabulary = tml_config.contract.vocabulary;
+        let contracts_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/support/contracts/inkling2_frontend.json");
+        let contracts: Value =
+            serde_json::from_slice(&std::fs::read(contracts_path).unwrap()).unwrap();
+        tml_config.contract.frontend = serde_json::from_value(contracts["text"].clone()).unwrap();
+        tml_config.eos_token_ids = vec![
+            tml_frontend
+                .tokenizer()
+                .token_to_id("<|content_model_end_sampling|>")
+                .unwrap(),
+        ];
+        let tml_compiler = GrammarCompiler::new(
+            tml_frontend.tokenizer(),
+            tml_config.contract.vocabulary,
+            &tml_config.eos_token_ids,
+            &crate::model::reasoning_delimiter_tokens(&tml_frontend, &tml_config.contract.frontend)
+                .unwrap(),
+        )
+        .unwrap();
+        let prepare_tml = |protocol: Protocol, body: Value| {
+            let decoded = decode(protocol, body, false).unwrap();
+            crate::server::request::prepare_inference(
+                &tml_frontend, None, &tml_compiler, &tml_config, &decoded.request, 0, false,
+            )
+            .unwrap()
+            .rendered_prompt
+        };
+        let chat_tml = |extra: Value| {
+            let mut body = json!({"messages": [{"role": "user", "content": "Hello"}]});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            prepare_tml(Protocol::Chat, body)
+        };
+        assert_eq!(chat_tml(json!({"reasoning_effort": "none"})), chat_tml(json!({"reasoning_effort": 0})));
+        assert_eq!(chat_tml(json!({"reasoning_effort": "minimal"})), chat_tml(json!({"reasoning_effort": 0.1})));
+        assert_eq!(chat_tml(json!({"reasoning_effort": "low"})), chat_tml(json!({"reasoning_effort": 0.2})));
+        assert_eq!(chat_tml(json!({"reasoning_effort": "medium"})), chat_tml(json!({"reasoning_effort": 0.7})));
+        assert_eq!(chat_tml(json!({"reasoning_effort": "high"})), chat_tml(json!({"reasoning_effort": 0.9})));
+        assert_eq!(chat_tml(json!({"reasoning_effort": "xhigh"})), chat_tml(json!({"reasoning_effort": 0.99})));
+        assert_eq!(chat_tml(json!({"reasoning_effort": "max"})), chat_tml(json!({"reasoning_effort": 0.99})));
+        assert_eq!(
+            prepare_tml(
+                Protocol::Responses,
+                json!({"input": "Hello", "reasoning": {"effort": "medium"}})
+            ),
+            chat_tml(json!({"reasoning_effort": 0.9}))
+        );
+
+        // 4. DeepSeek-V4.1 native encoder accepts normalized efforts, nested reasoning.effort, and numeric scores.
+        let (ds_frontend, ds_compiler, ds_config) = native(PromptEncoder::DeepseekV41);
+        let prepare_ds = |extra: Value| {
+            let mut body = json!({"messages": [{"role": "user", "content": "Hello"}]});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let decoded = decode(Protocol::Chat, body, false).unwrap();
+            crate::server::request::prepare_inference(
+                &ds_frontend, None, &ds_compiler, &ds_config, &decoded.request, 0, false,
+            )
+            .unwrap()
+            .rendered_prompt
+        };
+        let ds_none = prepare_ds(json!({"reasoning_effort": "none"}));
+        assert!(!ds_none.ends_with("<think>"));
+        assert_eq!(prepare_ds(json!({"reasoning": {"effort": "none"}})), ds_none);
+        let ds_low = prepare_ds(json!({"reasoning_effort": "low"}));
+        assert_eq!(prepare_ds(json!({"reasoning_effort": "minimal"})), ds_low);
+        assert_eq!(prepare_ds(json!({"reasoning": {"effort": "minimal"}})), ds_low);
+        assert_eq!(prepare_ds(json!({"reasoning_effort": 50})), ds_low);
+        let ds_high = prepare_ds(json!({"reasoning_effort": "high"}));
+        assert_eq!(prepare_ds(json!({"reasoning_effort": "medium"})), ds_high);
+        assert_eq!(prepare_ds(json!({"reasoning": {"effort": "medium"}})), ds_high);
+        assert_eq!(prepare_ds(json!({"reasoning": {"effort": "high"}})), ds_high);
+        let ds_xhigh = prepare_ds(json!({"reasoning_effort": "xhigh"}));
+        assert!(ds_xhigh.contains("Reasoning Effort: 75"));
+        let ds_max = prepare_ds(json!({"reasoning_effort": "max"}));
+        assert!(ds_max.contains("Reasoning Effort: 100"));
+        assert_eq!(prepare_ds(json!({"reasoning": {"effort": "xhigh"}})), ds_max);
+        assert_eq!(prepare_ds(json!({"reasoning": {"effort": "max"}})), ds_max);
+    }
+
+    #[test]
+    fn string_stops_are_allowed_with_grammars_while_token_stops_remain_rejected() {
+        let (frontend, compiler, config) = native(PromptEncoder::DeepseekV41);
+        let prepare = |body: Value| {
+            let decoded = decode(Protocol::Chat, body, false)?;
+            crate::server::request::prepare_inference(
+                &frontend,
+                None,
+                &compiler,
+                &config,
+                &decoded.request,
+                0,
+                false,
+            )
+        };
+        let schema = json!({
+            "type": "json_schema",
+            "json_schema": {
+                "name": "answer",
+                "schema": {"type": "object", "properties": {"v": {"type": "string"}}, "required": ["v"]}
+            }
+        });
+        let prepared = prepare(json!({
+            "messages": [{"role": "user", "content": "Hello"}],
+            "response_format": schema,
+            "stop": ["}"]
+        }))
+        .unwrap();
+        assert!(prepared.prompt.grammar.is_some());
+        assert_eq!(prepared.prompt.stop_strings, vec!["}"]);
+
+        let strict_tool = prepare(json!({
+            "messages": [{"role": "user", "content": "Hello"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "lookup",
+                    "strict": true,
+                    "parameters": {
+                        "type": "object",
+                        "properties": {"q": {"type": "string"}},
+                        "required": ["q"],
+                        "additionalProperties": false
+                    }
+                }
+            }],
+            "stop": ["DONE"]
+        }))
+        .unwrap();
+        assert!(strict_tool.prompt.grammar.is_some());
+        assert_eq!(strict_tool.prompt.stop_strings, vec!["DONE"]);
+
+        let token_stop_err = prepare(json!({
+            "messages": [{"role": "user", "content": "Hello"}],
+            "response_format": schema,
+            "stop_token_ids": [1]
+        }))
+        .err()
+        .unwrap();
+        assert!(
+            token_stop_err
+                .to_string()
+                .contains("structured output cannot be combined with custom token stops"),
+            "{token_stop_err}"
+        );
+
+        let mixed_stop_err = prepare(json!({
+            "messages": [{"role": "user", "content": "Hello"}],
+            "response_format": schema,
+            "stop": ["}"],
+            "stop_token_ids": [1]
+        }))
+        .err()
+        .unwrap();
+        assert!(
+            mixed_stop_err
+                .to_string()
+                .contains("stop cannot be combined with stop_token_ids or stop_token_sequences"),
+            "{mixed_stop_err}"
+        );
+    }
+
+    #[test]
+    fn responses_agent_message_decodes_plaintext_as_user_and_rejects_encrypted() {
+        let payload = "Message Type: NEW_TASK\nTask name: /root/worker\nSender: /root\nPayload:\nInspect helios/src/server/protocol/decode.rs.";
+        let decoded = decode(
+            Protocol::Responses,
+            json!({
+                "instructions": "You are a subagent.",
+                "input": [
+                    {"role": "assistant", "content": [{"type": "output_text", "text": "Ready."}]},
+                    {
+                        "type": "agent_message",
+                        "id": "amsg_1",
+                        "author": "/root",
+                        "recipient": "/root/worker",
+                        "content": [{"type": "input_text", "text": payload}],
+                        "internal_chat_message_metadata_passthrough": {"turn_id": "turn_1"}
+                    },
+                    {
+                        "type": "agent_message",
+                        "author": "/root/worker",
+                        "recipient": "/root",
+                        "content": [
+                            {"type": "input_text", "text": "Part 1. "},
+                            {"type": "input_text", "text": "Part 2."}
+                        ]
+                    },
+                    {
+                        "type": "agent_message",
+                        "content": "Plain shorthand"
+                    }
+                ]
+            }),
+            false,
+        )
+        .unwrap();
+        let Input::Conversation(messages) = &decoded.request.input else {
+            panic!("expected conversation input");
+        };
+        assert_eq!(messages.len(), 5);
+        assert_eq!(messages[0].role, Role::System);
+        assert_eq!(messages[1].role, Role::Assistant);
+        assert_eq!(messages[2].role, Role::User);
+        assert_eq!(messages[2].parts, vec![Part::Text(payload.into())]);
+        assert_eq!(messages[3].role, Role::User);
+        assert_eq!(
+            messages[3].parts,
+            vec![Part::Text("Part 1. ".into()), Part::Text("Part 2.".into())]
+        );
+        assert_eq!(messages[4].role, Role::User);
+        assert_eq!(messages[4].parts, vec![Part::Text("Plain shorthand".into())]);
+
+        let (frontend, compiler, config) = native(PromptEncoder::DeepseekV41);
+        let prepared = crate::server::request::prepare_inference(
+            &frontend,
+            None,
+            &compiler,
+            &config,
+            &decoded.request,
+            0,
+            false,
+        )
+        .unwrap();
+        assert!(!prepared.prompt.tokens.is_empty());
+
+        for encrypted_item in [
+            json!({
+                "type": "agent_message",
+                "author": "/root",
+                "recipient": "/root/worker",
+                "content": [
+                    {"type": "input_text", "text": "Message Type: NEW_TASK\nPayload:\n"},
+                    {"type": "encrypted_content", "encrypted_content": "opaque"}
+                ]
+            }),
+            json!({
+                "type": "agent_message",
+                "content": [{"type": "encrypted_content", "encrypted_content": "opaque"}]
+            }),
+            json!({
+                "type": "agent_message",
+                "content": [{"type": "input_text", "text": "plain"}],
+                "encrypted_content": "opaque"
+            }),
+        ] {
+            let err = decode(
+                Protocol::Responses,
+                json!({"input": [encrypted_item]}),
+                false,
+            )
+            .err()
+            .unwrap();
+            assert!(
+                matches!(err, crate::Error::Admission(crate::AdmissionError::Feature(_))),
+                "expected unsupported feature error, got {err:?}"
+            );
+            assert!(
+                err.to_string()
+                    .contains("encrypted agent_message content cannot be rendered"),
+                "{err}"
+            );
+        }
+
+        for (bad_item, expected) in [
+            (
+                json!({"type": "agent_message", "author": 42, "content": "hi"}),
+                "author must be a string",
+            ),
+            (
+                json!({"type": "agent_message", "recipient": ["worker"], "content": "hi"}),
+                "recipient must be a string",
+            ),
+            (
+                json!({"type": "agent_message", "content": 123}),
+                "content must be text or an array",
+            ),
+        ] {
+            let err = decode(Protocol::Responses, json!({"input": [bad_item]}), false)
+                .err()
+                .unwrap();
+            assert!(
+                !matches!(err, crate::Error::Admission(crate::AdmissionError::Feature(_))),
+                "expected invalid request error, got {err:?}"
+            );
+            assert!(err.to_string().contains(expected), "{err}");
         }
     }
 }

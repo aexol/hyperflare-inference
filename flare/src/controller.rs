@@ -187,6 +187,7 @@ pub struct Snapshot {
     pub model_update_check: Option<ModelUpdateCheck>,
     pub runtime_settings: RuntimeSettings,
     pub runtime_settings_pending_reload: bool,
+    pub active_gpu: Option<i32>,
     pub has_api_key: bool,
     pub last_settings_operation: u64,
     pub settings_error: String,
@@ -1003,6 +1004,7 @@ impl Controller {
                 let dashboard = self.shared.dashboard.lock().unwrap_or_else(|e| e.into_inner()).sample(&sample);
                 let bind = active.session.server().address();
                 view.bind_address = bind.to_string();
+                view.active_gpu = Some(active.runtime.gpu);
                 (
                     sample,
                     active.name.clone(),
@@ -1124,6 +1126,8 @@ struct ActiveSession {
     runtime: RuntimeIdentity,
     model_names: Vec<String>,
     session: ServingSession,
+    /// mDNS advertisement of the session's endpoint, withdrawn before the session closes.
+    advertisement: Mutex<Option<crate::mdns::Advertisement>>,
     lease: Mutex<LeaseGuard>,
     id: String,
     name: String,
@@ -1131,6 +1135,9 @@ struct ActiveSession {
 }
 impl ActiveSession {
     fn close(&self) -> flare_helios::Shutdown {
+        // Taken out first so the withdrawal, which waits on the mDNS thread, runs unlocked.
+        let advertisement = self.advertisement.lock().unwrap_or_else(|e| e.into_inner()).take();
+        drop(advertisement);
         let shutdown = self.session.close();
         self.lease.lock().unwrap_or_else(|e| e.into_inner()).drained = shutdown.drained;
         shutdown
@@ -1258,9 +1265,8 @@ impl Worker {
                                     .map_err(|e| e.to_string())?.1.is_none()
                             {
                                 options.revision = Some(
-                                    crate::hardware::detect(1)
-                                        .map_err(|e| e.to_string())?
-                                        .into(),
+                                    crate::hardware::desktop_platform(job.settings.runtime.gpu)
+                                        .map_err(|e| e.to_string())?,
                                 );
                             }
                             let store = ModelStore::open(job.saved.directory.clone())
@@ -1315,6 +1321,8 @@ impl Worker {
                                             trust_store: job.settings.trust_store.clone(),
                                             tensor_parallel: Some(1),
                                             rank: None,
+                                            deployment_id: None,
+                                            capability_selection: None,
                                         })
                                         .map_err(|error| error.to_string())?;
                                     let (reply, response) = mpsc::sync_channel(1);
@@ -1480,6 +1488,7 @@ impl Worker {
                 runtime.validate()?;
                 let mut desired = self.settings.clone();
                 desired.runtime = runtime.clone();
+                let gpu_changed = runtime.gpu != self.settings.runtime.gpu;
                 let pending = if let Some(active) = &self.active {
                     let names: Vec<_> = active.model_names.iter().map(String::as_str).collect();
                     desired.runtime_identity(&names).map_err(|e| e.to_string())? != active.runtime
@@ -1492,7 +1501,14 @@ impl Worker {
                 self.shared.update(|s| {
                     s.view.runtime_settings = runtime;
                     s.view.runtime_settings_pending_reload = pending;
+                    if gpu_changed {
+                        s.view.model_detail = None;
+                        s.view.models.retain(|model| model.flags & 16 == 0);
+                    }
                 });
+                if gpu_changed {
+                    self.catalog.clear();
+                }
                 Ok(())
             }
             Command::Refresh => {
@@ -1507,8 +1523,8 @@ impl Worker {
             Command::LocateReference { id, path } => self.locate_reference(&id, path),
             Command::Discover(query) => {
                 self.shared.update(|s| s.view.catalog_loading = true);
-                let hardware = crate::hardware::detect(1).ok();
-                let result = crate::catalog::search_for_hardware(&query, hardware)
+                let hardware = crate::hardware::desktop_platform(self.settings.runtime.gpu).ok();
+                let result = crate::catalog::search_for_hardware(&query, hardware.as_deref())
                     .map_err(|e| e.to_string());
                 self.shared.update(|s| s.view.catalog_loading = false);
                 let entries = result?;
@@ -1753,16 +1769,8 @@ fn local_model_name(entry: &crate::application::LibraryEntry) -> String {
 }
 
 fn version_order(version: &str) -> Option<(&str, (&str, u32))> {
-    let (prefix, tail) = version.rsplit_once('-')?;
-    let (build, timestamp, ordinal) = if tail.len() == 12 {
-        (prefix, tail, 1)
-    } else {
-        let ordinal = tail.parse::<u32>().ok().filter(|ordinal| *ordinal >= 2)?;
-        let (build, timestamp) = prefix.rsplit_once('-')?;
-        (build, timestamp, ordinal)
-    };
-    (build.contains("-tp") && timestamp.len() == 12 && timestamp.bytes().all(|byte| byte.is_ascii_digit()))
-        .then_some((build, (timestamp, ordinal)))
+    flare_helios::core::naming::parse_version(version)
+        .map(|parsed| (parsed.build, parsed.order()))
 }
 
 fn home_versions(entries: &[crate::application::LibraryEntry]) -> HashMap<&str, &str> {
@@ -1805,6 +1813,13 @@ fn local_model_metadata(entry: &crate::application::LibraryEntry) -> ModelMetada
             .collect();
         let selected = match single_gpu.as_slice() {
             [deployment] => Some(*deployment),
+            [first, rest @ ..]
+                if rest
+                    .iter()
+                    .all(|d| d["max_sequence_tokens"] == first["max_sequence_tokens"]) =>
+            {
+                Some(*first)
+            }
             [] if ready.len() == 1 => ready.first().copied(),
             _ => None,
         };
@@ -2731,16 +2746,36 @@ impl Worker {
         self.state(SessionState::Loading, "Authenticate model metadata");
         let store =
             ModelStore::open(self.settings.model_directory.clone()).map_err(|e| e.to_string())?;
+        let base_options = TrustOptions {
+            publisher_keys: self.settings.publisher_keys.clone(),
+            profiles: self.persistent.publisher_profiles.clone(),
+            hub: self.settings.hub.clone(),
+            trust_store: self.settings.trust_store.clone(),
+            tensor_parallel: Some(1),
+            rank: None,
+            deployment_id: None,
+            capability_selection: None,
+        };
+        let model_names = store
+            .resolve(&source)
+            .ok()
+            .and_then(|resolved| crate::trust::catalog_model_names(&resolved.path, &base_options).ok())
+            .unwrap_or_default();
+        let name_refs: Vec<&str> = model_names.iter().map(String::as_str).collect();
+        let load_options = self
+            .settings
+            .load_options(&name_refs)
+            .unwrap_or_default();
+        let capability_selection = Some(desktop_capability_selection(
+            self.settings.runtime.gpu,
+            load_options,
+        ));
         let review = store
             .review_trust(
                 &source,
                 &TrustOptions {
-                    publisher_keys: self.settings.publisher_keys.clone(),
-                    profiles: self.persistent.publisher_profiles.clone(),
-                    hub: self.settings.hub.clone(),
-                    trust_store: self.settings.trust_store.clone(),
-                    tensor_parallel: Some(1),
-                    rank: None,
+                    capability_selection,
+                    ..base_options
                 },
             )
             .map_err(|e| e.to_string())?;
@@ -2804,10 +2839,13 @@ impl Worker {
             );
         }
         let names = authorized.core.model_names().map_err(|e| e.to_string())?;
-        let options = self
+        let gpu = self.settings.runtime.gpu;
+        let cuda_ordinal = crate::hardware::desktop_cuda_ordinal(gpu).map_err(|e| e.to_string())?;
+        let mut options = self
             .settings
             .load_options(&names)
             .map_err(|e| e.to_string())?;
+        options.device_labels = Some(vec![gpu]);
         let runtime = RuntimeIdentity::new(&self.settings.runtime, &options)?;
         let model_names: Vec<String> = names.iter().map(|name| (*name).to_owned()).collect();
         let path = authorized.path.canonicalize().map_err(|e| e.to_string())?.display().to_string();
@@ -2870,7 +2908,7 @@ impl Worker {
         // SAFETY: Publisher consent authorizes running a trusted prepared core.
         // Its programs must obey the loader's CUDA contract; signatures do not
         // establish memory safety. The owned session retains resources through drain.
-        let owner = match unsafe { NativeModel::load(core, &[0], &options, &progress) } {
+        let owner = match unsafe { NativeModel::load(core, &[cuda_ordinal], &options, &progress) } {
             Ok(owner) => owner,
             Err(error) => {
                 // The loader does not return drain evidence. Keep the core
@@ -2887,6 +2925,13 @@ impl Worker {
         config["thinking_token_budget"] = serde_json::json!(self.settings.thinking_token_budget);
         if let Some(fraction) = self.settings.scheduler_checkpoint_extra_work_fraction {
             config["scheduler_checkpoint_extra_work_fraction"] = fraction.into();
+        }
+        if let Some(idle) = self.settings.sleep_on_idle {
+            config["sleep_on_idle_seconds"] = idle.as_secs().into();
+            config["sleep_on_idle_level"] = self.settings.sleep_on_idle_level.to_string().into();
+        }
+        if self.settings.wake_on_request {
+            config["wake_on_request"] = true.into();
         }
         let mut loaded = match LoadedSession::new(owner, config) {
             Ok(loaded) => loaded,
@@ -2914,10 +2959,20 @@ impl Worker {
             }
         };
         phase.finish(format!("http://{}", session.server().address()));
+        // A failed advertisement leaves the session serving; the Ready detail reports it.
+        let (advertisement, advertisement_error) = match self.settings.advertise {
+            true => match crate::mdns::Advertisement::start(session.server()) {
+                Ok(advertisement) => (advertisement, None),
+                Err(error) => (None, Some(error)),
+            },
+            false => (None, None),
+        };
+        let advertised = advertisement.is_some();
         let active = Arc::new(ActiveSession {
             runtime,
             model_names,
             session,
+            advertisement: Mutex::new(advertisement),
             lease: Mutex::new(lease),
             id,
             name,
@@ -2945,7 +3000,14 @@ impl Worker {
                 }
             }
         } else {
-            self.state(SessionState::Ready, "Serving local requests");
+            self.state(
+                SessionState::Ready,
+                match advertisement_error {
+                    Some(error) => format!("Serving requests; mDNS advertisement failed: {error}"),
+                    None if advertised => "Serving requests; advertised over mDNS".into(),
+                    None => "Serving local requests".into(),
+                },
+            );
         }
         Ok(())
     }
@@ -3317,7 +3379,7 @@ impl Worker {
                 },
                 id.into(),
                 model.name.clone(),
-                &gpus,
+                gpus.iter().find(|gpu| gpu.visible_ordinal == Some(self.settings.runtime.gpu as u32)),
             )
             .map_err(|error| error.to_string())
         })();
@@ -3331,7 +3393,8 @@ impl Worker {
             ..Default::default()
         });
         detail.can_remove_reference = matches!(source, Some(Source::LocalPath(_))) && !active;
-        if active && matches!(source, Some(Source::LocalModel { .. })) && detail.signatures_verified
+        if active && self.active.as_ref().is_some_and(|session| session.runtime.gpu == self.settings.runtime.gpu)
+            && matches!(source, Some(Source::LocalModel { .. })) && detail.signatures_verified
         {
             detail.compatibility = Compatibility::Compatible;
             detail.compatibility_reason = "This core is serving in this process.".into();
@@ -3411,6 +3474,39 @@ impl Worker {
     }
 }
 
+fn desktop_capability_selection(
+    gpu: i32,
+    options: flare_helios::runtime_core::LoadOptions,
+) -> flare_helios::runtime_core::CapabilitySelection {
+    desktop_capability_selection_with(
+        gpu,
+        options,
+        crate::hardware::desktop_cuda_ordinal,
+        flare_helios::runtime_core::NativeResources::visible_device_capabilities,
+        flare_helios::runtime_core::host_ram_bytes,
+    )
+}
+
+fn desktop_capability_selection_with(
+    gpu: i32,
+    options: flare_helios::runtime_core::LoadOptions,
+    resolve_ordinal: impl FnOnce(i32) -> std::result::Result<i32, Box<dyn std::error::Error>>,
+    probe_devices: impl FnOnce(
+        &[i32],
+    ) -> flare_helios::Result<Vec<flare_helios::runtime_core::DeviceCapability>>,
+    probe_host_ram: impl FnOnce() -> Option<flare_helios::runtime_core::MemorySnapshot>,
+) -> flare_helios::runtime_core::CapabilitySelection {
+    let devices = resolve_ordinal(gpu)
+        .ok()
+        .and_then(|ordinal| probe_devices(&[ordinal]).ok())
+        .unwrap_or_default();
+    flare_helios::runtime_core::CapabilitySelection {
+        devices,
+        host_ram: probe_host_ram(),
+        options,
+    }
+}
+
 #[cfg(test)]
 mod runtime_settings_tests {
     use super::*;
@@ -3427,6 +3523,8 @@ mod runtime_settings_tests {
         std::fs::write(config.with_file_name("desktop-state.json"),r#"{"unrelated_state":{"keep":7}}"#).unwrap();
         let app=Controller::new(Some(config.clone())).unwrap();
         let mut desired=app.snapshot().runtime_settings;
+        assert_eq!(desired.gpu, 0);
+        desired.gpu = 1;
         assert!(!desired.verify_weights);assert!(!desired.prefix_cache_disk_enabled);
         assert_eq!(desired.kv_cache_limit, "context");
         desired.kv_cache_limit = "memory".into();
@@ -3453,6 +3551,12 @@ mod runtime_settings_tests {
         assert_eq!(ready.state,SessionState::Ready);
         assert_eq!(ready.error,"Keep runtime error");
         assert_eq!(ready.runtime_settings,desired);
+        let mut invalid = desired.clone();
+        invalid.gpu = -1;
+        let operation = app.submit(Command::SetRuntimeSettings(invalid)).unwrap();
+        let rejected = wait_settings(&app, operation);
+        assert!(!rejected.settings_error.is_empty());
+        assert_eq!(rejected.runtime_settings, desired);
         close(&app);drop(app);
         let restored=Controller::new(Some(config)).unwrap();
         assert_eq!(restored.snapshot().runtime_settings,desired);assert!(restored.snapshot().has_api_key);
@@ -3737,5 +3841,60 @@ mod download_root_workflow_tests {
             assert!(std::time::Instant::now() < deadline);
             thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    #[test]
+    fn desktop_capability_selection_uses_configured_gpu_ordinal_and_real_host_ram() {
+        use flare_helios::runtime_core::{DeviceCapability, LoadOptions, MemorySnapshot};
+
+        let target = DeviceCapability {
+            architecture: [12, 0],
+            integrated: false,
+            memory: MemorySnapshot {
+                free: 31 << 30,
+                total: 32 << 30,
+            },
+            multi_processor_count: Some(170),
+        };
+        let mut probed = Vec::new();
+        let selection = desktop_capability_selection_with(
+            1,
+            LoadOptions::default(),
+            |gpu| {
+                assert_eq!(gpu, 1);
+                Ok(2)
+            },
+            |ordinals| {
+                probed.extend_from_slice(ordinals);
+                Ok(vec![target])
+            },
+            flare_helios::runtime_core::host_ram_bytes,
+        );
+        assert_eq!(probed, vec![2]);
+        assert_eq!(selection.devices, vec![target]);
+        let ram = selection
+            .host_ram
+            .expect("host_ram_bytes must report host memory");
+        assert!(ram.total > 0 && ram.free <= ram.total, "{ram:?}");
+
+        // Unavailable GPU selection must leave devices empty rather than falling back to GPU 0.
+        let mut fallback_called = false;
+        let expected_ram = MemorySnapshot {
+            free: 64 << 30,
+            total: 128 << 30,
+        };
+        let unavailable = desktop_capability_selection_with(
+            5,
+            LoadOptions::default(),
+            |_| Err("Serving GPU 5 is unavailable".into()),
+            |_| {
+                fallback_called = true;
+                Ok(vec![target])
+            },
+            || Some(expected_ram),
+        );
+        assert!(!fallback_called);
+        assert!(unavailable.devices.is_empty());
+        assert_eq!(unavailable.host_ram, Some(expected_ram));
     }
 }

@@ -35,15 +35,21 @@ class VirtualStorage:
     def _round(self, nbytes):
         return -(-nbytes // self.granularity) * self.granularity
 
-    def device_allocate(self, name, shape, dtype, *, group, maximum, units=None):
+    def device_allocate(self, name, shape, dtype, *, group, maximum, units=None, minimum=0, pin_in_device=False):
         """Reserve `maximum` units of address space and back the first `units`."""
         import torch
-        from b12x.sequence._shared.disk_table import _tensor_from_pointer
+        from .persistent import tensor_from_pointer
 
         units = shape[0] if units is None else units
         unit_bytes = math.prod(shape[1:]) * dtype.itemsize
         if not 0 < units <= maximum or shape[0] > maximum:
             raise ValueError("dynamic storage exceeds its virtual extent")
+        if type(minimum) is not int or not 0 <= minimum <= maximum:
+            raise ValueError("dynamic storage minimum must be an integer in [0, maximum]")
+        if type(pin_in_device) is not bool:
+            raise ValueError("dynamic storage pin_in_device must be a bool")
+        if pin_in_device and group != "KV_PAGES":
+            raise ValueError("dynamic storage pin_in_device is valid only for KV_PAGES")
         extent = self._round(maximum * unit_bytes)
         address = C.c_uint64()
         self.cuda.call("cuMemAddressReserve", C.byref(address), C.c_size_t(extent), C.c_size_t(self.granularity),
@@ -54,10 +60,11 @@ class VirtualStorage:
             self.cuda.call("cuMemAddressFree", C.c_uint64(address.value), C.c_size_t(extent))
             raise
         region.name, region.group = name, group
-        region.unit_bytes, region.maximum, region.extent = unit_bytes, maximum, extent
+        region.unit_bytes, region.maximum, region.minimum, region.extent = unit_bytes, maximum, minimum, extent
+        region.pin_in_device = pin_in_device
         self.dynamic_regions.append(region)
-        return _tensor_from_pointer(address.value, shape=shape, dtype=dtype,
-                                    device=torch.device("cuda", self.device), nbytes=math.prod(shape) * dtype.itemsize)
+        return tensor_from_pointer(address.value, shape=shape, dtype=dtype,
+                                   device=torch.device("cuda", self.device), nbytes=math.prod(shape) * dtype.itemsize)
 
     def grow(self, group, units):
         """Back additional units after compiler contexts have exited."""

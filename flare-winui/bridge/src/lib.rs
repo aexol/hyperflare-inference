@@ -1423,6 +1423,8 @@ mod dashboard_tests {
 
 #[repr(C)]
 pub struct FlareRuntimeSettings {
+    gpu: i32,
+    active_gpu: i32,
     memory_limit: FlareString,
     kv_cache_limit: FlareString,
     host: FlareString,
@@ -1439,7 +1441,6 @@ pub struct FlareRuntimeSettings {
     verify_weights: u32,
     has_max_concurrency: u32,
     has_mtp_draft_tokens: u32,
-    history_drafts: u32,
     adaptive_verification: u32,
     pending_reload: u32,
     has_api_key: u32,
@@ -1472,6 +1473,7 @@ fn bool_code(value: Option<bool>) -> u32 {
 }
 unsafe fn runtime_input(
     value: *const FlareRuntimeSettings,
+    preserved: &flare::settings::RuntimeSettings,
 ) -> Result<flare::settings::RuntimeSettings, String> {
     let s = unsafe { value.as_ref() }.ok_or("Missing runtime settings")?;
     let copy = |value: FlareString| unsafe { utf8(value.data, value.length) };
@@ -1485,8 +1487,13 @@ unsafe fn runtime_input(
         }
     };
     Ok(flare::settings::RuntimeSettings {
+        gpu: s.gpu,
         memory_limit: copy(s.memory_limit)?,
+        // Desktop settings do not yet expose pool limits or KV extension; retain existing values on save.
+        pool_vram: preserved.pool_vram.clone(),
+        pool_ram: preserved.pool_ram.clone(),
         kv_cache_limit: copy(s.kv_cache_limit)?,
+        kv_cache_extend: preserved.kv_cache_extend.clone(),
         host: copy(s.host)?,
         port: u16::try_from(s.port).map_err(|_| "Listen port must be 1 through 65535")?,
         max_concurrency: optional(s.has_max_concurrency, s.max_concurrency)?,
@@ -1500,7 +1507,6 @@ unsafe fn runtime_input(
         embedding_table_storage: copy(s.embedding_table_storage)?,
         embedding_table_cache_size: copy(s.embedding_table_cache_size)?,
         mtp_draft_tokens: optional(s.has_mtp_draft_tokens, s.mtp_draft_tokens)?,
-        history_drafts: optional_bool(s.history_drafts)?,
         adaptive_verification: optional_bool(s.adaptive_verification)?,
     })
 }
@@ -1510,12 +1516,16 @@ pub unsafe extern "C" fn flare_app_set_runtime_settings(
     value: *const FlareRuntimeSettings,
 ) -> u64 {
     boundary(0, || {
-        unsafe { app(app_value) }?
-            .controller
-            .submit(Command::SetRuntimeSettings(unsafe {
-                runtime_input(value)
-            }?))
+        let controller = &unsafe { app(app_value) }?.controller;
+        let current = controller.snapshot().runtime_settings;
+        controller.submit(Command::SetRuntimeSettings(unsafe {
+            runtime_input(value, &current)
+        }?))
     })
+}
+#[unsafe(no_mangle)]
+pub extern "C" fn flare_default_kv_target() -> u64 {
+    flare::settings::DEFAULT_KV_TARGET
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn flare_snapshot_runtime_settings(
@@ -1529,6 +1539,8 @@ pub unsafe extern "C" fn flare_snapshot_runtime_settings(
             output(
                 out,
                 FlareRuntimeSettings {
+                    gpu: s.gpu,
+                    active_gpu: view.active_gpu.unwrap_or(-1),
                     memory_limit: text(&s.memory_limit),
                     kv_cache_limit: text(&s.kv_cache_limit),
                     host: text(&s.host),
@@ -1545,7 +1557,6 @@ pub unsafe extern "C" fn flare_snapshot_runtime_settings(
                     verify_weights: u32::from(s.verify_weights),
                     has_max_concurrency: u32::from(s.max_concurrency.is_some()),
                     has_mtp_draft_tokens: u32::from(s.mtp_draft_tokens.is_some()),
-                    history_drafts: bool_code(s.history_drafts),
                     adaptive_verification: bool_code(s.adaptive_verification),
                     pending_reload: u32::from(view.runtime_settings_pending_reload),
                     has_api_key: u32::from(view.has_api_key),
@@ -1564,33 +1575,148 @@ mod runtime_settings_abi_tests {
     use super::*;
     #[test]
     fn runtime_settings_abi_copies_options_and_borrows_only_snapshot_output() {
-        let mut view=Snapshot::default();
-        view.runtime_settings.max_concurrency=Some(3);view.runtime_settings.mtp_draft_tokens=Some(0);
-        view.runtime_settings.history_drafts=Some(false);view.runtime_settings.adaptive_verification=Some(true);
-        view.runtime_settings.prefix_cache_disk="C:/模型/prefix-cache".into();
-        view.runtime_settings_pending_reload=true;view.has_api_key=true;view.last_settings_operation=42;
-        view.settings_error="Save failed".into();view.bind_address="0.0.0.0:8000".into();
-        let expected=view.runtime_settings.clone();let held=Box::into_raw(Box::new(FlareSnapshot{view}));
+        let mut view = Snapshot::default();
+        view.runtime_settings.gpu = 2;
+        view.runtime_settings.pool_vram = "4G".into();
+        view.runtime_settings.pool_ram = "16G".into();
+        view.active_gpu = Some(1);
+        view.runtime_settings.max_concurrency = Some(3);
+        view.runtime_settings.mtp_draft_tokens = Some(0);
+        view.runtime_settings.adaptive_verification = Some(true);
+        view.runtime_settings.prefix_cache_disk = "C:/模型/prefix-cache".into();
+        view.runtime_settings_pending_reload = true;
+        view.has_api_key = true;
+        view.last_settings_operation = 42;
+        view.settings_error = "Save failed".into();
+        view.bind_address = "0.0.0.0:8000".into();
+        let expected = view.runtime_settings.clone();
+        let held = Box::into_raw(Box::new(FlareSnapshot { view }));
         unsafe {
-            let mut out=std::mem::MaybeUninit::<FlareRuntimeSettings>::uninit();
-            assert_eq!(flare_snapshot_runtime_settings(held,out.as_mut_ptr()),1);
-            let mut found=out.assume_init();
-            assert_eq!((found.has_max_concurrency,found.max_concurrency,found.has_mtp_draft_tokens,found.mtp_draft_tokens),(1,3,1,0));
-            assert_eq!((found.history_drafts,found.adaptive_verification,found.pending_reload,found.has_api_key,found.prefix_cache_disk_enabled),(1,2,1,1,0));
-            assert_eq!(found.last_settings_operation,42);
-            assert_eq!(utf8(found.settings_error.data,found.settings_error.length).unwrap(),"Save failed");
-            let copied=runtime_input(&found).unwrap();assert_eq!(copied,expected);
-            found.history_drafts=9;assert!(runtime_input(&found).is_err());
-            found.history_drafts=0;found.port=65536;assert!(runtime_input(&found).is_err());
+            let mut out = std::mem::MaybeUninit::<FlareRuntimeSettings>::uninit();
+            assert_eq!(flare_snapshot_runtime_settings(held, out.as_mut_ptr()), 1);
+            let mut found = out.assume_init();
+            assert_eq!((found.gpu, found.active_gpu), (2, 1));
+            assert_eq!(
+                (
+                    found.has_max_concurrency,
+                    found.max_concurrency,
+                    found.has_mtp_draft_tokens,
+                    found.mtp_draft_tokens
+                ),
+                (1, 3, 1, 0)
+            );
+            assert_eq!(
+                (
+                    found.adaptive_verification,
+                    found.pending_reload,
+                    found.has_api_key,
+                    found.prefix_cache_disk_enabled
+                ),
+                (2, 1, 1, 0)
+            );
+            assert_eq!(found.last_settings_operation, 42);
+            assert_eq!(
+                utf8(found.settings_error.data, found.settings_error.length).unwrap(),
+                "Save failed"
+            );
+            let copied = runtime_input(&found, &expected).unwrap();
+            assert_eq!(copied, expected);
+            found.adaptive_verification = 9;
+            assert!(runtime_input(&found, &expected).is_err());
+            found.adaptive_verification = 0;
+            found.port = 65536;
+            assert!(runtime_input(&found, &expected).is_err());
             flare_snapshot_destroy(held);
-            assert_eq!(copied.prefix_cache_disk,"C:/模型/prefix-cache");
-            assert_eq!(flare_snapshot_runtime_settings(ptr::null(),ptr::null_mut()),0);
-            assert!(runtime_input(ptr::null()).is_err());
+            assert_eq!(copied.prefix_cache_disk, "C:/模型/prefix-cache");
+            assert_eq!(copied.pool_vram, "4G");
+            assert_eq!(copied.pool_ram, "16G");
+            assert_eq!(
+                flare_snapshot_runtime_settings(ptr::null(), ptr::null_mut()),
+                0
+            );
+            assert!(runtime_input(ptr::null(), &expected).is_err());
         }
     }
     #[test]
+    fn set_runtime_settings_preserves_unexposed_pool_memory_fields() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = temp.path().join("config.toml");
+        let cores = temp.path().join("cores");
+        std::fs::write(
+            &config,
+            format!(
+                "[paths]\ncore_cache='{}'\n",
+                cores.display().to_string().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        let state = config.with_file_name("desktop-state.json");
+        std::fs::write(
+            &state,
+            r#"{"runtime":{"pool_vram":"4G","pool_ram":"16G","port":8000}}"#,
+        )
+        .unwrap();
+        let config_units: Vec<u16> = config.to_str().unwrap().encode_utf16().collect();
+        unsafe {
+            let app = flare_app_create(config_units.as_ptr(), config_units.len());
+            assert!(!app.is_null(), "flare_app_create failed");
+            let initial = flare_app_snapshot(app);
+            assert!(!initial.is_null());
+            let mut settings = std::mem::MaybeUninit::<FlareRuntimeSettings>::uninit();
+            assert_eq!(
+                flare_snapshot_runtime_settings(initial, settings.as_mut_ptr()),
+                1
+            );
+            let mut updated = settings.assume_init();
+            updated.port = 9001;
+            let op = flare_app_set_runtime_settings(app, &updated);
+            flare_snapshot_destroy(initial);
+            assert_ne!(op, 0);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let saved = loop {
+                let snap = flare_app_snapshot(app);
+                assert!(!snap.is_null());
+                let view = (*snap).view.clone();
+                flare_snapshot_destroy(snap);
+                if view.last_settings_operation == op {
+                    break view;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "Timed out waiting for runtime settings save"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
+            assert!(
+                saved.settings_error.is_empty(),
+                "Unexpected settings error: {}",
+                saved.settings_error
+            );
+            assert_eq!(saved.runtime_settings.port, 9001);
+            assert_eq!(saved.runtime_settings.pool_vram, "4G");
+            assert_eq!(saved.runtime_settings.pool_ram, "16G");
+            flare_app_close(app);
+            let close_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while flare_app_is_closed(app) == 0 {
+                assert!(
+                    std::time::Instant::now() < close_deadline,
+                    "Timed out waiting for app close"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            flare_app_destroy(app);
+        }
+        let persisted = std::fs::read_to_string(&state).unwrap();
+        assert!(persisted.contains(r#""pool_vram":"4G""#) || persisted.contains(r#""pool_vram": "4G""#), "persisted state: {persisted}");
+        assert!(persisted.contains(r#""pool_ram":"16G""#) || persisted.contains(r#""pool_ram": "16G""#), "persisted state: {persisted}");
+        assert!(persisted.contains(r#""port":9001"#) || persisted.contains(r#""port": 9001"#), "persisted state: {persisted}");
+    }
+    #[test]
     fn tri_state_boolean_encoding_preserves_automatic_and_explicit_zero() {
-        for value in [None,Some(false),Some(true)] {assert_eq!(optional_bool(bool_code(value)).unwrap(),value);}
-        assert!(bool_setting(2).is_err());assert!(optional_bool(3).is_err());
+        for value in [None, Some(false), Some(true)] {
+            assert_eq!(optional_bool(bool_code(value)).unwrap(), value);
+        }
+        assert!(bool_setting(2).is_err());
+        assert!(optional_bool(3).is_err());
     }
 }

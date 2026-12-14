@@ -8,9 +8,7 @@
 pub mod cache;
 pub mod container;
 pub mod conversion;
-pub mod derivation;
 pub mod export;
-pub mod inverse;
 pub mod naming;
 pub mod progress;
 pub mod prepared_weights;

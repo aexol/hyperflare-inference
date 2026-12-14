@@ -75,6 +75,11 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     flare_helios::raise_open_file_limit(STARTUP_OPEN_FILE_LIMIT);
     let matches = cli::Cli::command().get_matches();
     let mut parsed = cli::Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
+    if let cli::Command::DeviceCapabilities { ordinals } = &parsed.command {
+        let probed = hardware::probe_capabilities(ordinals);
+        println!("{}", serde_json::to_string(&probed)?);
+        return Ok(std::process::ExitCode::SUCCESS);
+    }
     let home = environment::home_directory()?;
     let config_path = parsed
         .config
@@ -97,7 +102,7 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             return Ok(std::process::ExitCode::SUCCESS);
         }
         cli::Command::Doctor(args) => {
-            return Ok(if doctor::run(args)? {
+            return Ok(if doctor::run(args, &configuration.roce_selection())? {
                 std::process::ExitCode::SUCCESS
             } else {
                 std::process::ExitCode::FAILURE
@@ -116,6 +121,9 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             environment::configure(&devices)?;
             println!("{}", hardware::detect(gpu_count as usize)?);
             return Ok(std::process::ExitCode::SUCCESS);
+        }
+        cli::Command::DeviceCapabilities { .. } => {
+            return Err("device-capabilities must be dispatched before config load".into());
         }
         #[cfg(unix)]
         cli::Command::CheckpointTransport { socket } => {
@@ -137,15 +145,29 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                     &agent_args.listen,
                     orbit::store::AgentDir::new(orbit::store::AgentDir::default_root()),
                     orbit::cache::default_root(),
+                    agent_args
+                        .core_cache
+                        .unwrap_or_else(|| cache_support::default_core_root(&home)),
                     configuration
                         .hub_cache(&home)
                         .unwrap_or_else(|| cache_support::hub_cache_default(&home)),
+                    configuration.roce_selection(),
+                    configuration.preparation_checkout(&home),
+                    !agent_args.no_mdns,
                 ),
                 Some(cli::AgentCommand::Install {
                     join_code,
                     accept_first,
                     listen,
-                }) => orbit::agent::install(&listen, join_code.as_deref(), accept_first),
+                    core_cache,
+                    no_mdns,
+                }) => orbit::agent::install(
+                    &listen,
+                    join_code.as_deref(),
+                    accept_first,
+                    core_cache.as_deref(),
+                    no_mdns,
+                ),
                 Some(cli::AgentCommand::Pair {
                     hosts,
                     code,
@@ -181,16 +203,20 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         || !args.hosts.is_empty()
         || args.roce_ring
         || args.roce_chain
+        || args.prestaged
     {
         return Err("multi-host serving is not supported on Windows".into());
     }
-    #[cfg(windows)]
-    unsafe {
-        if windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(stop_console), 1) == 0 {
-            return Err(std::io::Error::last_os_error().into());
+    #[cfg(unix)]
+    if let (true, Some(path)) = (args.prestaged, args.core.as_ref()) {
+        let primary = launch::primary_path(path);
+        if !primary.is_file() {
+            return Err("--prestaged requires an existing local core on every rank".into());
         }
+        args.core = Some(primary);
     }
     let bind = args.bind_address();
+    let advertise = !args.no_advertise;
     if args.rank.is_some_and(|rank| rank != 0) {
         args.serving.select_gpus(1);
     }
@@ -217,14 +243,26 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         _lease = received.lease;
         (received.authorized, Some(received.membership))
     } else {
-        let (root, authorized, publisher, lease) = load_core(&args, &mut progress)?;
+        let (root, authorized, publisher, lease, rank0_capability) =
+            load_core_with_config(&mut args, &configuration, &mut progress)?;
         configuration
             .apply_model(&mut args.serving, &authorized.model_names()?)
             .map_err(|error| error.to_string())?;
         configure_core_devices(&mut args, &authorized, &mut progress)?;
         _lease = lease;
-        if flare_helios::runtime_core::core_cluster(&authorized).is_some() && !args.stage_only {
+        if let Some((world, _)) = flare_helios::runtime_core::core_cluster(&authorized)
+            && !args.stage_only
+        {
             cluster::require_transport()?;
+            let shape = cluster::Shape::from_flags(args.roce_ring, args.roce_chain, args.roce_proxy);
+            shape
+                .validate_serving_world(world)
+                .map_err(|e| e.to_string())?;
+            shape
+                .validate_serving_collectives(
+                    flare_helios::runtime_core::core_requires_closed_ring_proxy(&authorized),
+                )
+                .map_err(|e| e.to_string())?;
         }
         if !args.hosts.is_empty() {
             launched = Some(
@@ -232,16 +270,22 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                     .map_err(|e| e.to_string())?,
             );
         }
-        let membership = match (
+        let (authorized, membership) = match (
             flare_helios::runtime_core::core_cluster(&authorized),
             args.rendezvous.as_ref(),
         ) {
             (Some(_), Some(_)) => {
                 args.rank = Some(0);
-                Some(
-                    distribution::root(&authorized, &publisher, &root, &args, &progress)
-                        .map_err(|e| e.to_string())?,
+                let (authorized, membership) = distribution::root(
+                    authorized,
+                    &publisher,
+                    &root,
+                    &args,
+                    &progress,
+                    rank0_capability,
                 )
+                .map_err(|e| e.to_string())?;
+                (authorized, Some(membership))
             }
             (Some(_), None) => {
                 return Err("a multi-host core requires --rendezvous HOST:PORT or --hosts".into());
@@ -251,9 +295,11 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             }
             (None, None) => {
                 if args.roce_ring || args.roce_chain {
-                    return Err("--roce-ring and --roce-chain require a multi-host core".into());
+                    return Err(
+                        "--roce-ring and --roce-chain require a multi-host core".into(),
+                    );
                 }
-                None
+                (authorized, None)
             }
         };
         (authorized, membership)
@@ -263,7 +309,8 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         flare_helios::runtime_core::AuthorizedCore,
         Option<flare_helios::core::cache::Entry>,
     ) = {
-        let (_, authorized, _, lease) = load_core(&args, &mut progress)?;
+        let (_, authorized, _, lease, _) =
+            load_core_with_config(&mut args, &configuration, &mut progress)?;
         configuration
             .apply_model(&mut args.serving, &authorized.model_names()?)
             .map_err(|error| error.to_string())?;
@@ -286,8 +333,9 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     let local_devices: Vec<i32> = (0..args.gpus.len() as i32).collect();
     let bypass_performance_check = args.bypass_performance_check;
     let routing = cluster::Routing {
-        shape: cluster::Shape::from_flags(args.roce_ring, args.roce_chain),
+        shape: cluster::Shape::from_flags(args.roce_ring, args.roce_chain, args.roce_proxy),
         links: cluster::Links::from_switch_only(args.serving.roce_switch_only),
+        roce: args.serving.roce.clone(),
     };
     let rendezvous = args.rendezvous;
     // SAFETY: The trusted core owners remain live until every rank drains.
@@ -347,13 +395,22 @@ fn run() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
     if let Some(fraction) = args.scheduler_checkpoint_extra_work_fraction {
         config["scheduler_checkpoint_extra_work_fraction"] = fraction.into();
     }
+    if let Some(idle) = args.sleep_on_idle.filter(|d| !d.is_zero()) {
+        config["sleep_on_idle_seconds"] = idle.as_secs().into();
+    }
+    if let Some(level) = args.sleep_on_idle_level {
+        config["sleep_on_idle_level"] = level.to_string().into();
+    }
+    if args.wake_on_request {
+        config["wake_on_request"] = true.into();
+    }
     if let Some(name) = args.served_model_name {
         config["served_names"] = serde_json::json!([name]);
     }
     config["api_key"] = key.into();
     config["thinking_token_budget"] = serde_json::json!(configuration.thinking_token_budget());
     phase.finish(config["model_id"].as_str().unwrap_or_default());
-    serve(owner, config, progress, cluster, routing)?;
+    serve(owner, config, progress, cluster, routing, advertise)?;
     #[cfg(unix)]
     if let Some(peers) = launched {
         peers.finish().map_err(|e| e.to_string())?;
@@ -400,14 +457,13 @@ fn local_core_lease(
         .map_err(|error| error.to_string())
 }
 
-fn load_core(
+fn resolve_core_path(
     args: &cli::Run,
     progress: &mut StartupProgress,
 ) -> Result<
     (
         std::path::PathBuf,
-        flare_helios::runtime_core::AuthorizedCore,
-        flare_helios::runtime_core::Publisher,
+        Option<String>,
         Option<flare_helios::core::cache::Entry>,
     ),
     Box<dyn std::error::Error>,
@@ -439,7 +495,11 @@ fn load_core(
         let entry = hub::download(
             text,
             &hub_options,
-            args.gpus.len(),
+            if !args.hosts.is_empty() {
+                args.hosts.len() + 1
+            } else {
+                args.gpus.len()
+            },
             &args.publisher_keys,
             args.trust_store.as_deref(),
             &[],
@@ -466,7 +526,65 @@ fn load_core(
         lease = local_core_lease(&root, args.hub.core_cache.as_deref())
             .map_err(|error| error.to_string())?;
     }
-    let (authorized, publisher) = trust::load(&root, args, progress, origin.as_deref())?;
+    Ok((root, origin, lease))
+}
+
+fn load_core_with_config(
+    args: &mut cli::Run,
+    configuration: &config::Configuration,
+    progress: &mut StartupProgress,
+) -> Result<
+    (
+        std::path::PathBuf,
+        flare_helios::runtime_core::AuthorizedCore,
+        flare_helios::runtime_core::Publisher,
+        Option<flare_helios::core::cache::Entry>,
+        flare_helios::runtime_core::RankCapability,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    let (root, origin, lease) = resolve_core_path(args, progress)?;
+    let review_options = flare::trust::ReviewOptions {
+        publisher_keys: args.publisher_keys.clone(),
+        profiles: Vec::new(),
+        hub: (&args.hub).into(),
+        trust_store: args.trust_store.clone(),
+        rank: args.rank.filter(|&rank| rank != 0 || args.prestaged),
+        tensor_parallel: None,
+        deployment_id: args.deployment.clone(),
+        capability_selection: None,
+    };
+    if let Ok(names) = flare::trust::catalog_model_names(&root, &review_options) {
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        let had_gpus = !args.gpus.is_empty();
+        configuration
+            .apply_model(&mut args.serving, &refs)
+            .map_err(|error| error.to_string())?;
+        if !had_gpus && !args.gpus.is_empty() {
+            progress.with_animation_paused(|| environment::configure(&args.gpus))?;
+        }
+    }
+    let (authorized, publisher, rank0_capability) =
+        trust::load_for_run(&root, args, progress, origin.as_deref())?;
+    Ok((root, authorized, publisher, lease, rank0_capability))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn load_core(
+    args: &cli::Run,
+    progress: &mut StartupProgress,
+) -> Result<
+    (
+        std::path::PathBuf,
+        flare_helios::runtime_core::AuthorizedCore,
+        flare_helios::runtime_core::Publisher,
+        Option<flare_helios::core::cache::Entry>,
+    ),
+    Box<dyn std::error::Error>,
+> {
+    let (root, origin, lease) = resolve_core_path(args, progress)?;
+    let (authorized, publisher, _) =
+        trust::load_for_run(&root, args, progress, origin.as_deref())?;
     Ok((root, authorized, publisher, lease))
 }
 
@@ -494,44 +612,90 @@ fn orbit_command(args: cli::OrbitArgs, matches: &clap::ArgMatches) -> Result<(),
         cli::OrbitCommand::Stop { cluster, group } => {
             controller.stop(cluster.as_deref(), group.as_deref())
         }
+        cli::OrbitCommand::Sleep {
+            cluster,
+            level,
+            timeout,
+            group,
+        } => controller.sleep(cluster.as_deref(), group.as_deref(), level, timeout),
+        cli::OrbitCommand::Wake { cluster, group } => {
+            controller.wake(cluster.as_deref(), group.as_deref())
+        }
         cli::OrbitCommand::Rm { group } => controller.remove(&group),
         cli::OrbitCommand::Forget { node } => controller.forget(&node),
         cli::OrbitCommand::Push(push) => controller.push(
             &push.core,
             &push.to,
+            push.rank,
             &mut push.run_args(),
             push.transfer_streams,
         ),
         cli::OrbitCommand::Cores { cluster } => controller.cores(cluster.as_deref()),
-        cli::OrbitCommand::Run(run) => controller.run(
-            run.core.as_deref(),
-            run.cluster.as_deref(),
-            orbit::controller::RunOptions {
-                name: run.name.clone(),
-                persistent: run.persistent,
-                nodes: run.nodes.clone(),
-                dry_run: run.dry_run,
-                gpus: if matches
-                    .subcommand_matches("run")
-                    .unwrap()
-                    .value_source("gpus")
-                    != Some(clap::parser::ValueSource::CommandLine)
-                {
-                    Vec::new()
-                } else {
-                    run.serving.gpus.iter().map(|&g| g as u32).collect()
-                },
-                serving: run.rank_options(matches.subcommand_matches("run").unwrap()),
-                rank_zero: run.rank_zero_options(),
-                roce_ring: run.roce_ring,
-                transfer_streams: run.transfer_streams,
-                roce_chain: run.roce_chain,
-                executable: run.executable.clone(),
-                detach: run.detach,
-                verify_weights: run.serving.verify_weights,
-                run_args: run.run_args(),
-            },
+        cli::OrbitCommand::Discover { timeout } => orbit::controller::Controller::discover(timeout),
+        cli::OrbitCommand::Check {
+            cluster,
+            roce_ring,
+            roce_chain,
+            roce_proxy,
+            roce_switch_only,
+            write,
+        } => controller
+            .check(
+                cluster.as_deref(),
+                cluster::Shape::from_flags(roce_ring, roce_chain, roce_proxy),
+                roce_switch_only,
+                write,
+            )
+            .map(|_| ()),
+        cli::OrbitCommand::Prepare {
+            recipe,
+            cluster,
+            gpu,
+            rendezvous_port,
+            export_options,
+        } => controller.prepare(
+            &recipe,
+            cluster.as_deref(),
+            gpu,
+            rendezvous_port,
+            &export_options,
         ),
+        cli::OrbitCommand::Apply { dry_run } => {
+            let defaults = cli::Run::orbit_defaults();
+            controller.apply(dry_run, &defaults).map(|_| ())
+        }
+        cli::OrbitCommand::Run(run) => {
+            let run_matches = matches.subcommand_matches("run").unwrap();
+            controller.run(
+                run.core.as_deref(),
+                run.cluster.as_deref(),
+                orbit::controller::RunOptions {
+                    name: run.name.clone(),
+                    persistent: run.persistent,
+                    nodes: run.nodes.clone(),
+                    dry_run: run.dry_run,
+                    gpus: if run_matches.value_source("gpus")
+                        != Some(clap::parser::ValueSource::CommandLine)
+                    {
+                        Vec::new()
+                    } else {
+                        run.serving.gpus.iter().map(|&g| g as u32).collect()
+                    },
+                    serving: run.rank_options(run_matches),
+                    config_memory_limit: run.config_memory_limit,
+                    rank_zero: run.rank_zero_options(),
+                    roce_ring: run.roce_ring,
+                    transfer_streams: run.transfer_streams,
+                    roce_chain: run.roce_chain,
+                    roce_proxy: run.roce_proxy,
+                    executable: run.executable.clone(),
+                    detach: run.detach,
+                    verify_weights: run.serving.verify_weights,
+                    run_args: run.run_args(),
+                    spec_digest_override: None,
+                },
+            )
+        }
     }
 }
 
@@ -548,16 +712,24 @@ fn serve_peer(
     let mut manifest = owner.manifests()?.remove(0);
     let mut joined = cluster::peer(&owner, cluster, stream, &progress, routing)?;
     let records = joined.records.take();
-    manifest.collectives = Some(cluster::health(&joined.transport));
+    manifest.collectives = Some(cluster::collectives(&joined.transport));
+    progress.complete();
     progress.finish_animation();
     eprintln!(
         "Serving rank {} of {} for rank zero at {address}",
         cluster.rank, cluster.world
     );
+    let sleep_controller = owner.sleep_controller();
     // SAFETY: The core owner and the transport stay live until rank zero confirms drain, and
     // are intentionally retained when it does not.
     let shutdown = unsafe {
-        flare_helios::execution::serve_rank(manifest, joined.streams, cluster.rank, cluster.world)
+        flare_helios::execution::serve_rank_with_sleep(
+            manifest,
+            joined.streams,
+            cluster.rank,
+            cluster.world,
+            Some(sleep_controller),
+        )
     };
     if !shutdown.drained {
         std::mem::forget(records);
@@ -598,9 +770,10 @@ fn serve(
         Vec<flare_helios::execution::RankStream>,
     )>,
     routing: cluster::Routing,
+    advertise: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if cluster.is_none() {
-        return serve_local(owner, config, progress);
+        return serve_local(owner, config, progress, advertise);
     }
     // SAFETY: This executable loads a trusted core and retains its resources
     // until the native server confirms every replay stream has drained.
@@ -611,7 +784,7 @@ fn serve(
     let peers = match cluster {
         Some((_, streams)) => {
             let joined = cluster::rank_zero(&owner, streams, &progress, routing)?;
-            manifest.collectives = Some(cluster::health(&joined.transport));
+            manifest.collectives = Some(cluster::collectives(&joined.transport));
             transport = Some(joined.transport);
             Some(flare_helios::execution::RankPeers::Processes(
                 joined.streams,
@@ -621,10 +794,12 @@ fn serve(
             .then_some(flare_helios::execution::RankPeers::Threads(manifests)),
     };
     let bootstrap = Bootstrap::load(&config.to_string(), &manifest)?;
-    phase.finish(format!(
-        "{} token vocabulary",
+    let vocab = if bootstrap.model.contract.vocabulary > 0 {
         bootstrap.model.contract.vocabulary
-    ));
+    } else {
+        bootstrap.model.contract.input_vocabulary
+    };
+    phase.finish(format!("{vocab} token vocabulary"));
     let phase = progress.phase("Start server", None);
     let context_tokens = bootstrap.model.limits.max_sequence_tokens;
     let server = match unsafe {
@@ -637,7 +812,11 @@ fn serve(
             peers,
         )
     } {
-        Ok(server) => server,
+        Ok(server) => {
+            server.attach_async_transfers(owner.async_transfer_handles());
+            server.attach_sleep_controller(owner.sleep_controller());
+            server
+        }
         Err(error) => {
             if !error.drained {
                 std::mem::forget(transport);
@@ -650,16 +829,20 @@ fn serve(
         "http://{} · {context_tokens} tokens/request",
         server.address()
     ));
+    progress.complete();
     #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
         libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
     }
     progress.finish_animation();
+    let advertisement = advertised(&server, advertise);
     if let Err(error) = server.start_dashboard() {
         eprintln!("Could not start dashboard: {error}");
     }
     while !STOP.load(Ordering::Relaxed) && server.wait(Duration::from_millis(250)) {}
+    // Clients stop discovering the endpoint before its listener closes.
+    drop(advertisement);
     server.stop_dashboard();
     // Allow the terminal multiplexer to finish restoring the main screen.
     std::thread::sleep(Duration::from_millis(50));
@@ -688,11 +871,24 @@ fn serve(
     Ok(())
 }
 
+/// Advertises a started server's HTTP endpoint over mDNS unless `enabled` is false or its
+/// listener is bound to a loopback address. A failure is reported and leaves serving unchanged.
+fn advertised(server: &Server, enabled: bool) -> Option<flare::mdns::Advertisement> {
+    if !enabled {
+        return None;
+    }
+    flare::mdns::Advertisement::start(server).unwrap_or_else(|error| {
+        eprintln!("Could not advertise over mDNS: {error}");
+        None
+    })
+}
+
 /// Terminal lifecycle around the same owning server session used by native applications.
 fn serve_local(
     owner: NativeModel,
     config: serde_json::Value,
     mut progress: StartupProgress,
+    advertise: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let phase = progress.phase("Load tokenizer", None);
     let mut loaded = flare_helios::server::LoadedSession::new(owner, config)?;
@@ -702,16 +898,27 @@ fn serve_local(
     let session = loaded.start().map_err(|failure| failure.message)?;
     let server = session.server();
     phase.finish(format!("http://{}", server.address()));
+    progress.complete();
     #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGINT, stop as *const () as libc::sighandler_t);
         libc::signal(libc::SIGTERM, stop as *const () as libc::sighandler_t);
     }
+    #[cfg(windows)]
+    unsafe {
+        // Loading keeps the default Ctrl-C termination; nothing reads STOP before serving.
+        if windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(stop_console), 1) == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
     progress.finish_animation();
+    let advertisement = advertised(server, advertise);
     if let Err(error) = server.start_dashboard() {
         eprintln!("Could not start dashboard: {error}");
     }
     while !STOP.load(Ordering::Relaxed) && server.wait(Duration::from_millis(250)) {}
+    // Clients stop discovering the endpoint before its listener closes.
+    drop(advertisement);
     server.stop_dashboard();
     std::thread::sleep(Duration::from_millis(50));
     let phase = progress.phase("Shut down server", None);

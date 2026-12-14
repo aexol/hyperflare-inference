@@ -37,7 +37,7 @@ struct BoundGraph {
 }
 
 pub struct BoundContract {
-    graphs: Vec<BoundGraph>,
+    graphs: Vec<Option<BoundGraph>>,
 }
 
 pub struct Inputs {
@@ -52,23 +52,15 @@ pub struct Inputs {
 }
 
 impl Inputs {
-    pub(crate) fn copy_proposal_capacity(&self, vocabulary: usize) -> usize {
-        let words = vocabulary.div_ceil(32);
-        self.contract.graphs.iter().flat_map(|graph| &graph.inputs)
-            .filter_map(|input| match input.binding.source {
-                ValueSource::CopyTokenIds => Some(input.width),
-                ValueSource::CopyGrammarMask => Some((input.width / words).saturating_sub(1)),
-                _ => None,
-            })
-            .min().unwrap_or(0)
-    }
-
     pub fn new(config: &ModelConfig, manifest: &ExecutionManifest) -> Result<Self> {
         config.contract.validate(manifest)?;
         let graphs = manifest
             .graphs
             .iter()
             .map(|graph| {
+                if graph.kind.is_diffusion() {
+                    return Ok(None);
+                }
                 let semantics = config.contract.graph(&graph.name)?;
                 if semantics
                     .draft_cursor
@@ -92,6 +84,7 @@ impl Inputs {
                                 .ok_or("image tensor has no prepared layout")?;
                             let (dtype, minimum) = crate::frontend::images::packing::tensor_layout(
                                 layout,
+                                &config.contract.vision,
                                 &binding.tensor,
                                 graph.token_capacity,
                             )?;
@@ -99,6 +92,25 @@ impl Inputs {
                                 return Err(
                                     "image tensor type or extent differs from its layout".into()
                                 );
+                            }
+                            if binding.tensor == "vision_pixel_values" && buffer.shape.len() >= 2 {
+                                let expected_width =
+                                    crate::frontend::images::packing::pixel_row_width(
+                                        layout,
+                                        &config.contract.vision,
+                                    )?;
+                                let row_width = buffer.shape[1..]
+                                    .iter()
+                                    .copied()
+                                    .try_fold(1usize, usize::checked_mul);
+                                if buffer.shape[0] < graph.token_capacity
+                                    || row_width != Some(expected_width)
+                                {
+                                    return Err(
+                                        "vision_pixel_values buffer shape differs from its row layout"
+                                            .into(),
+                                    );
+                                }
                             }
                         }
                         let width = match binding.indexing {
@@ -122,22 +134,26 @@ impl Inputs {
                             }
                             LiveRows | PrefillRow => binding.indexing == Scalar,
                             ImageFeatureSlot => binding.indexing == Scalar && elements == 1
-                                && matches!(graph.kind, GraphKind::Vision | GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill | GraphKind::Mixed),
+                                && (matches!(graph.kind, GraphKind::Vision | GraphKind::Mixed)
+                                    || (graph.kind.is_prefill() && graph.batch_capacity == 1)),
                             PageTable | LiveStateRows => binding.indexing == RequestRow,
                             PromptToken | PromptTargetToken
                             | PromptLookaheadToken
                             | PromptAndPendingToken
-                            | PromptPosition
-                            | ImageFeatureIndex
+                            | PromptPosition => binding.indexing == PackedToken,
+                            ImageFeatureIndex
                             | ImageLeftContext
-                            | ImageRightContext => binding.indexing == PackedToken,
+                            | ImageRightContext => {
+                                binding.indexing == PackedToken
+                                    && !(graph.kind.is_prefill() && graph.batch_capacity >= 2)
+                            }
                             PendingToken => matches!(binding.indexing, SubmissionRow | PackedToken),
                             Constant => binding.indexing != PackedToken,
                             RequestSlot | RequestGeneration if graph.kind == GraphKind::Vision => {
                                 binding.indexing == Scalar
                             }
                             CoreParameter => {
-                                is_text_forward_graph(graph.kind)
+                                graph.kind.is_text_forward()
                                     && matches!(
                                         binding.indexing,
                                         SubmissionRow | RequestRow | ActiveRow
@@ -177,6 +193,8 @@ impl Inputs {
                             let rows = if graph.kind == GraphKind::Mixed {
                                 graph.prefill_capacity
                                     + (graph.batch_capacity - 1) * graph.token_capacity
+                            } else if graph.packed_token_capacity != 0 {
+                                graph.packed_token_capacity
                             } else if graph.kind.is_prefill() {
                                 graph.token_capacity
                             } else {
@@ -271,7 +289,7 @@ impl Inputs {
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
-                Ok(BoundGraph {
+                Ok(Some(BoundGraph {
                     semantics: semantics.clone(),
                     inputs,
                     kind: graph.kind,
@@ -280,19 +298,24 @@ impl Inputs {
                     tokens: graph.token_capacity,
                     packed_tokens: graph.packed_token_capacity,
                     prefill: graph.prefill_capacity,
-                })
+                }))
             })
             .collect::<Result<Vec<_>>>()?;
-        let core_parameter_capacity = if graphs.iter().flat_map(|graph| &graph.inputs).any(|input| {
-            input.binding.source == ValueSource::CoreParameter
-                && input.binding.indexing == InputIndexing::SubmissionRow
-        }) {
+        let core_parameter_capacity = if graphs
+            .iter()
+            .flatten()
+            .flat_map(|graph| &graph.inputs)
+            .any(|input| {
+                input.binding.source == ValueSource::CoreParameter
+                    && input.binding.indexing == InputIndexing::SubmissionRow
+            }) {
             config.limits.request_capacity()
         } else {
             0
         };
         let maximum = graphs
             .iter()
+            .flatten()
             .flat_map(|g| &g.inputs)
             .filter(|b| b.binding.source != ValueSource::ImageTensor)
             .map(|b| b.elements)
@@ -320,6 +343,7 @@ impl Inputs {
         self.contract
             .graphs
             .iter()
+            .flatten()
             .find(|g| {
                 g.kind == step.kind
                     && g.drafts == step.draft_tokens
@@ -343,11 +367,35 @@ impl Inputs {
         image: usize,
         destination_feature_offset: usize,
     ) -> Result<()> {
+        self.pack_vision_step(
+            step.token_capacity,
+            config,
+            handle,
+            image_slot,
+            images,
+            image,
+            destination_feature_offset,
+        )
+    }
+
+    #[cfg(feature = "images")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn pack_vision_step(
+        &mut self,
+        token_capacity: usize,
+        config: &ModelConfig,
+        handle: crate::scheduler::RequestHandle,
+        image_slot: usize,
+        images: &crate::frontend::images::ProcessedImages,
+        image: usize,
+        destination_feature_offset: usize,
+    ) -> Result<()> {
         let graph = self
             .contract
             .graphs
             .iter()
-            .find(|g| g.kind == GraphKind::Vision && g.tokens == step.token_capacity)
+            .flatten()
+            .find(|g| g.kind == GraphKind::Vision && g.tokens == token_capacity)
             .ok_or("vision submission lacks a prepared packing plan")?;
         let tensors = crate::frontend::images::packing::prepare(
             config,
@@ -411,10 +459,14 @@ impl Inputs {
     }
 
     fn pack_step(&mut self, frame: &InputStep<'_>) -> Result<()> {
+        if frame.step.kind.is_diffusion() {
+            return Err("text input packer cannot pack a diffusion graph".into());
+        }
         let graph = self
             .contract
             .graphs
             .iter()
+            .flatten()
             .find(|g| {
                 g.kind == frame.step.kind
                     && g.drafts == frame.step.draft_tokens
@@ -424,27 +476,30 @@ impl Inputs {
                     && g.prefill == frame.step.prefill_capacity()
             })
             .ok_or("submission has no resolved packing plan")?;
+        if graph.kind.is_prefill() && graph.batch >= 2 {
+            let mut total_tokens = 0usize;
+            for lane in &frame.step.lanes {
+                if lane.tokens > graph.tokens {
+                    return Err("packed prefill lane exceeds per-request token capacity".into());
+                }
+                let live = frame.scheduler.request(lane.request)?;
+                if live.image_slot.is_some() {
+                    return Err("packed prefill graph does not support image-conditioned lanes".into());
+                }
+                total_tokens = total_tokens
+                    .checked_add(lane.tokens)
+                    .ok_or("packed prefill token sum overflow")?;
+            }
+            if total_tokens > graph.packed_tokens {
+                return Err("packed prefill lanes exceed packed token capacity".into());
+            }
+        }
         self.staging.clear();
         // Only retain cached bytes while this graph treats the same registered
         // buffer as a read-only mask input. Other bindings, graph state writes,
         // and graphs without that input may replace its contents.
         self.unconstrained_masks.retain(|(name, _, _)|
             graph.inputs.iter().any(|input| input.cache_mask && input.binding.buffer == *name));
-        let mut history_proposals: [Option<(Vec<i64>, usize)>; REQUEST_LANES] = std::array::from_fn(|_| None);
-        if frame.config.history_drafts
-            && frame.config.speculative_proposal_source
-                == crate::scheduler::speculation::ProposalSource::Mtp
-        {
-            for (row, lane) in frame.step.lanes.iter().enumerate() {
-                let live = frame.scheduler.request(lane.request)?;
-                if frame.step.lane_kind(row) == GraphKind::Speculative && live.copy_allowed() {
-                    history_proposals[row] = Some(frame.scheduler.history_proposal(
-                        live.tokens(),
-                        lane.tokens.saturating_sub(1),
-                    ));
-                }
-            }
-        }
         let mut lookahead = [(0usize, 0usize); REQUEST_LANES];
         if let Some(la_input) = graph
             .inputs
@@ -627,9 +682,9 @@ impl Inputs {
                     // Grammar masks already contain packed i32 bit patterns.
                     // Preserve those bytes without widening and validating every word.
                     let count = admission
-                        .grammar_mask
-                        .as_ref()
-                        .map_or(input.width, Vec::len);
+                        .grammar
+                        .mask()
+                        .map_or(input.width, <[i32]>::len);
                     if count == 0 {
                         continue;
                     }
@@ -639,7 +694,7 @@ impl Inputs {
                     {
                         return Err("packed values exceed prepared input storage".into());
                     }
-                    if let Some(mask) = &admission.grammar_mask {
+                    if let Some(mask) = admission.grammar.mask() {
                         // A constrained mask may overlap any unconstrained range of this buffer.
                         self.unconstrained_masks.retain(|(name, _, _)| *name != binding.buffer);
                         self.staging.i32(
@@ -820,79 +875,18 @@ impl Inputs {
                         }
                     }
                     GrammarMask => {
-                        if let Some(mask) = &admission.grammar_mask {
+                        if let Some(mask) = admission.grammar.mask() {
                             values.extend(mask.iter().map(|v| *v as i64));
                         } else {
                             values.resize(input.width, -1);
                         }
                     }
-                    GrammarEnabled => values.push(i64::from(admission.grammar_mask.is_some())),
-                    CopyTokenIds | CopyTokenCount | CopyConsumedTokens | CopyGeneration
-                    | CopyGrammarMask | CopyGrammarCount => {
-                        let copy = if lane_kind != GraphKind::Speculative {
-                            None
-                        } else if frame.config.speculative_proposal_source
-                            == crate::scheduler::speculation::ProposalSource::Copy
-                        {
-                            Some(
-                                live.copy_proposal()
-                                    .ok_or("copy verification lacks a proposal")?,
-                            )
-                        } else {
-                            None
-                        };
-                        if copy.is_some_and(|proposal| proposal.count + 1 < lane.tokens) {
-                            return Err(
-                                "copy proposal is shorter than the verification input".into()
-                            );
-                        }
-                        let history = history_proposals[row].as_ref();
-                        let count = copy
-                            .map(|p| p.count)
-                            .or_else(|| history.as_ref().map(|(_, n)| *n))
-                            .unwrap_or(0);
-                        match binding.source {
-                            CopyTokenIds => {
-                                if count > input.width {
-                                    return Err("active copied-token proposal exceeds its input extent".into());
-                                }
-                                let tokens = copy.map(|p| p.tokens.as_slice())
-                                    .or_else(|| history.map(|(t, _)| t.as_slice()))
-                                    .unwrap_or(&[]);
-                                if count > tokens.len() {
-                                    return Err("copied-token proposal exceeds its host storage".into());
-                                }
-                                values.extend_from_slice(&tokens[..count]);
-                                values.resize(values.len() + input.width - count, -1);
-                            },
-                            CopyTokenCount => values.push(count as i64),
-                            CopyConsumedTokens => {
-                                values.push(if copy.is_some() || history.is_some() {
-                                    live.consumed_tokens as i64
-                                } else {
-                                    -1
-                                })
-                            }
-                            CopyGeneration => values.push(if copy.is_some() || history.is_some() {
-                                lane.request.generation as i64
-                            } else {
-                                0
-                            }),
-                            CopyGrammarMask => {
-                                if let Some(copy) = copy {
-                                    if copy.grammar_masks.len() > input.width {
-                                        return Err("active copied-token grammar exceeds its input extent".into());
-                                    }
-                                    values.extend(copy.grammar_masks.iter().map(|v| *v as i64));
-                                }
-                            }
-                            CopyGrammarCount => values.push(copy.map_or(0, |p| {
-                                p.grammar_masks.len()
-                                    / frame.config.contract.vocabulary.div_ceil(32)
-                            }) as i64),
-                            _ => unreachable!(),
-                        }
-                    }
+                    GrammarEnabled => values.push(i64::from(admission.grammar.is_enabled())),
+                    // Legacy copy-draft inputs in existing cores receive inactive sentinels.
+                    CopyTokenIds => values.resize(input.width, -1),
+                    CopyTokenCount | CopyGeneration | CopyGrammarCount => values.push(0),
+                    CopyConsumedTokens => values.push(-1),
+                    CopyGrammarMask => {}
                     _ => return Err("input source has incompatible indexing".into()),
                 }
                 if values.is_empty() {

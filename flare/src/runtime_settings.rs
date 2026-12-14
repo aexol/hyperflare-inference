@@ -3,7 +3,7 @@
 use flare_helios::{
     engram::Storage,
     offload::{parse_drain_on_shutdown, parse_max_age, parse_size},
-    runtime_core::{KvCacheLimit, LoadOptions, MemoryLimit},
+    runtime_core::{KvCacheExtend, KvCacheLimit, LoadOptions, MemoryLimit, PoolMemoryLimit},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -13,8 +13,12 @@ use std::{
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RuntimeSettings {
+    pub gpu: i32,
     pub memory_limit: String,
+    pub pool_vram: String,
+    pub pool_ram: String,
     pub kv_cache_limit: String,
+    pub kv_cache_extend: String,
     pub host: String,
     pub port: u16,
     pub max_concurrency: Option<usize>,
@@ -28,14 +32,17 @@ pub struct RuntimeSettings {
     pub embedding_table_storage: String,
     pub embedding_table_cache_size: String,
     pub mtp_draft_tokens: Option<usize>,
-    pub history_drafts: Option<bool>,
     pub adaptive_verification: Option<bool>,
 }
 impl Default for RuntimeSettings {
     fn default() -> Self {
         Self {
+            gpu: 0,
             memory_limit: String::new(),
+            pool_vram: String::new(),
+            pool_ram: String::new(),
             kv_cache_limit: "context".into(),
+            kv_cache_extend: "off".into(),
             host: "127.0.0.1".into(),
             port: 8000,
             max_concurrency: None,
@@ -49,7 +56,6 @@ impl Default for RuntimeSettings {
             embedding_table_storage: "auto".into(),
             embedding_table_cache_size: String::new(),
             mtp_draft_tokens: None,
-            history_drafts: None,
             adaptive_verification: None,
         }
     }
@@ -78,10 +84,16 @@ impl RuntimeSettings {
         mut base: LoadOptions,
         default_disk: PathBuf,
     ) -> Result<LoadOptions, String> {
+        if self.gpu < 0 {
+            return Err("Serving GPU must be a nonnegative visible device index".into());
+        }
         self.bind()?;
         for (name, value) in [
             ("memory limit", &self.memory_limit),
+            ("VRAM pool", &self.pool_vram),
+            ("RAM pool", &self.pool_ram),
             ("KV limit", &self.kv_cache_limit),
+            ("KV extend", &self.kv_cache_extend),
             ("prefix memory", &self.prefix_cache_memory),
             ("prefix disk limit", &self.prefix_cache_disk_limit),
             ("prefix expiration", &self.prefix_cache_max_age),
@@ -102,12 +114,20 @@ impl RuntimeSettings {
         if !self.memory_limit.trim().is_empty() {
             base.memory_limit = Some(self.memory_limit.parse::<MemoryLimit>()?);
         }
+        if !self.pool_vram.trim().is_empty() {
+            base.pool_vram_limit = Some(self.pool_vram.parse::<PoolMemoryLimit>()?);
+        }
+        if !self.pool_ram.trim().is_empty() {
+            base.pool_ram_limit = Some(self.pool_ram.parse::<PoolMemoryLimit>()?);
+        }
         base.kv_cache_limit = self.kv_cache_limit.trim().parse::<KvCacheLimit>()?;
+        if !self.kv_cache_extend.trim().is_empty() {
+            base.kv_cache_extend = self.kv_cache_extend.trim().parse::<KvCacheExtend>()?;
+        }
         if let Some(n) = self.max_concurrency {
             base.max_concurrency = Some(n);
         }
         base.mtp_draft_tokens = self.mtp_draft_tokens;
-        base.history_drafts = self.history_drafts;
         base.adaptive_verification = self.adaptive_verification;
         base.embedding_table_storage = match self.embedding_table_storage.trim() {
             "" | "auto" => None,
@@ -159,32 +179,42 @@ fn budget(value: &str, name: &str) -> Result<Option<u64>, String> {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RuntimeIdentity {
+    pub(crate) gpu: i32,
     bind: SocketAddr,
     verify_weights: bool,
     kv_cache_limit: KvCacheLimit,
+    kv_cache_extend: KvCacheExtend,
     memory_limit: Option<MemoryLimit>,
+    pool_vram_limit: Option<PoolMemoryLimit>,
+    pool_ram_limit: Option<PoolMemoryLimit>,
     max_concurrency: Option<usize>,
     mtp_draft_tokens: Option<usize>,
-    history_drafts: Option<bool>,
     adaptive_verification: Option<bool>,
     embedding_table_storage: Option<Storage>,
     embedding_table_cache_bytes: Option<u64>,
     prefix_cache: flare_helios::offload::PrefixCacheOffload,
+    prefix_cache_background_batch_bytes: usize,
 }
 impl RuntimeIdentity {
     pub(crate) fn new(runtime: &RuntimeSettings, options: &LoadOptions) -> Result<Self, String> {
         Ok(Self {
+            gpu: runtime.gpu,
             bind: runtime.bind()?,
             verify_weights: runtime.verify_weights,
             kv_cache_limit: options.kv_cache_limit,
+            kv_cache_extend: options.kv_cache_extend,
             memory_limit: options.memory_limit,
+            pool_vram_limit: options.pool_vram_limit,
+            pool_ram_limit: options.pool_ram_limit,
             max_concurrency: options.max_concurrency,
             mtp_draft_tokens: options.mtp_draft_tokens,
-            history_drafts: options.history_drafts,
             adaptive_verification: options.adaptive_verification,
             embedding_table_storage: Some(options.embedding_table_storage.unwrap_or_default()),
             embedding_table_cache_bytes: options.embedding_table_cache_bytes,
             prefix_cache: options.prefix_cache.clone(),
+            prefix_cache_background_batch_bytes: options
+                .prefix_cache_background_batch_bytes
+                .unwrap_or(flare_helios::offload::GATED_BACKGROUND_BATCH_BYTES),
         })
     }
 }
@@ -192,6 +222,18 @@ impl RuntimeIdentity {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gpu_selection_defaults_to_zero_and_changes_runtime_identity() {
+        let mut runtime: RuntimeSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(runtime.gpu, 0);
+        let options = LoadOptions::default();
+        let initial = RuntimeIdentity::new(&runtime, &options).unwrap();
+        runtime.gpu = 1;
+        runtime.validate().unwrap();
+        assert_ne!(initial, RuntimeIdentity::new(&runtime, &options).unwrap());
+        runtime.gpu = -1;
+        assert!(runtime.validate().is_err());
+    }
     #[test]
     fn desktop_defaults_apply_one_context_and_disable_disk_and_weight_verification() {
         let runtime = RuntimeSettings::default();
@@ -214,6 +256,7 @@ mod tests {
             let runtime = RuntimeSettings {
                 memory_limit: text.into(),
                 kv_cache_limit: "context".into(),
+                kv_cache_extend: "off".into(),
                 ..Default::default()
             };
             let options = runtime
@@ -224,6 +267,20 @@ mod tests {
             assert_eq!(options.max_concurrency, None);
         }
     }
+    #[test]
+    fn numeric_kv_setting_round_trips_through_desktop_state() {
+        let settings = RuntimeSettings {
+            kv_cache_limit: "262144".into(),
+            ..Default::default()
+        };
+        let saved = serde_json::to_vec(&settings).unwrap();
+        let loaded: RuntimeSettings = serde_json::from_slice(&saved).unwrap();
+        let options = loaded
+            .apply(LoadOptions::default(), "prefix".into())
+            .unwrap();
+        assert_eq!(options.kv_cache_limit.to_string(), "262144");
+    }
+
     #[test]
     fn cache_controls_inherit_configuration_and_allow_explicit_disk_disable() {
         let base = LoadOptions {

@@ -107,13 +107,16 @@ fn sharded_export_and_restore_use_each_ranks_real_record_file() {
         };
         let preparation = offload::prepare_with_inputs(
             &options,
-            &directory,
             [3; 32],
             vec![local.clone()],
             vec![(rank, 0)],
-            8,
-            0,
-            Some((rank, 2)),
+            offload::PrepareInputs {
+                max_active: 8,
+                input_staging: 0,
+                shard: Some((rank, 2)),
+                integrated: false,
+                max_sequence_pages: None,
+            },
             &IdentityRegistrar,
         )
         .unwrap();
@@ -127,6 +130,9 @@ fn sharded_export_and_restore_use_each_ranks_real_record_file() {
     };
     let (zero, zero_directory) = prepare(0);
     let (peer, peer_directory) = prepare(1);
+    let zero_binding = offload::Binding::new(zero.clone(), 0);
+    assert!(!zero_binding.sharded());
+    assert!(!zero_binding.supports_rank_processes(1));
     let (offer_tx, offer_rx) = mpsc::channel();
     let (reply_tx, reply_rx) = mpsc::channel();
     let peer_factory = factory.clone();
@@ -149,6 +155,10 @@ fn sharded_export_and_restore_use_each_ranks_real_record_file() {
     })
     .unwrap();
     let service = service.join().unwrap();
+    assert!(zero_binding.sharded());
+    assert!(zero_binding.supports_rank_processes(1));
+    assert!(!zero_binding.supports_rank_processes(0));
+    assert!(!zero_binding.supports_rank_processes(2));
     let mut store = offload::open(zero.take().unwrap(), factory.as_ref()).unwrap();
     let intake = offload::intake_slots(&crate::Layout::new(&[local]).unwrap(), 8);
     let stats = store.stats();
@@ -167,6 +177,7 @@ fn sharded_export_and_restore_use_each_ranks_real_record_file() {
         chain_pages: vec![PageId(1), PageId(2)],
         tail_pages: 2,
         slot: StateSlotId(1),
+        prefill_saved_ns: 0,
     };
     assert_eq!(store.store(&checkpoint).unwrap(), StoreOutcome::Queued);
     assert!(matches!(
@@ -246,13 +257,16 @@ fn sharded_join_rejects_mismatched_compression_modes() {
         };
         offload::prepare_with_inputs(
             &options,
-            &directory,
             [3; 32],
             vec![geo],
             vec![(rank, 0)],
-            8,
-            0,
-            Some((rank, 2)),
+            offload::PrepareInputs {
+                max_active: 8,
+                input_staging: 0,
+                shard: Some((rank, 2)),
+                integrated: false,
+                max_sequence_pages: None,
+            },
             &IdentityRegistrar,
         )
         .unwrap()
@@ -374,13 +388,16 @@ fn sharded_compressed_v4_store_fetch_truncate_and_restart_agree() {
         };
         let prep = offload::prepare_with_inputs(
             &options,
-            &directory,
             [3; 32],
             vec![local.clone()],
             vec![(rank, 0)],
-            8,
-            0,
-            Some((rank, 2)),
+            offload::PrepareInputs {
+                max_active: 8,
+                input_staging: 0,
+                shard: Some((rank, 2)),
+                integrated: false,
+                max_sequence_pages: None,
+            },
             &IdentityRegistrar,
         )
         .unwrap();
@@ -431,6 +448,7 @@ fn sharded_compressed_v4_store_fetch_truncate_and_restart_agree() {
         chain_pages: vec![PageId(1), PageId(2)],
         tail_pages: 2,
         slot: StateSlotId(1),
+        prefill_saved_ns: 0,
     };
     assert_eq!(store.store(&checkpoint).unwrap(), StoreOutcome::Queued);
     assert!(matches!(
@@ -523,7 +541,7 @@ fn sharded_compressed_v4_store_fetch_truncate_and_restart_agree() {
 }
 
 #[test]
-fn sharded_pool_with_compression_rejected_at_startup() {
+fn sharded_pool_with_compression_prepares_at_startup_while_memory_stays_rejected() {
     let local = geometry(64, &[("kv", 4096)], 3 * 4096);
     for compression in [offload::KvCompression::Cpu, offload::KvCompression::Gpu] {
         let options = PrefixCacheOffload {
@@ -534,21 +552,33 @@ fn sharded_pool_with_compression_rejected_at_startup() {
             }),
             ..Default::default()
         };
-        let err = offload::prepare_with_inputs(
+        assert!(options.validate_topology(true).is_ok());
+        let prepared = offload::prepare_with_inputs(
             &options,
-            std::path::Path::new("."),
             [1; 32],
             vec![local.clone()],
             vec![(0, 0)],
-            4,
-            0,
-            Some((0, 2)),
+            offload::PrepareInputs {
+                max_active: 4,
+                input_staging: 0,
+                shard: Some((0, 2)),
+                integrated: false,
+                max_sequence_pages: None,
+            },
             &IdentityRegistrar,
         )
-        .err()
-        .expect("sharded --ranks + --prefix-cache-pool + compression must be rejected");
+        .expect("sharded --rank + --prefix-cache-pool + compression must prepare");
+        assert!(matches!(prepared, offload::Preparation::Store(_)));
+
+        let with_memory = PrefixCacheOffload {
+            memory_bytes: Some(16 << 20),
+            ..options
+        };
+        let err = with_memory
+            .validate_topology(true)
+            .expect_err("multi-host memory tier must still be rejected");
         assert!(
-            err.to_string().contains("multi-host --rank"),
+            err.to_string().contains("--prefix-cache-memory 0"),
             "unexpected error: {err}"
         );
     }

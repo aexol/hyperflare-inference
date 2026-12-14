@@ -13,15 +13,25 @@
 //! file at the row segment. Every byte movement goes through a [`DiskTransport`].
 //! [`Staged`] streams records between GPU ids and files through a registered
 //! shared slot pool, the shared transfer threads, and the disk thread, in windows of
-//! at most [`WINDOW_PAGES`] pages with at most [`WINDOWS_IN_FLIGHT`] windows of
-//! one record staged at a time. It also moves records between files and
-//! caller-owned registered buffers retained by the composite's memory tier.
-//! Nothing here waits: `store`, `fetch`, `truncate`, and `unlink`
-//! enqueue, and `poll` advances every pipeline as far as free slots and queue
-//! space allow before reporting completions.
+//! at most [`WINDOW_PAGES`] pages. Outbound and caller-buffer pipelines stage at
+//! most [`WINDOWS_IN_FLIGHT`] windows per record. Each device `fetch` holds at
+//! most [`WINDOWS_IN_FLIGHT`] active window credits and runs plans out of order:
+//! concurrent fetches reading the same record file share one open handle and
+//! attach as followers to [`WINDOW_PAGES`]-aligned windows (staging raw v1–v3
+//! records in shared slots or v4 packed records in shared `ReadPacked` buffers)
+//! while those windows remain referenced, submitting one GPU upload per follower.
+//! It also moves records between files and caller-owned host buffers retained by
+//! the composite's memory tier. Submissions never block the caller (`store`,
+//! `fetch`, `truncate`, and `unlink` enqueue work, and `poll` advances every
+//! pipeline as free slots and queue space allow); the last user of a shared
+//! segment holds its [`TransportEvent::Fetched`] event until the file close
+//! settles on the disk thread so no disk read outlives the caller's index pin.
 
 #[cfg(test)]
 use crate::store::TierStore;
+
+mod coalesce;
+use coalesce::{DeviceCoalescer, SharedSegmentId};
 
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -53,7 +63,7 @@ use super::{
     slab::{SlabPool, Slot, WINDOW_PAGES},
 };
 
-/// Windows of one record the staged transport keeps in staging at a time.
+/// Active staging window credits per outbound record, host read, or device fetch.
 pub const WINDOWS_IN_FLIGHT: usize = crate::shared::WINDOW_CREDITS as usize;
 /// Records per direction a disk store keeps in flight. Further `store` calls
 /// are skipped and further `fetch` calls refused until one completes, so GPU
@@ -61,17 +71,48 @@ pub const WINDOWS_IN_FLIGHT: usize = crate::shared::WINDOW_CREDITS as usize;
 pub const RECORDS_IN_FLIGHT: usize = 8;
 /// Leave room in the sharded transport's backlog for stores and fetches.
 const MAINTENANCE_IN_FLIGHT: usize = crate::shard::BACKLOG / 2;
+/// Consecutive `pump_all` passes with free disk-queue space before a queued
+/// unlink or truncate takes one disk slot ahead of inbound restores.
+const MAINTENANCE_DEFER_LIMIT: usize = 8;
 
 /// A record file as the disk index sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiskRecord {
     pub path: PathBuf,
     pub header: Header,
+    /// Shard-wide packed summary across every rank holding this record (default when
+    /// single-process or all ranks hold raw v3 files).
+    pub shard_packed: crate::shared::packed::ShardPacked,
     /// Reserved or committed file length. Unreserved DRAM records and
     /// discarded writes consume zero disk bytes.
     pub bytes: u64,
     /// A failed record remains indexed while its children refer to it.
     failed: bool,
+}
+
+impl DiskRecord {
+    pub(crate) fn is_packed(&self) -> bool {
+        self.header.packed.is_some() || self.shard_packed.packed
+    }
+
+    pub(crate) fn announced_packed(&self, row: bool, raw_bytes: u64) -> Option<(u64, Vec<Vec<u8>>)> {
+        let mut merged = crate::shared::packed::ShardPacked::from_header(&self.header);
+        merged.merge(&self.shard_packed);
+        if !merged.packed {
+            return None;
+        }
+        let bytes = match &self.header.packed {
+            Some(layout) => {
+                if row {
+                    layout.physical_bytes()
+                } else {
+                    layout.page_offset(layout.page_count())
+                }
+            }
+            None => raw_bytes,
+        };
+        Some((bytes, merged.required_profiles(row)))
+    }
 }
 
 /// Completion the transport reports to the disk store.
@@ -87,6 +128,9 @@ pub enum TransportEvent {
     Fetched {
         id: super::JobId,
         result: Result<u64>,
+        /// Non-overlapping copier wait excluded from active transfer pricing
+        /// (worker queue wait, execution-gate wait, and host poll delay).
+        excluded_wait: Duration,
     },
     Truncated {
         id: super::JobId,
@@ -154,6 +198,9 @@ pub trait DiskTransport {
     fn decode_counters(&self) -> Option<crate::codec_copy::DecodeCounters> {
         None
     }
+    fn take_shard_packed(&mut self, _id: super::JobId) -> Option<crate::shared::packed::ShardPacked> {
+        None
+    }
 }
 
 /// One record's contribution to a fetch.
@@ -182,17 +229,34 @@ struct Buffers {
     slots: Option<(Vec<Slot>, Option<Vec<Slot>>)>,
 }
 
+impl Buffers {
+    fn slot_count(&self) -> usize {
+        self.slots
+            .as_ref()
+            .map_or(0, |(pages, row)| pages.len() + row.as_ref().map_or(0, Vec::len))
+    }
+}
+
 /// The threads and pool every pipeline draws on, with the counters that keep
 /// submissions within the queues' depths so a refusal is a failure, not backpressure.
 struct Resources {
-    /// Declared before `pool` so Drop joins `DiskThread` before unmapping pinned slabs.
+    /// Declared before `pool` so Drop joins `DiskThread` and copy threads before unmapping slabs.
     disk: DiskThread,
+    transfers: SharedCopier,
     /// Shared slots for device transfers; host-buffer-only users may omit them.
     pool: Option<SlabPool>,
-    transfers: SharedCopier,
     /// Disk jobs submitted whose replies have not been polled.
     disk_outstanding: usize,
     next_disk: u64,
+    /// Physical `disk::Job::Open` calls submitted by this transport.
+    #[cfg(any(test, feature = "test-support"))]
+    disk_opens: u64,
+    /// Physical disk window reads submitted by this transport.
+    #[cfg(any(test, feature = "test-support"))]
+    disk_window_reads: u64,
+    /// Logical device-fetch windows satisfied by attaching to an in-flight shared window.
+    #[cfg(any(test, feature = "test-support"))]
+    coalesced_windows: u64,
 }
 
 impl Resources {
@@ -224,6 +288,11 @@ impl Resources {
         lock(&self.transfers).codec_profile().is_some()
     }
 
+    /// Free slots in the shared pool; zero when this transport has no pool.
+    fn free_slots(&self) -> usize {
+        self.pool.as_ref().map_or(0, SlabPool::free_slots)
+    }
+
     /// Slots for `pages` page records and, when `row`, all row pieces;
     /// `None` leaves the pool unchanged when it cannot supply all of them.
     fn allocate(&mut self, pages: usize, row: bool) -> Option<Buffers> {
@@ -250,7 +319,8 @@ impl Resources {
 #[derive(Clone, Copy)]
 enum Owner {
     Outbound(JobId),
-    Inbound(JobId, usize),
+    HostInbound(JobId, usize),
+    SharedSegment(SharedSegmentId),
     Truncate(JobId),
     Unlink(JobId),
 }
@@ -356,6 +426,7 @@ fn build_packed_write(
         packed_unit::{Kind, Representation},
     };
     slots.sort_by_key(|s| (s.unit.kind, s.unit.logical_index, s.unit.stored_rank));
+    crate::codec_copy::dedup_capture_slots(&mut slots);
     let any_packet = slots
         .iter()
         .any(|s| s.unit.representation == Representation::Packet as i32);
@@ -499,6 +570,8 @@ struct OutboundRecord {
     /// Jobs submitted for this record whose replies are awaited.
     outstanding: usize,
     committed: Option<u64>,
+    /// True when a failed publish already overwrote and removed the destination path.
+    invalidated: bool,
     error: Option<Error>,
 }
 
@@ -537,6 +610,7 @@ impl OutboundRecord {
             abort_submitted: false,
             outstanding: 0,
             committed: None,
+            invalidated: false,
             error: None,
         }
     }
@@ -579,6 +653,7 @@ impl OutboundRecord {
                 }
                 Err(error) => {
                     self.file = TemporaryFile::Absent;
+                    self.invalidated |= reply.invalidated;
                     self.fail(error);
                 }
             },
@@ -951,20 +1026,15 @@ impl OutboundRecord {
     }
 }
 
-/// Where an inbound record's bytes go.
-enum Destination {
-    /// The ticket's GPU ids and state slot, through the pool.
-    Device {
-        pages: Vec<PageId>,
-        slot: StateSlotId,
-    },
+/// Where a private host-buffer inbound read's bytes go.
+enum HostDestination {
     /// Caller-owned registered buffers.
-    Host {
+    Slots {
         pages: Vec<usize>,
         row: Option<Vec<usize>>,
     },
     /// Contiguous packed payload for a single v4 record, handed back to the caller.
-    HostPacked,
+    Packed,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1003,60 +1073,54 @@ struct WindowPlan {
     row: bool,
 }
 
-/// Split segments of `(first page, page count, row)` into windows.
-fn plan_windows(segments: impl IntoIterator<Item = (u32, usize, bool)>) -> Vec<WindowPlan> {
+/// Split segments of `(first page, page count, row)` into staging windows.
+/// Caller-owned `read_into` keeps `align_to_window = false` so each host read packs
+/// segment-relative windows without splitting an unaligned suffix into an extra job.
+fn plan_windows(
+    segments: impl IntoIterator<Item = (u32, usize, bool)>,
+    align_to_window: bool,
+) -> Vec<WindowPlan> {
     let mut plans = Vec::new();
     let mut offset = 0;
     for (segment, (first, pages, row)) in segments.into_iter().enumerate() {
-        let windows = if pages == 0 {
-            usize::from(row)
-        } else {
-            pages.div_ceil(WINDOW_PAGES)
-        };
-        for window in 0..windows {
-            let start = window * WINDOW_PAGES;
+        if pages == 0 {
+            if row {
+                plans.push(WindowPlan {
+                    segment,
+                    index: plans.len() as u32,
+                    first,
+                    count: 0,
+                    offset,
+                    row: true,
+                });
+            }
+            continue;
+        }
+        let mut cursor = first as usize;
+        let end = cursor + pages;
+        let mut dst_offset = offset;
+        while cursor < end {
+            let limit = if align_to_window {
+                ((cursor / WINDOW_PAGES) + 1) * WINDOW_PAGES
+            } else {
+                cursor + WINDOW_PAGES
+            };
+            let chunk_end = end.min(limit);
+            let count = chunk_end - cursor;
             plans.push(WindowPlan {
                 segment,
                 index: plans.len() as u32,
-                first: first + start as u32,
-                count: (pages - start).min(WINDOW_PAGES),
-                offset: offset + start,
-                row: row && window + 1 == windows,
+                first: cursor as u32,
+                count,
+                offset: dst_offset,
+                row: row && chunk_end == end,
             });
+            cursor = chunk_end;
+            dst_offset += count;
         }
         offset += pages;
     }
     plans
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum InPhase {
-    Reading,
-    Read,
-    Uploading,
-}
-
-struct InWindow {
-    plan: WindowPlan,
-    buffers: Buffers,
-    packed_buf: Option<Arc<Vec<u8>>>,
-    phase: InPhase,
-    pages_submitted: bool,
-    row_submitted: bool,
-    referenced: usize,
-}
-
-struct InboundRecord {
-    segments: Vec<Segment>,
-    destination: Destination,
-    plans: Vec<WindowPlan>,
-    next_window: usize,
-    active: Vec<InWindow>,
-    done: usize,
-    outstanding: usize,
-    bytes: u64,
-    completed_packed: Option<(Header, Arc<Vec<u8>>)>,
-    error: Option<Error>,
 }
 
 fn is_packed_content_error(error: &Error) -> bool {
@@ -1070,8 +1134,43 @@ fn is_packed_content_error(error: &Error) -> bool {
     })
 }
 
-impl InboundRecord {
-    fn new(segments: Vec<Segment>, destination: Destination, plans: Vec<WindowPlan>) -> Self {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HostInPhase {
+    Reading,
+    Read,
+}
+
+struct HostWindow {
+    plan: WindowPlan,
+    pages: Vec<usize>,
+    row: Option<Vec<usize>>,
+    packed_buf: Option<Arc<Vec<u8>>>,
+    phase: HostInPhase,
+    pages_submitted: bool,
+    row_submitted: bool,
+    #[cfg(any(test, feature = "test-support"))]
+    disk_read_counted: bool,
+    referenced: usize,
+}
+
+/// An isolated host-buffer inbound read (`Staged::read_into` or
+/// `Staged::read_into_packed`) targeting caller-owned buffers rather than the
+/// shared device staging pool.
+struct HostInbound {
+    segments: Vec<Segment>,
+    destination: HostDestination,
+    plans: Vec<WindowPlan>,
+    next_window: usize,
+    active: Vec<HostWindow>,
+    done: usize,
+    outstanding: usize,
+    bytes: u64,
+    completed_packed: Option<(Header, Arc<Vec<u8>>)>,
+    error: Option<Error>,
+}
+
+impl HostInbound {
+    fn new(segments: Vec<Segment>, destination: HostDestination, plans: Vec<WindowPlan>) -> Self {
         Self {
             segments,
             destination,
@@ -1114,12 +1213,12 @@ impl InboundRecord {
                 if let Some(window) = window {
                     window.referenced = window.referenced.saturating_sub(1);
                     window.packed_buf = reply.payload;
-                    if window.phase == InPhase::Reading
+                    if window.phase == HostInPhase::Reading
                         && window.pages_submitted
                         && window.row_submitted
                         && window.referenced == 0
                     {
-                        window.phase = InPhase::Read;
+                        window.phase = HostInPhase::Read;
                         finished = true;
                     }
                 }
@@ -1143,12 +1242,12 @@ impl InboundRecord {
                 let mut finished = false;
                 if let Some(window) = window {
                     window.referenced = window.referenced.saturating_sub(1);
-                    if window.phase == InPhase::Reading
+                    if window.phase == HostInPhase::Reading
                         && window.pages_submitted
                         && window.row_submitted
                         && window.referenced == 0
                     {
-                        window.phase = InPhase::Read;
+                        window.phase = HostInPhase::Read;
                         finished = true;
                     }
                 }
@@ -1165,47 +1264,20 @@ impl InboundRecord {
         }
     }
 
-    fn apply_transfer(&mut self, reply: copier::Reply) {
-        self.outstanding = self.outstanding.saturating_sub(1);
-        let Some(window) = self
-            .active
-            .iter_mut()
-            .find(|window| window.plan.index == reply.window)
-        else {
-            return;
-        };
-        window.referenced = window.referenced.saturating_sub(1);
-        if let Err(error) = reply.result {
-            let error = if window.packed_buf.is_some() && is_packed_content_error(&error) {
-                error.with_record_read()
-            } else {
-                error
-            };
-            self.fail(error);
-        }
-    }
-
-    fn pump(&mut self, id: JobId, resources: &mut Resources) -> Option<Result<u64>> {
+    fn pump(&mut self, resources: &mut Resources) -> Option<Result<u64>> {
         if self.error.is_some() {
             return self.unwind(resources);
         }
         let mut index = 0;
         while index < self.active.len() {
-            let window = &self.active[index];
-            let complete = match (&self.destination, window.phase) {
-                (Destination::Device { .. }, InPhase::Uploading) => window.referenced == 0,
-                (Destination::Host { .. } | Destination::HostPacked, InPhase::Read) => true,
-                _ => false,
-            };
-            if complete {
+            if self.active[index].phase == HostInPhase::Read {
                 let mut window = self.active.remove(index);
-                if matches!(self.destination, Destination::HostPacked)
+                if matches!(self.destination, HostDestination::Packed)
                     && let Some(buf) = window.packed_buf.take()
                 {
                     let header = self.segments[window.plan.segment].expected.clone();
                     self.completed_packed = Some((header, buf));
                 }
-                resources.release(&mut window.buffers);
                 self.done += 1;
             } else {
                 index += 1;
@@ -1222,12 +1294,9 @@ impl InboundRecord {
             }
         }
         for index in 0..self.active.len() {
-            let outcome = match self.active[index].phase {
-                InPhase::Reading => self.submit_reads(index, resources),
-                InPhase::Read => self.submit_upload(id, index, resources),
-                InPhase::Uploading => Ok(()),
-            };
-            if let Err(error) = outcome {
+            if self.active[index].phase == HostInPhase::Reading
+                && let Err(error) = self.submit_reads(index, resources)
+            {
                 self.fail(error);
                 return self.unwind(resources);
             }
@@ -1267,41 +1336,34 @@ impl InboundRecord {
                 path: segment.path.clone(),
                 expected: segment.expected.clone(),
             })?;
+            #[cfg(any(test, feature = "test-support"))]
+            {
+                resources.disk_opens += 1;
+            }
             segment.state = FileState::Opened;
             self.outstanding += 1;
         }
-        let packed = segment.expected.packed.is_some();
-        let buffers = if packed {
-            Buffers {
-                pages: Vec::new(),
-                row: None,
-                slots: None,
-            }
+        let (pages, row) = if segment.expected.packed.is_some() {
+            (Vec::new(), None)
         } else {
             match &self.destination {
-                Destination::Device { .. } => match resources.allocate(plan.count, plan.row) {
-                    Some(buffers) => buffers,
-                    None => return Ok(false),
-                },
-                Destination::Host { pages, row } => Buffers {
-                    pages: pages[plan.offset..plan.offset + plan.count].to_vec(),
-                    row: if plan.row { row.clone() } else { None },
-                    slots: None,
-                },
-                Destination::HostPacked => Buffers {
-                    pages: Vec::new(),
-                    row: None,
-                    slots: None,
-                },
+                HostDestination::Slots { pages, row } => (
+                    pages[plan.offset..plan.offset + plan.count].to_vec(),
+                    if plan.row { row.clone() } else { None },
+                ),
+                HostDestination::Packed => (Vec::new(), None),
             }
         };
-        self.active.push(InWindow {
+        self.active.push(HostWindow {
             plan,
-            buffers,
+            pages,
+            row,
             packed_buf: None,
-            phase: InPhase::Reading,
+            phase: HostInPhase::Reading,
             pages_submitted: false,
             row_submitted: false,
+            #[cfg(any(test, feature = "test-support"))]
+            disk_read_counted: false,
             referenced: 0,
         });
         self.next_window += 1;
@@ -1338,6 +1400,11 @@ impl InboundRecord {
                     offset,
                     length,
                 })?;
+                #[cfg(any(test, feature = "test-support"))]
+                if !window.disk_read_counted {
+                    window.disk_read_counted = true;
+                    resources.disk_window_reads += 1;
+                }
                 window.pages_submitted = true;
                 window.row_submitted = true;
                 window.referenced += 1;
@@ -1346,7 +1413,7 @@ impl InboundRecord {
             return Ok(());
         }
         if !window.pages_submitted {
-            if window.buffers.pages.is_empty() {
+            if window.pages.is_empty() {
                 window.pages_submitted = true;
             } else {
                 if !resources.disk_space() {
@@ -1356,21 +1423,31 @@ impl InboundRecord {
                     id: disk,
                     window: window.plan.index,
                     first: window.plan.first,
-                    buffers: window.buffers.pages.clone(),
+                    buffers: window.pages.clone(),
                 })?;
+                #[cfg(any(test, feature = "test-support"))]
+                if !window.disk_read_counted {
+                    window.disk_read_counted = true;
+                    resources.disk_window_reads += 1;
+                }
                 window.pages_submitted = true;
                 window.referenced += 1;
                 self.outstanding += 1;
             }
         }
         if !window.row_submitted {
-            match window.buffers.row.clone() {
+            match window.row.clone() {
                 None => window.row_submitted = true,
                 Some(buffers) => {
                     if !resources.disk_space() {
                         return Ok(());
                     }
                     resources.submit_disk(disk::Job::ReadRow { id: disk, buffers })?;
+                    #[cfg(any(test, feature = "test-support"))]
+                    if !window.disk_read_counted {
+                        window.disk_read_counted = true;
+                        resources.disk_window_reads += 1;
+                    }
                     window.row_submitted = true;
                     window.referenced += 1;
                     self.outstanding += 1;
@@ -1380,90 +1457,10 @@ impl InboundRecord {
         Ok(())
     }
 
-    fn submit_upload(&mut self, id: JobId, index: usize, resources: &mut Resources) -> Result<()> {
-        let Destination::Device { pages, slot } = &self.destination else {
-            return Ok(());
-        };
-        let window = &mut self.active[index];
-        if !resources.transfer_space() {
-            return Ok(());
-        }
-        let plan = window.plan;
-        if let Some(layout) = &self.segments[plan.segment].expected.packed {
-            let buf = window
-                .packed_buf
-                .as_ref()
-                .ok_or_else(|| invalid("packed window missing disk payload"))?;
-            let units = layout
-                .units(plan.first as usize, plan.count, plan.row)
-                .ok_or_else(|| invalid("packed window out of layout range"))?;
-            let base = buf.as_ptr() as usize;
-            let mut cursor = 0usize;
-            let mut packets = Vec::with_capacity(units.len());
-            for unit in units {
-                let len = usize::try_from(unit.stored_length)
-                    .map_err(|_| invalid("packed unit length overflow"))?;
-                if cursor + len > buf.len() {
-                    return Err(invalid("packed disk payload truncated"));
-                }
-                packets.push(crate::codec_copy::PinnedPacket {
-                    unit: unit.clone(),
-                    spans: vec![(base + cursor, len)],
-                });
-                cursor += len;
-            }
-            let first_logical = layout.offer().first_page + plan.first as u64;
-            resources.submit_transfer(copier::Job {
-                codec: Some(crate::codec_copy::Window::restore_pinned(
-                    first_logical,
-                    packets,
-                )),
-                replication: Default::default(),
-                id,
-                window: plan.index,
-                direction: Direction::In,
-                pages: pages[plan.offset..plan.offset + plan.count]
-                    .iter()
-                    .copied()
-                    .map(|p| (p, 0))
-                    .collect(),
-                row: plan.row.then_some((*slot, vec![0])),
-            })?;
-            window.phase = InPhase::Uploading;
-            window.referenced += 1;
-            self.outstanding += 1;
-            return Ok(());
-        }
-        resources.submit_transfer(copier::Job {
-            codec: None,
-            replication: Default::default(),
-            id,
-            window: plan.index,
-            direction: Direction::In,
-            pages: pages[plan.offset..plan.offset + plan.count]
-                .iter()
-                .copied()
-                .zip(window.buffers.pages.iter().copied())
-                .collect(),
-            row: window.buffers.row.clone().map(|address| (*slot, address)),
-        })?;
-        window.phase = InPhase::Uploading;
-        window.referenced += 1;
-        self.outstanding += 1;
-        Ok(())
-    }
-
-    /// Release every window no job references, close every opened file, and
+    /// Wait for every referenced window reply, close every opened file, and
     /// report the failure once every reply has arrived.
     fn unwind(&mut self, resources: &mut Resources) -> Option<Result<u64>> {
-        self.active.retain_mut(|window| {
-            if window.referenced == 0 {
-                resources.release(&mut window.buffers);
-                false
-            } else {
-                true
-            }
-        });
+        self.active.retain(|window| window.referenced > 0);
         for segment in &mut self.segments {
             if segment.state == FileState::Opened && resources.disk_space() {
                 match resources.submit_disk(disk::Job::Close { id: segment.disk }) {
@@ -1494,12 +1491,15 @@ impl InboundRecord {
 pub struct Staged {
     resources: Resources,
     outbound: HashMap<JobId, OutboundRecord>,
-    inbound: HashMap<JobId, InboundRecord>,
+    host_inbound: HashMap<JobId, HostInbound>,
+    device: DeviceCoalescer,
     completed_packed_reads: HashMap<JobId, (Header, Arc<Vec<u8>>)>,
-    /// Disk job ids to the store job each belongs to.
+    /// Disk job ids to the store job or shared segment each belongs to.
     owners: HashMap<JobId, Owner>,
     /// Truncate and unlink jobs awaiting disk queue space.
     maintenance: VecDeque<(JobId, disk::Job)>,
+    /// Consecutive `pump_all` passes with disk space where queued maintenance won no slot.
+    maintenance_deferred: usize,
     events: Vec<TransportEvent>,
     closed: bool,
 }
@@ -1508,17 +1508,25 @@ impl Staged {
     pub fn new(pool: Option<SlabPool>, transfers: SharedCopier, disk: DiskThread) -> Self {
         Self {
             resources: Resources {
+                disk,
                 pool,
                 transfers,
-                disk,
                 disk_outstanding: 0,
                 next_disk: 1,
+                #[cfg(any(test, feature = "test-support"))]
+                disk_opens: 0,
+                #[cfg(any(test, feature = "test-support"))]
+                disk_window_reads: 0,
+                #[cfg(any(test, feature = "test-support"))]
+                coalesced_windows: 0,
             },
             outbound: HashMap::new(),
-            inbound: HashMap::new(),
+            host_inbound: HashMap::new(),
+            device: DeviceCoalescer::new(),
             completed_packed_reads: HashMap::new(),
             owners: HashMap::new(),
             maintenance: VecDeque::new(),
+            maintenance_deferred: 0,
             events: Vec::new(),
             closed: false,
         }
@@ -1532,9 +1540,30 @@ impl Staged {
         self.resources.pool.as_ref()
     }
 
+    /// Physical `disk::Job::Open` calls submitted by this transport.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn disk_opens(&self) -> u64 {
+        self.resources.disk_opens
+    }
+
+    /// Physical disk window reads submitted by this transport.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn disk_window_reads(&self) -> u64 {
+        self.resources.disk_window_reads
+    }
+
+    /// Logical device-fetch windows satisfied by attaching to an in-flight shared window.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn coalesced_windows(&self) -> u64 {
+        self.resources.coalesced_windows
+    }
+
     /// Records of each direction whose pipelines have not finished.
     pub fn in_flight(&self) -> (usize, usize) {
-        (self.outbound.len(), self.inbound.len())
+        (
+            self.outbound.len(),
+            self.host_inbound.len() + self.device.in_flight(),
+        )
     }
 
     /// Write a record whose page and row bytes already sit in caller-owned
@@ -1617,7 +1646,7 @@ impl Staged {
             row,
         };
         let disk = self.resources.disk_id();
-        self.owners.insert(disk, Owner::Inbound(id, 0));
+        self.owners.insert(disk, Owner::HostInbound(id, 0));
         let segment = Segment {
             disk,
             path,
@@ -1625,11 +1654,11 @@ impl Staged {
             state: FileState::Unopened,
             reads_left: 1,
         };
-        self.inbound.insert(
+        self.host_inbound.insert(
             id,
-            InboundRecord::new(vec![segment], Destination::HostPacked, vec![plan]),
+            HostInbound::new(vec![segment], HostDestination::Packed, vec![plan]),
         );
-        self.pump_inbound(id);
+        self.pump_host_inbound(id);
         Ok(())
     }
 
@@ -1654,9 +1683,9 @@ impl Staged {
                 "a record read must name page buffers or the row buffer",
             ));
         }
-        let plans = plan_windows([(first_page, pages.len(), row.is_some())]);
+        let plans = plan_windows([(first_page, pages.len(), row.is_some())], false);
         let disk = self.resources.disk_id();
-        self.owners.insert(disk, Owner::Inbound(id, 0));
+        self.owners.insert(disk, Owner::HostInbound(id, 0));
         let segment = Segment {
             disk,
             path,
@@ -1664,11 +1693,15 @@ impl Staged {
             state: FileState::Unopened,
             reads_left: plans.len(),
         };
-        self.inbound.insert(
+        self.host_inbound.insert(
             id,
-            InboundRecord::new(vec![segment], Destination::Host { pages, row }, plans),
+            HostInbound::new(
+                vec![segment],
+                HostDestination::Slots { pages, row },
+                plans,
+            ),
         );
-        self.pump_inbound(id);
+        self.pump_host_inbound(id);
         Ok(())
     }
 
@@ -1711,7 +1744,10 @@ impl Staged {
         if self.closed {
             return Err(invalid("the staged transport is closed"));
         }
-        if self.outbound.contains_key(&id) || self.inbound.contains_key(&id) {
+        if self.outbound.contains_key(&id)
+            || self.host_inbound.contains_key(&id)
+            || self.device.contains(id)
+        {
             return Err(invalid(format!(
                 "disk transport job {} is already in flight",
                 id.0
@@ -1752,20 +1788,23 @@ impl Staged {
         if let Some(result) = record.pump(id, &mut self.resources) {
             let record = self.outbound.remove(&id).unwrap();
             self.owners.remove(&record.disk);
-            self.events.push(TransportEvent::Stored {
-                id,
-                result,
-                header: record.committed.map(|_| Box::new(record.header)),
+            self.events.push(match result {
+                Err(error) if record.invalidated => TransportEvent::StoreInvalidated { id, error },
+                result => TransportEvent::Stored {
+                    id,
+                    result,
+                    header: record.committed.map(|_| Box::new(record.header)),
+                },
             });
         }
     }
 
-    fn pump_inbound(&mut self, id: JobId) {
-        let Some(record) = self.inbound.get_mut(&id) else {
+    fn pump_host_inbound(&mut self, id: JobId) {
+        let Some(record) = self.host_inbound.get_mut(&id) else {
             return;
         };
-        if let Some(result) = record.pump(id, &mut self.resources) {
-            let mut record = self.inbound.remove(&id).unwrap();
+        if let Some(result) = record.pump(&mut self.resources) {
+            let mut record = self.host_inbound.remove(&id).unwrap();
             for segment in &record.segments {
                 self.owners.remove(&segment.disk);
             }
@@ -1774,29 +1813,78 @@ impl Staged {
             {
                 self.completed_packed_reads.insert(id, packed);
             }
-            self.events.push(TransportEvent::Fetched { id, result });
+            self.events.push(TransportEvent::Fetched {
+                id,
+                result,
+                excluded_wait: Duration::ZERO,
+            });
         }
     }
 
+    fn outbound_staged_slots(&self) -> usize {
+        self.outbound
+            .values()
+            .flat_map(|record| record.active.iter())
+            .map(|window| window.buffers.slot_count())
+            .sum()
+    }
+
+    fn pump_device_inbound(&mut self) {
+        let outbound_slots = self.outbound_staged_slots();
+        self.device.pump(
+            &mut self.resources,
+            &mut self.owners,
+            &mut self.events,
+            outbound_slots,
+        );
+    }
+
+    #[cfg(test)]
+    pub(self) fn apply_device_transfer(&mut self, reply: copier::Reply) {
+        self.device.apply_transfer(reply);
+    }
+
+    #[cfg(test)]
+    pub(self) fn demand_builds(&self) -> u64 {
+        self.device.demand_builds()
+    }
     fn pump_all(&mut self) {
-        while let Some((disk, _)) = self.maintenance.front()
+        if self.maintenance_deferred >= MAINTENANCE_DEFER_LIMIT
             && self.resources.disk_space()
+            && let Some((disk, job)) = self.maintenance.pop_front()
         {
-            let disk = *disk;
-            let (_, job) = self.maintenance.pop_front().unwrap();
+            self.maintenance_deferred = 0;
             if let Err(error) = self.resources.submit_disk(job) {
                 self.finish_maintenance(disk, Err(error));
             }
+        }
+        let had_space = self.resources.disk_space();
+        // Prioritize interactive inbound restores ahead of background writes and maintenance;
+        // sorting `JobId`s grants scarce disk slots in deterministic FIFO admission order.
+        self.pump_device_inbound();
+        let mut ids: Vec<JobId> = self.host_inbound.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            self.pump_host_inbound(id);
         }
         let mut ids: Vec<JobId> = self.outbound.keys().copied().collect();
         ids.sort_unstable();
         for id in ids {
             self.pump_outbound(id);
         }
-        let mut ids: Vec<JobId> = self.inbound.keys().copied().collect();
-        ids.sort_unstable();
-        for id in ids {
-            self.pump_inbound(id);
+        let mut drained_maintenance = false;
+        while self.resources.disk_space()
+            && let Some((disk, job)) = self.maintenance.pop_front()
+        {
+            drained_maintenance = true;
+            if let Err(error) = self.resources.submit_disk(job) {
+                self.finish_maintenance(disk, Err(error));
+            }
+        }
+        if drained_maintenance || self.maintenance.is_empty() {
+            self.maintenance_deferred = 0;
+        } else if had_space {
+            self.maintenance_deferred += 1;
         }
     }
 
@@ -1808,10 +1896,7 @@ impl Staged {
         }
     }
 
-    /// Absorb every reply and advance every pipeline.
-    fn step(&mut self) {
-        let mut replies = Vec::new();
-        self.resources.disk.poll(&mut replies);
+    fn apply_disk_replies(&mut self, replies: Vec<disk::Reply>) {
         for reply in replies {
             self.resources.disk_outstanding = self.resources.disk_outstanding.saturating_sub(1);
             match self.owners.get(&reply.id).copied() {
@@ -1820,10 +1905,13 @@ impl Staged {
                         record.apply_disk(reply);
                     }
                 }
-                Some(Owner::Inbound(id, segment)) => {
-                    if let Some(record) = self.inbound.get_mut(&id) {
+                Some(Owner::HostInbound(id, segment)) => {
+                    if let Some(record) = self.host_inbound.get_mut(&id) {
                         record.apply_disk(segment, reply);
                     }
+                }
+                Some(Owner::SharedSegment(seg_id)) => {
+                    self.device.apply_disk(seg_id, reply);
                 }
                 Some(Owner::Truncate(_) | Owner::Unlink(_)) => {
                     self.finish_maintenance(reply.id, reply.result);
@@ -1831,6 +1919,9 @@ impl Staged {
                 None => {}
             }
         }
+    }
+
+    fn step_transfers(&mut self) {
         if self.resources.pool.is_some() {
             let mut replies = Vec::new();
             lock(&self.resources.transfers).poll(&mut replies);
@@ -1842,18 +1933,72 @@ impl Staged {
                         }
                     }
                     Direction::In => {
-                        if let Some(record) = self.inbound.get_mut(&reply.id) {
-                            record.apply_transfer(reply);
-                        }
+                        self.device.apply_transfer(reply);
                     }
                 }
             }
         }
+    }
+
+    /// True when any transfer-thread job is active, so blocking solely on the
+    /// disk thread could delay observing transfer completions.
+    fn has_active_transfers(&self) -> bool {
+        self.device.busy()
+            || self.outbound.values().any(|record| {
+                record
+                    .active
+                    .iter()
+                    .any(|window| window.phase == OutPhase::Transferring)
+            })
+    }
+
+    /// Block up to `timeout` for at least one disk reply, apply it, and pump
+    /// every pipeline. Returns `true` when this call either produced progress
+    /// (including queued events when `return_if_events_queued` is true) or
+    /// actually blocked for `timeout`; returns `false` when it could not wait
+    /// (closed, active transfers, idle/disconnected worker, or zero timeout) so
+    /// callers can fall back to bounded polling sleep without busy-spinning.
+    fn wait_disk_reply_inner(&mut self, timeout: Duration, return_if_events_queued: bool) -> bool {
+        if self.closed || self.has_active_transfers() {
+            return false;
+        }
+        if return_if_events_queued && !self.events.is_empty() {
+            return true;
+        }
+        let mut replies = Vec::new();
+        match self.resources.disk.wait_reply(timeout, &mut replies) {
+            disk::WaitStatus::Replied => {
+                self.apply_disk_replies(replies);
+                self.step_transfers();
+                self.pump_all();
+                true
+            }
+            disk::WaitStatus::TimedOut => true,
+            disk::WaitStatus::Unavailable => false,
+        }
+    }
+
+    /// Block up to `timeout` for at least one disk reply, apply it, and pump
+    /// every pipeline. Returns `false` when callers must fall back to a bounded
+    /// sleep instead of looping immediately.
+    pub fn wait_disk_reply(&mut self, timeout: Duration) -> bool {
+        self.wait_disk_reply_inner(timeout, true)
+    }
+
+    /// Absorb every reply and advance every pipeline.
+    fn step(&mut self) {
+        let mut replies = Vec::new();
+        self.resources.disk.poll(&mut replies);
+        self.apply_disk_replies(replies);
+        self.step_transfers();
         self.pump_all();
     }
 
     fn busy(&self) -> bool {
-        !self.outbound.is_empty() || !self.inbound.is_empty() || !self.owners.is_empty()
+        !self.outbound.is_empty()
+            || !self.host_inbound.is_empty()
+            || self.device.busy()
+            || !self.owners.is_empty()
     }
 }
 
@@ -1902,42 +2047,8 @@ impl DiskTransport for Staged {
                 "the staged transport has no slot pool; records move only through caller-owned buffers",
             ));
         }
-        let pages: usize = plan.iter().map(|segment| segment.pages as usize).sum();
-        if pages != ticket.pages.len() {
-            return Err(invalid(format!(
-                "fetch plan covers {pages} pages; the ticket reserved {}",
-                ticket.pages.len()
-            )));
-        }
-        let rows = plan.iter().filter(|segment| segment.row).count();
-        if rows != 1 || !plan.last().is_some_and(|segment| segment.row) {
-            return Err(invalid(
-                "fetch plan must take the row from its last record only",
-            ));
-        }
-        let plans = plan_windows(
-            plan.iter()
-                .map(|segment| (segment.first_page, segment.pages as usize, segment.row)),
-        );
-        let mut segments = Vec::with_capacity(plan.len());
-        for (index, segment) in plan.into_iter().enumerate() {
-            let disk = self.resources.disk_id();
-            self.owners.insert(disk, Owner::Inbound(id, index));
-            segments.push(Segment {
-                disk,
-                path: segment.path,
-                expected: segment.header,
-                state: FileState::Unopened,
-                reads_left: plans.iter().filter(|plan| plan.segment == index).count(),
-            });
-        }
-        let destination = Destination::Device {
-            pages: ticket.pages.clone(),
-            slot: ticket.slot,
-        };
-        self.inbound
-            .insert(id, InboundRecord::new(segments, destination, plans));
-        self.pump_inbound(id);
+        self.device.start_fetch(id, plan, ticket)?;
+        self.pump_device_inbound();
         Ok(())
     }
 
@@ -1985,13 +2096,34 @@ impl DiskTransport for Staged {
         let deadline = Instant::now() + copier::CLOSE_TIMEOUT;
         loop {
             self.step();
-            if !self.busy() || Instant::now() >= deadline {
+            if !self.busy() {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(1));
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let waited = self.wait_disk_reply_inner(
+                remaining.min(crate::store::DRAIN_WAIT_CAP),
+                false,
+            );
+            if !waited {
+                std::thread::sleep(remaining.min(Duration::from_millis(1)));
+            }
         }
         self.closed = true;
-        let abandoned = self.owners.len();
+        let maintenance_jobs = self
+            .owners
+            .values()
+            .filter(|owner| matches!(owner, Owner::Truncate(_) | Owner::Unlink(_)))
+            .count();
+        let store_jobs = self.outbound.len()
+            + self.host_inbound.len()
+            + self.device.in_flight()
+            + maintenance_jobs;
+        let abandoned_jobs = store_jobs
+            .max(self.owners.len())
+            .max(self.maintenance.len());
+        let leaked_shared = self.device.leaked_shared();
         let disk = self.resources.disk.close();
         let transfers = match self.resources.pool {
             Some(_) => lock(&self.resources.transfers).close(),
@@ -2002,10 +2134,19 @@ impl DiskTransport for Staged {
         {
             pool.leak();
         }
+        if transfers.is_err() {
+            self.device.forget_referenced_packed();
+        }
         disk.and(transfers)?;
-        if abandoned > 0 {
+        if abandoned_jobs > 0 {
             return Err(invalid(format!(
-                "{abandoned} disk transport jobs did not complete within {:?}",
+                "{abandoned_jobs} disk transport jobs did not complete within {:?}",
+                copier::CLOSE_TIMEOUT
+            )));
+        }
+        if leaked_shared > 0 {
+            return Err(invalid(format!(
+                "{leaked_shared} shared staging entries remained after close within {:?}",
                 copier::CLOSE_TIMEOUT
             )));
         }
@@ -2034,16 +2175,72 @@ struct Outbound {
 struct Inbound {
     key: PrefixKey,
     nodes: Vec<PrefixKey>,
+    /// Nodes whose record files contribute at least one page or row.
+    read_nodes: Vec<PrefixKey>,
+    /// Logical checkpoint bytes matching [`HostHit::bytes`], observed over
+    /// end-to-end fetch wall time so `worth_fetching` prices raw and v4 packed
+    /// restores in the same units as `HostHit::estimated_seconds`.
+    logical_bytes: u64,
     /// Tokens the restore saves over prefill.
     tokens: u64,
     started: Instant,
+    /// True when the restore fetches at least one KV page; row-only restores
+    /// do not train the bulk NVMe `inbound_rate` estimator.
+    has_pages: bool,
+    /// True when an in-flight restore already read a shared segment at
+    /// submission time; followers may ride pre-existing staged windows, so they
+    /// skip `inbound_rate.started()` and observe `inbound_rate` only downward
+    /// (when slower than the current estimate).
+    rode_preexisting: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PairedUnlink {
+    /// Record is still indexed; no unlink has been submitted for it.
+    None,
+    /// Record was removed before truncate finished; unlink job is still in flight.
+    Pending(JobId),
+    /// Paired unlink succeeded, removing the file regardless of truncate outcome.
+    Succeeded,
+    /// Paired unlink failed; file survived, so a failed truncate must also charge its row bytes.
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReclaimKind {
+    Truncate {
+        unlink: PairedUnlink,
+    },
+    Unlink {
+        truncate: Option<JobId>,
+        /// Row bytes carried over when a paired truncate already failed before this unlink settled.
+        failed_truncate_bytes: u64,
+    },
 }
 
 /// Bytes charged until the unlink or truncate succeeds.
 struct Reclaim {
-    /// The compacted record, for a truncate; `None` for an unlink.
-    key: Option<PrefixKey>,
+    key: PrefixKey,
+    kind: ReclaimKind,
     bytes: u64,
+}
+
+/// Prior state saved before an in-place replacement write overwrites an indexed record.
+struct Replacement {
+    location: DiskRecord,
+    row: bool,
+}
+
+/// Recency-bounded reclamation window active only during
+/// `CompositeStore::drain_on_shutdown`.
+///
+/// Only committed records strictly older than `cutoff_accessed` and absent from
+/// `protected` (drain-generation writes) may be row-thinned or evicted to make
+/// room for a warmer incoming DRAM record.
+#[derive(Default)]
+pub(crate) struct DrainEviction {
+    pub(crate) cutoff_accessed: u64,
+    pub(crate) protected: HashSet<PrefixKey>,
 }
 
 pub struct DiskStore {
@@ -2053,6 +2250,10 @@ pub struct DiskStore {
     limit: u64,
     budget: Option<Arc<super::input::DiskBudget>>,
     used: u64,
+    committed_records: usize,
+    committed_bytes: u64,
+    reserved_records: usize,
+    reserved_bytes: u64,
     transport: Box<dyn DiskTransport>,
     stats: StoreStats,
     next_job: u64,
@@ -2062,15 +2263,21 @@ pub struct DiskStore {
     inbound: HashMap<JobId, Inbound>,
     /// Unlink and truncate jobs whose replies are awaited.
     maintenance: HashMap<JobId, Reclaim>,
-    replacements: HashMap<PrefixKey, DiskRecord>,
+    /// Count of in-flight maintenance jobs per prefix key for O(1) pending-reclaim lookups.
+    pending_reclaims: HashMap<PrefixKey, usize>,
+    /// Monotonic counter incremented whenever `pending_reclaims` changes.
+    reclaim_epoch: u64,
+    replacements: HashMap<PrefixKey, Replacement>,
     /// Keys whose files were unlinked since the last `take_evicted`.
     evicted: Vec<PrefixKey>,
     outbound_rate: Rate,
     inbound_rate: Rate,
+    active_inbound_rate: Rate,
     announce: Option<Announce>,
     /// Eviction hands records to the pool's manager instead of unlinking them.
     spill: bool,
     pub(crate) preserve_committed: bool,
+    pub(crate) drain_eviction: Option<DrainEviction>,
     /// Records chosen for the manager and not yet taken by the pool store.
     retiring: Vec<Retiring>,
     /// Records held in place until their move ends, with the bytes freed when
@@ -2082,6 +2289,8 @@ pub struct DiskStore {
     maintenance_progress: u64,
     /// Committed children made these parents eligible for row truncation.
     thinning: HashSet<PrefixKey>,
+    /// Pool spill destination level and measured restore rate when attached to a pool.
+    pool_spill_policy: Option<crate::store::PoolSpillPolicy>,
     pub directory_lock: record::DirectoryLock,
 }
 
@@ -2089,6 +2298,80 @@ pub struct DiskStore {
 struct Announce {
     view: TierView,
     releases: Releases,
+}
+
+/// Uncompressed logical chain bytes restored from the pool when starting at zero
+/// resident tokens, matching pool admission's byte-rate denominator.
+fn disk_pool_chain_bytes_for_node(layout: &Layout, node: &Node<DiskRecord>) -> u64 {
+    let pages = node.key.consumed_tokens / layout.page_tokens;
+    layout.record_bytes_for(pages, node.row)
+}
+
+fn disk_pool_eligible_node(
+    layout: &Layout,
+    policy: Option<crate::store::PoolSpillPolicy>,
+    index: &Index<DiskRecord>,
+    node: &Node<DiskRecord>,
+) -> bool {
+    if policy.is_none() {
+        return true;
+    }
+    let mut ancestors = Vec::new();
+    let mut cursor = node.parent;
+    while let Some(anc_key) = cursor {
+        let Some(anc) = index.node(&anc_key) else {
+            break;
+        };
+        ancestors.push(anc);
+        cursor = anc.parent;
+    }
+    let mut covered_pages = 0u64;
+    let mut has_row_ancestor = false;
+    for anc in ancestors.into_iter().rev() {
+        has_row_ancestor |= anc.row;
+        if !has_row_ancestor {
+            continue;
+        }
+        let anc_pages = anc.key.consumed_tokens / layout.page_tokens;
+        let anc_eligible = policy.is_none_or(|p| {
+            p.standalone_profitable(
+                disk_pool_chain_bytes_for_node(layout, anc),
+                anc.prefill_saved_ns,
+            )
+        }) || (anc.children() >= 2
+            && crate::store::fork_dedup_profitable(
+                anc_pages.saturating_sub(covered_pages),
+                anc.children(),
+                layout.page_record_bytes,
+                layout.row_record_bytes,
+            ));
+        if anc_eligible {
+            covered_pages = anc_pages;
+        }
+    }
+    has_row_ancestor |= node.row;
+    if !has_row_ancestor {
+        return false;
+    }
+    if policy.is_none_or(|p| {
+        p.standalone_profitable(
+            disk_pool_chain_bytes_for_node(layout, node),
+            node.prefill_saved_ns,
+        )
+    }) {
+        return true;
+    }
+    if node.children() < 2 {
+        return false;
+    }
+    let marginal_pages =
+        (node.key.consumed_tokens / layout.page_tokens).saturating_sub(covered_pages);
+    crate::store::fork_dedup_profitable(
+        marginal_pages,
+        node.children(),
+        layout.page_record_bytes,
+        layout.row_record_bytes,
+    )
 }
 
 impl DiskStore {
@@ -2109,10 +2392,13 @@ impl DiskStore {
         let receive_profiles = transport.codec_receive_profiles();
         let can_read = |record: &Scanned| match &record.header.packed {
             None => true,
-            Some(layout) => layout
-                .required_profiles(record.row)
-                .iter()
-                .all(|p| receive_profiles.iter().any(|r| r.as_slice() == p.as_slice())),
+            Some(layout) => {
+                !receive_profiles.is_empty()
+                    && layout
+                        .required_profiles(record.row)
+                        .iter()
+                        .all(|p| receive_profiles.iter().any(|r| r.as_slice() == p.as_slice()))
+            }
         };
         let scanned = if scanned.iter().any(|record| !can_read(record)) {
             let mut kept = Vec::with_capacity(scanned.len());
@@ -2138,6 +2424,7 @@ impl DiskStore {
                 true,
                 DiskRecord {
                     path: record.path.clone(),
+                    shard_packed: crate::shared::packed::ShardPacked::from_header(&record.header),
                     header: record.header.clone(),
                     bytes: record.bytes,
                     failed: false,
@@ -2159,6 +2446,10 @@ impl DiskStore {
             limit,
             budget: None,
             used,
+            committed_records: scanned.len(),
+            committed_bytes: used,
+            reserved_records: 0,
+            reserved_bytes: 0,
             transport,
             stats: StoreStats::default(),
             next_job: 1,
@@ -2167,19 +2458,24 @@ impl DiskStore {
             outbound: HashMap::new(),
             inbound: HashMap::new(),
             maintenance: HashMap::new(),
+            pending_reclaims: HashMap::new(),
+            reclaim_epoch: 0,
             replacements: HashMap::new(),
             evicted: Vec::new(),
             outbound_rate: Rate::new(INITIAL_STAGED_DISK_RATE),
             inbound_rate: Rate::new(INITIAL_STAGED_DISK_RATE),
+            active_inbound_rate: Rate::new(INITIAL_STAGED_DISK_RATE),
             announce: None,
             spill: false,
             preserve_committed: false,
+            drain_eviction: None,
             retiring: Vec::new(),
             held: HashMap::new(),
             finishing: Vec::new(),
             largest: scanned.iter().map(|r| r.bytes).max().unwrap_or(0),
             maintenance_progress: 0,
             thinning: scanned.iter().filter_map(|r| r.header.parent).collect(),
+            pool_spill_policy: None,
             directory_lock,
         })
     }
@@ -2203,6 +2499,28 @@ impl DiskStore {
         self.flush_announcements();
     }
 
+    /// Merge shard-wide packed summaries gathered during multi-process startup agreement
+    /// onto scanned records before pool announcements begin.
+    pub fn set_shard_packed(
+        &mut self,
+        packed: HashMap<PrefixKey, crate::shared::packed::ShardPacked>,
+    ) {
+        for (key, summary) in packed {
+            if summary.packed
+                && let Some(node) = self.index.node_mut(&key)
+            {
+                node.location.shard_packed.merge(&summary);
+            }
+        }
+    }
+
+    pub(crate) fn take_shard_packed(
+        &mut self,
+        id: JobId,
+    ) -> Option<crate::shared::packed::ShardPacked> {
+        self.transport.take_shard_packed(id)
+    }
+
     /// What this tier announced for a complete record, as the next tier below
     /// memory: the entry a record spilled here is announced as.
     pub fn announced_entry(&self, key: &PrefixKey) -> Option<IndexEntry> {
@@ -2210,27 +2528,17 @@ impl DiskStore {
         if !self.announce.as_ref()?.view.contains(key) {
             return None;
         }
-        let (bytes, packed, required_profiles) = match &node.location.header.packed {
-            Some(layout) => (
-                if node.row {
-                    layout.physical_bytes()
-                } else {
-                    layout.page_offset(layout.page_count())
-                },
-                true,
-                layout.required_profiles(node.row),
-            ),
-            None => (
-                node.tail_pages as u64 * self.layout.page_record_bytes
-                    + if node.row {
-                        self.layout.row_record_bytes
-                    } else {
-                        0
-                    },
-                false,
-                Vec::new(),
-            ),
-        };
+        let raw_bytes = node.tail_pages as u64 * self.layout.page_record_bytes
+            + if node.row {
+                self.layout.row_record_bytes
+            } else {
+                0
+            };
+        let (bytes, packed, required_profiles) =
+            match node.location.announced_packed(node.row, raw_bytes) {
+                Some((bytes, profiles)) => (bytes, true, profiles),
+                None => (raw_bytes, false, Vec::new()),
+            };
         Some(IndexEntry {
             key: *key,
             parent: node.parent,
@@ -2250,8 +2558,11 @@ impl DiskStore {
             return;
         };
         for key in a.releases.drain() {
-            let _ = self.index.unpin(&key);
-            self.stats.progress += 1;
+            if self.index.unpin(&key).is_ok()
+                && self.index.node(&key).is_none_or(|node| !node.pinned())
+            {
+                self.stats.progress += 1;
+            }
         }
         for notice in a.view.drain() {
             match notice.event {
@@ -2261,14 +2572,13 @@ impl DiskStore {
                         .node(&notice.key)
                         .filter(|n| !n.location.header.replicated())
                     {
-                        let packed = node.location.header.packed.as_ref().map(|layout| {
-                            let bytes = if notice.row {
-                                layout.physical_bytes()
+                        let raw_bytes = node.tail_pages as u64 * self.layout.page_record_bytes
+                            + if notice.row {
+                                self.layout.row_record_bytes
                             } else {
-                                layout.page_offset(layout.page_count())
+                                0
                             };
-                            (bytes, layout.required_profiles(notice.row))
-                        });
+                        let packed = node.location.announced_packed(notice.row, raw_bytes);
                         a.view.announce_packed(&notice, notice.parent, packed);
                     }
                 }
@@ -2359,7 +2669,7 @@ impl DiskStore {
     fn reclaim_inputs(&mut self) {
         let pressure = self.budget.as_ref().map_or(0, |b| b.checkpoint_pressure());
         if pressure != 0 {
-            let _ = self.make_room(pressure);
+            let _ = self.make_room_inner(pressure, false);
         }
     }
 
@@ -2414,8 +2724,170 @@ impl DiskStore {
         self.transport.as_mut()
     }
 
+    /// Wait up to `timeout` for at least one disk reply on the staged transport.
+    pub(crate) fn wait_disk_reply(&mut self, timeout: Duration) -> bool {
+        self.transport
+            .staged_mut()
+            .is_some_and(|staged| staged.wait_disk_reply(timeout))
+    }
+
     pub fn pending_store_key(&self, id: JobId) -> Option<PrefixKey> {
         self.outbound.get(&id).map(|job| job.key)
+    }
+
+    fn insert_maintenance(&mut self, id: JobId, reclaim: Reclaim) {
+        let key = reclaim.key;
+        let replaced = self.maintenance.insert(id, reclaim);
+        debug_assert!(replaced.is_none());
+        let entry = self.pending_reclaims.entry(key).or_insert(0);
+        if *entry == 0 {
+            self.reclaim_epoch = self.reclaim_epoch.wrapping_add(1);
+        }
+        *entry += 1;
+    }
+
+    fn remove_maintenance(&mut self, id: &JobId) -> Option<Reclaim> {
+        let reclaim = self.maintenance.remove(id)?;
+        let count = self.pending_reclaims.get_mut(&reclaim.key);
+        debug_assert!(
+            count.is_some(),
+            "pending_reclaims missing key for removed maintenance job"
+        );
+        if let Some(count) = count {
+            *count -= 1;
+            if *count == 0 {
+                self.pending_reclaims.remove(&reclaim.key);
+                self.reclaim_epoch = self.reclaim_epoch.wrapping_add(1);
+            }
+        }
+        Some(reclaim)
+    }
+
+    pub(crate) fn has_pending_reclaim(&self, key: PrefixKey) -> bool {
+        self.pending_reclaims.contains_key(&key)
+    }
+
+    pub(crate) fn reclaim_epoch(&self) -> u64 {
+        self.reclaim_epoch
+    }
+
+    /// Monotonic progress counter (local + shared budget) without running
+    /// debug-only `stats()` accounting scans.
+    pub(crate) fn progress(&self) -> u64 {
+        self.stats.progress
+            + self.budget.as_ref().map_or(0, |budget| budget.progress())
+    }
+
+    /// Release an external pin on a disk record and advance `stats.progress`
+    /// once its pin count reaches zero so deferred spill/reservation retries
+    /// reconsider newly evictable disk space without waking on non-final unpins.
+    pub(crate) fn unpin_record(&mut self, key: &PrefixKey) -> Result<()> {
+        self.index.unpin(key)?;
+        if self.index.node(key).is_none_or(|node| !node.pinned()) {
+            self.stats.progress += 1;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inject_pending_reclaim_for_test(&mut self, key: PrefixKey) -> JobId {
+        let id = self.next_job();
+        self.insert_maintenance(
+            id,
+            Reclaim {
+                key,
+                bytes: 0,
+                kind: ReclaimKind::Unlink {
+                    truncate: None,
+                    failed_truncate_bytes: 0,
+                },
+            },
+        );
+        id
+    }
+
+    #[cfg(test)]
+    pub(crate) fn remove_maintenance_for_test(&mut self, id: &JobId) {
+        let _ = self.remove_maintenance(id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finish_pending_reclaim_for_test(&mut self, id: JobId) {
+        let mut events = Vec::new();
+        self.apply(
+            TransportEvent::Unlinked {
+                id,
+                result: Ok(()),
+            },
+            &mut events,
+        );
+    }
+
+    pub(crate) fn has_held_spills(&self) -> bool {
+        !self.held.is_empty()
+    }
+
+    /// Uncharged, unready descendants of the oldest unpinned durable disk record
+    /// outside `protected`'s chain whose entire descendant subtree consists of
+    /// removable uncharged shadows matching `eligible`, ordered leaves-first.
+    pub(crate) fn reclaimable_uncharged_subtree(
+        &self,
+        protected: Option<PrefixKey>,
+        eligible: impl Fn(&PrefixKey) -> bool,
+    ) -> Vec<PrefixKey> {
+        let mut protected_chain = HashSet::new();
+        let mut cursor = protected;
+        while let Some(key) = cursor {
+            if !protected_chain.insert(key) {
+                break;
+            }
+            cursor = self.index.node(&key).and_then(|n| n.parent);
+        }
+        let mut subtree = Vec::new();
+        for root in self.index.ordered() {
+            if !root.ready
+                || root.location.bytes == 0
+                || root.location.failed
+                || root.pinned()
+                || root.children() == 0
+                || protected_chain.contains(&root.key)
+                || !self.drain_node_reclaimable(root)
+            {
+                continue;
+            }
+            subtree.clear();
+            let mut head = 0usize;
+            let mut valid = true;
+            for &child in root.child_keys() {
+                subtree.push(child);
+            }
+            while head < subtree.len() {
+                let key = subtree[head];
+                head += 1;
+                let Some(desc) = self.index.node(&key) else {
+                    valid = false;
+                    break;
+                };
+                if desc.ready
+                    || desc.location.bytes != 0
+                    || desc.location.failed
+                    || desc.pins() > 1
+                    || protected_chain.contains(&key)
+                    || !eligible(&key)
+                {
+                    valid = false;
+                    break;
+                }
+                for &child in desc.child_keys() {
+                    subtree.push(child);
+                }
+            }
+            if valid && !subtree.is_empty() {
+                subtree.reverse();
+                return subtree;
+            }
+        }
+        Vec::new()
     }
 
     pub fn next_job(&mut self) -> super::JobId {
@@ -2448,16 +2920,42 @@ impl DiskStore {
 
     /// The one parent choice for a published checkpoint, used by the planner and
     /// by the row decision so a record's row and its link agree: the first
-    /// offered ancestor this index accepts children under.
-    fn select_parent(&self, checkpoint: &PublishedCheckpoint) -> Option<PrefixKey> {
+    /// offered ancestor this index accepts children under (skipping any `excluded` keys).
+    fn select_parent_excluding(
+        &self,
+        checkpoint: &PublishedCheckpoint,
+        excluded: Option<&HashSet<PrefixKey>>,
+    ) -> Option<PrefixKey> {
         checkpoint
             .offered()
-            .filter(|key| self.accepts_children(key))
+            .filter(|key| {
+                !excluded.is_some_and(|set| set.contains(key)) && self.accepts_children(key)
+            })
             .find(|key| {
                 checkpoint
                     .tail_below(key, self.layout.page_tokens)
                     .is_some()
             })
+    }
+
+    /// Borrowed record shape for a published checkpoint: a child of its
+    /// selected ancestor when the parent is indexed, otherwise a root record
+    /// holding the whole chain.
+    pub(crate) fn plan_record_slice_excluding<'a>(
+        &self,
+        checkpoint: &'a PublishedCheckpoint,
+        excluded: Option<&HashSet<PrefixKey>>,
+    ) -> (Option<PrefixKey>, &'a [PageId]) {
+        if let Some(node) = self.index.node(&checkpoint.key) {
+            let parent = node.parent;
+            let first = parent.map_or(0, |p| p.consumed_tokens / self.layout.page_tokens) as usize;
+            return (parent, &checkpoint.chain_pages[first..]);
+        }
+        let parent = self.select_parent_excluding(checkpoint, excluded);
+        let tail = parent
+            .and_then(|key| checkpoint.tail_below(&key, self.layout.page_tokens))
+            .unwrap_or(&checkpoint.chain_pages);
+        (parent, tail)
     }
 
     /// The record shape for a published checkpoint: a child of its selected
@@ -2468,27 +2966,49 @@ impl DiskStore {
         &self,
         checkpoint: &PublishedCheckpoint,
     ) -> (Option<PrefixKey>, Vec<PageId>) {
-        if let Some(node) = self.index.node(&checkpoint.key) {
-            let parent = node.parent;
-            let first = parent.map_or(0, |p| p.consumed_tokens / self.layout.page_tokens) as usize;
-            return (parent, checkpoint.chain_pages[first..].to_vec());
-        }
-        let parent = self.select_parent(checkpoint);
-        let tail = match parent.and_then(|key| checkpoint.tail_below(&key, self.layout.page_tokens))
-        {
-            Some(tail) => tail.to_vec(),
-            None => checkpoint.chain_pages.clone(),
-        };
-        (parent, tail)
+        self.plan_record_excluding(checkpoint, None)
     }
 
+    pub(crate) fn plan_record_excluding(
+        &self,
+        checkpoint: &PublishedCheckpoint,
+        excluded: Option<&HashSet<PrefixKey>>,
+    ) -> (Option<PrefixKey>, Vec<PageId>) {
+        let (parent, tail) = self.plan_record_slice_excluding(checkpoint, excluded);
+        (parent, tail.to_vec())
+    }
+
+    /// Parent and tail page count for a published checkpoint without cloning
+    /// its page list.
+    pub(crate) fn plan_record_meta_excluding(
+        &self,
+        checkpoint: &PublishedCheckpoint,
+        excluded: Option<&HashSet<PrefixKey>>,
+    ) -> (Option<PrefixKey>, usize) {
+        let (parent, tail) = self.plan_record_slice_excluding(checkpoint, excluded);
+        (parent, tail.len())
+    }
+
+    #[cfg(test)]
     pub(crate) fn covered_endpoint(
         &self,
         checkpoint: &PublishedCheckpoint,
         readable: impl Fn(&Node<DiskRecord>) -> bool,
     ) -> bool {
+        self.covered_endpoint_excluding(checkpoint, None, readable)
+    }
+
+    pub(crate) fn covered_endpoint_excluding(
+        &self,
+        checkpoint: &PublishedCheckpoint,
+        excluded: Option<&HashSet<PrefixKey>>,
+        readable: impl Fn(&Node<DiskRecord>) -> bool,
+    ) -> bool {
         let held = self.index.node(&checkpoint.key);
-        let parent = held.map_or_else(|| self.select_parent(checkpoint), |n| n.parent);
+        let parent = held.map_or_else(
+            || self.select_parent_excluding(checkpoint, excluded),
+            |n| n.parent,
+        );
         let role = held.map_or(checkpoint.capture_role, |n| {
             n.location
                 .header
@@ -2504,23 +3024,32 @@ impl DiskStore {
         )
     }
 
-    fn needs_row(&self, checkpoint: &PublishedCheckpoint) -> bool {
+    pub(crate) fn needs_row_excluding(
+        &self,
+        checkpoint: &PublishedCheckpoint,
+        excluded: Option<&HashSet<PrefixKey>>,
+    ) -> bool {
         self.index
             .node(&checkpoint.key)
             .is_some_and(|n| n.location.failed)
-            || !self.covered_endpoint(checkpoint, |n| {
+            || !self.covered_endpoint_excluding(checkpoint, excluded, |n| {
                 n.ready || self.outbound.values().any(|write| write.key == n.key)
             })
     }
 
-    pub fn store_status(&self, checkpoint: &PublishedCheckpoint) -> Result<Option<StoreOutcome>> {
-        self.store_status_with_row(checkpoint, self.needs_row(checkpoint))
+    fn needs_row(&self, checkpoint: &PublishedCheckpoint) -> bool {
+        self.needs_row_excluding(checkpoint, None)
     }
 
-    pub(crate) fn store_status_with_row(
+    pub fn store_status(&self, checkpoint: &PublishedCheckpoint) -> Result<Option<StoreOutcome>> {
+        self.store_status_with_row_excluding(checkpoint, self.needs_row(checkpoint), None)
+    }
+
+    pub(crate) fn store_status_with_row_excluding(
         &self,
         checkpoint: &PublishedCheckpoint,
         row: bool,
+        excluded: Option<&HashSet<PrefixKey>>,
     ) -> Result<Option<StoreOutcome>> {
         if checkpoint.tail_pages > checkpoint.chain_pages.len() {
             return Err(invalid("published checkpoint tail exceeds its chain"));
@@ -2537,18 +3066,17 @@ impl DiskStore {
                 || writing
                 || (node.row && covers)
                 || node.pinned()
-                || self
-                    .maintenance
-                    .values()
-                    .any(|job| job.key == Some(checkpoint.key))
             {
                 return Ok(Some(StoreOutcome::Retry(StoreReason::Inflight)));
             }
         }
+        if self.has_pending_reclaim(checkpoint.key) {
+            return Ok(Some(StoreOutcome::Retry(StoreReason::Inflight)));
+        }
         if self.outbound.len() >= RECORDS_IN_FLIGHT {
             return Ok(Some(StoreOutcome::Retry(StoreReason::Queue)));
         }
-        let (parent, tail) = self.plan_record(checkpoint);
+        let (parent, tail) = self.plan_record_excluding(checkpoint, excluded);
         let header = Header::new(
             &self.geometry,
             self.identity,
@@ -2596,6 +3124,9 @@ impl DiskStore {
         reserve: bool,
         capture_role: crate::CaptureRole,
     ) -> Result<Option<(Header, PathBuf, PathBuf)>> {
+        if self.has_pending_reclaim(key) {
+            return Ok(None);
+        }
         let parked = self
             .index
             .node(&key)
@@ -2609,11 +3140,7 @@ impl DiskStore {
                 return Err(invalid("host record key is already indexed"));
             }
             let writing = self.outbound.values().any(|write| write.key == key);
-            if (!node.ready && !node.location.failed)
-                || writing
-                || node.pinned()
-                || self.maintenance.values().any(|job| job.key == Some(key))
-            {
+            if (!node.ready && !node.location.failed) || writing || node.pinned() {
                 return Ok(None);
             }
             if node.parent != parent || node.tail_pages != tail_pages {
@@ -2621,7 +3148,10 @@ impl DiskStore {
                     "replacement must preserve the stored parent and page tail",
                 ));
             }
-            Some(node.location.clone())
+            Some(Replacement {
+                location: node.location.clone(),
+                row: node.row,
+            })
         } else {
             None
         };
@@ -2677,19 +3207,38 @@ impl DiskStore {
         let temporary = self.directory().join(record::temporary_name(&key));
         let location = DiskRecord {
             path: path.clone(),
+            shard_packed: crate::shared::packed::ShardPacked::from_header(&header),
             header: header.clone(),
             bytes,
             failed: false,
         };
         if parked {
+            let old_bytes = self.index.node(&key).unwrap().location.bytes;
             self.index.node_mut(&key).unwrap().location = location;
+            if old_bytes == 0 && bytes > 0 {
+                self.reserved_records += 1;
+            }
+            self.reserved_bytes += bytes;
         } else if let Some(old) = replacement {
+            let was_ready = self.index.node(&key).unwrap().ready;
+            if was_ready {
+                self.committed_records -= 1;
+                self.committed_bytes -= old.location.bytes;
+            }
             self.replacements.insert(key, old);
             self.index.node_mut(&key).unwrap().location = location;
             self.index.set_ready(&key, false)?;
+            if bytes > 0 {
+                self.reserved_records += 1;
+                self.reserved_bytes += bytes;
+            }
         } else {
             self.index
                 .insert(key, parent, bucket, tail_pages, row, false, location)?;
+            if bytes > 0 {
+                self.reserved_records += 1;
+                self.reserved_bytes += bytes;
+            }
         }
         if !parked {
             self.index.pin(&key)?;
@@ -2708,7 +3257,17 @@ impl DiskStore {
         result: Result<u64>,
         header: Option<Header>,
     ) -> Result<()> {
-        self.finish_record(key, result, header, true)
+        self.finish_record(key, result, header, None, true)
+    }
+
+    pub(crate) fn commit_record_with_packed(
+        &mut self,
+        key: PrefixKey,
+        result: Result<u64>,
+        header: Option<Header>,
+        shard_packed: Option<crate::shared::packed::ShardPacked>,
+    ) -> Result<()> {
+        self.finish_record(key, result, header, shard_packed, true)
     }
 
     fn finish_record(
@@ -2716,6 +3275,7 @@ impl DiskStore {
         key: PrefixKey,
         result: Result<u64>,
         header: Option<Header>,
+        shard_packed: Option<crate::shared::packed::ShardPacked>,
         prior_readable: bool,
     ) -> Result<()> {
         self.stats.progress += 1;
@@ -2727,13 +3287,25 @@ impl DiskStore {
             if let Some(header) = header {
                 node.location.header = header;
             }
+            node.location.shard_packed =
+                crate::shared::packed::ShardPacked::from_header(&node.location.header);
+            if let Some(summary) = shard_packed {
+                node.location.shard_packed.merge(&summary);
+            }
             if node.location.header.replicated() {
                 self.stats.packed_records[1] += 1;
             } else {
                 self.stats.per_rank_records[1] += 1;
             }
-            self.used -= node.location.bytes;
+            let prev_bytes = node.location.bytes;
+            self.used -= prev_bytes;
             self.used += *bytes;
+            if prev_bytes > 0 {
+                self.reserved_bytes -= prev_bytes;
+            } else if *bytes > 0 {
+                self.reserved_records += 1;
+            }
+            self.reserved_bytes += *bytes;
             node.location.bytes = *bytes;
             node.row = node.location.header.row_present(*bytes);
             if let Some(parent) = node.parent {
@@ -2742,9 +3314,14 @@ impl DiskStore {
         }
         if let Some(old) = self.replacements.remove(&key) {
             let node = self.index.node_mut(&key).unwrap();
+            let reserved_bytes = node.location.bytes;
+            self.reserved_records -= 1;
+            self.reserved_bytes -= reserved_bytes;
             let ready = if result.is_ok() {
                 self.thinning.remove(&key);
-                self.used -= old.bytes;
+                self.used -= old.location.bytes;
+                self.committed_records += 1;
+                self.committed_bytes += reserved_bytes;
                 self.stats.row_refills += 1;
                 self.stats.stored += 1;
                 self.stats.bytes_out += result.as_ref().copied().unwrap();
@@ -2752,21 +3329,23 @@ impl DiskStore {
                 true
             } else {
                 self.stats.store_failed += 1;
-                if prior_readable && !old.failed {
+                if prior_readable && !old.location.failed {
                     self.used -= node.location.bytes;
-                    node.row = old.header.row_present(old.bytes);
-                    node.location = old;
+                    self.committed_records += 1;
+                    self.committed_bytes += old.location.bytes;
+                    node.row = old.row;
+                    node.location = old.location;
                     true
                 } else if prior_readable {
                     // Replacement failed before overwriting the corrupt file; restore the
                     // failed record's accounting without making it readable again.
                     self.used -= node.location.bytes;
-                    node.location = old;
+                    node.location = old.location;
                     node.row = false;
                     false
                 } else {
                     // A failed cleanup can leave a complete replacement on one rank.
-                    self.used -= old.bytes;
+                    self.used -= old.location.bytes;
                     node.location.failed = true;
                     node.row = false;
                     false
@@ -2777,9 +3356,8 @@ impl DiskStore {
             if !prior_readable {
                 self.evicted.push(key);
                 if self.index.node(&key).unwrap().children() == 0 {
-                    for removed in self.index.remove(&key, |_| false)? {
-                        self.unlink(removed)?;
-                    }
+                    let removed = self.index.remove(&key, |_| false)?;
+                    self.unlink_batch(removed)?;
                 }
             }
             self.sync_budget();
@@ -2789,6 +3367,12 @@ impl DiskStore {
             Ok(bytes) => {
                 self.index.set_ready(&key, true)?;
                 self.index.unpin(&key)?;
+                if bytes > 0 {
+                    self.reserved_records -= 1;
+                    self.reserved_bytes -= bytes;
+                }
+                self.committed_records += 1;
+                self.committed_bytes += bytes;
                 self.stats.stored += 1;
                 self.stats.bytes_out += bytes;
             }
@@ -2801,8 +3385,103 @@ impl DiskStore {
         Ok(())
     }
 
+    pub(crate) fn preserves_all_committed(&self) -> bool {
+        self.preserve_committed
+            && self
+                .drain_eviction
+                .as_ref()
+                .is_none_or(|drain| drain.cutoff_accessed == 0)
+    }
+
+    fn drain_node_reclaimable(&self, node: &Node<DiskRecord>) -> bool {
+        let Some(drain) = &self.drain_eviction else {
+            return !self.preserve_committed;
+        };
+        node.accessed() < drain.cutoff_accessed && !drain.protected.contains(&node.key)
+    }
+
+    /// Report whether free retention bytes plus committed records strictly colder than
+    /// the active drain cutoff (and not written during this drain) can cover `bytes`
+    /// without mutating warmer or drain-protected records.
+    fn drain_can_reclaim(&self, bytes: u64) -> bool {
+        let Some(drain) = &self.drain_eviction else {
+            return false;
+        };
+        if drain.cutoff_accessed == 0 {
+            return false;
+        }
+        let effective_limit = self
+            .budget
+            .as_ref()
+            .map_or(self.limit, |budget| budget.checkpoint_limit())
+            .min(self.limit);
+        if bytes > effective_limit {
+            return false;
+        }
+        let needed = self
+            .used
+            .saturating_add(bytes)
+            .saturating_sub(effective_limit);
+        if needed == 0 {
+            return true;
+        }
+        let mut eligible: Vec<&Node<DiskRecord>> = self
+            .index
+            .ordered()
+            .take_while(|node| node.accessed() < drain.cutoff_accessed)
+            .filter(|node| node.ready && !node.pinned() && !drain.protected.contains(&node.key))
+            .collect();
+        if eligible.is_empty() {
+            return false;
+        }
+        // Visit deeper descendants before their parents so subtree evictability
+        // propagates bottom-up in one pass.
+        eligible.sort_unstable_by(|a, b| b.key.consumed_tokens.cmp(&a.key.consumed_tokens));
+        let mut whole_evictable: HashSet<PrefixKey> = HashSet::with_capacity(eligible.len());
+        let mut reclaimed = 0u64;
+        for node in &eligible {
+            if node
+                .child_keys()
+                .iter()
+                .all(|child| whole_evictable.contains(child))
+            {
+                whole_evictable.insert(node.key);
+                reclaimed = reclaimed.saturating_add(node.location.bytes);
+                if reclaimed >= needed {
+                    return true;
+                }
+            }
+        }
+        // Surviving cold ancestors with a redundant row can still be row-thinned if
+        // a surviving ready descendant retains a row below them.
+        for node in &eligible {
+            if whole_evictable.contains(&node.key) {
+                continue;
+            }
+            let can_thin = node.row
+                && node.location.header.capture_role() == crate::CaptureRole::Endpoint
+                && node.parent.is_some()
+                && self.index.has_row_below(&node.key, |desc| {
+                    desc.ready && desc.row && !whole_evictable.contains(&desc.key)
+                });
+            if can_thin {
+                let freed = node
+                    .location
+                    .bytes
+                    .saturating_sub(node.location.header.row_segment);
+                reclaimed = reclaimed.saturating_add(freed);
+                if reclaimed >= needed {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub(crate) fn thin_rows(&mut self) {
-        self.thin_rows_for(self.layout.row_record_bytes.saturating_mul(2));
+        if !self.preserve_committed {
+            self.thin_rows_for(self.layout.row_record_bytes.saturating_mul(2));
+        }
     }
 
     fn free_retention_bytes(&self) -> u64 {
@@ -2833,7 +3512,7 @@ impl DiskStore {
                 self.thinning.insert(key);
                 continue;
             }
-            if !node.ready || node.pinned() {
+            if !node.ready || node.pinned() || !self.drain_node_reclaimable(node) {
                 self.thinning.insert(key);
             } else if self.compact(&key).is_ok() {
                 self.index.drop_row(&key);
@@ -2850,41 +3529,86 @@ impl DiskStore {
     /// evictable remains, and false before evicting anything when `bytes`
     /// alone exceed the limit.
     fn make_room(&mut self, bytes: u64) -> Result<bool> {
+        self.make_room_inner(bytes, true)
+    }
+
+    fn make_room_inner(&mut self, bytes: u64, request_input_reclaim: bool) -> Result<bool> {
         if bytes > self.limit {
             return Ok(false);
         }
-        if !self.preserve_committed && self.free_retention_bytes() < bytes {
+        if self.free_retention_bytes() < bytes {
+            if self.preserve_committed && !self.drain_can_reclaim(bytes) {
+                return Ok(false);
+            }
             self.thin_rows_for(bytes);
         }
         while self.free_retention_bytes() < bytes {
-            if self.preserve_committed {
+            if self.preserves_all_committed() {
                 return Ok(false);
             }
-            if self.spill && self.retire_for(bytes) {
+            if self.drain_eviction.is_none() && self.spill && self.retire_for(bytes) {
                 return Ok(false);
             }
             // At the truncate cap, whole-record eviction can precede further row reclaim.
+            let spill = self.spill;
+            let announce = self.announce.as_ref();
+            let layout = &self.layout;
+            let policy = self.pool_spill_policy;
+            let drain = self.drain_eviction.as_ref();
             match self.index.evict(
                 true,
                 |node| {
-                    node.children() == 0
+                    drain.is_none_or(|d| {
+                        node.accessed() < d.cutoff_accessed && !d.protected.contains(&node.key)
+                    }) && (node.children() == 0
                         || (node.parent.is_some()
-                            && node.location.header.capture_role() == crate::CaptureRole::Endpoint)
+                            && node.location.header.capture_role()
+                                == crate::CaptureRole::Endpoint))
                 },
-                |_| false,
+                |node| {
+                    drain.is_some_and(|d| {
+                        node.accessed() >= d.cutoff_accessed || d.protected.contains(&node.key)
+                    }) || (spill
+                        && announce.is_some_and(|a| a.view.contains(&node.key))
+                        && policy.is_none_or(|p| {
+                            p.standalone_profitable(
+                                disk_pool_chain_bytes_for_node(layout, node),
+                                node.prefill_saved_ns,
+                            )
+                        }))
+                },
             ) {
                 Some(Eviction::Leaves(nodes)) => {
-                    self.stats.dropped[3] += nodes.len() as u64;
-                    for node in nodes {
-                        self.unlink(node)?;
+                    if self.spill
+                        && let Some(announce) = self.announce.as_ref()
+                    {
+                        for node in &nodes {
+                            if announce.view.contains(&node.key)
+                                && self.pool_spill_policy.is_some_and(|p| {
+                                    !p.standalone_profitable(
+                                        disk_pool_chain_bytes_for_node(&self.layout, node),
+                                        node.prefill_saved_ns,
+                                    )
+                                })
+                            {
+                                self.stats.spill_skipped_unprofitable[1] += 1;
+                                self.stats.spill_skipped_unprofitable_bytes[1] +=
+                                    self.layout
+                                        .record_bytes_for(node.tail_pages as u64, node.row);
+                            }
+                        }
                     }
+                    self.stats.dropped[3] += nodes.len() as u64;
+                    self.unlink_batch(nodes)?;
                 }
                 Some(Eviction::Compacted(key)) => {
                     self.stats.dropped[3] += 1;
                     self.compact(&key)?;
                 }
                 None => {
-                    if let Some(budget) = &self.budget {
+                    if request_input_reclaim
+                        && let Some(budget) = &self.budget
+                    {
                         budget.request_input_reclaim(bytes);
                     }
                     return Ok(false);
@@ -2904,8 +3628,17 @@ impl DiskStore {
                     .min(self.limit))
     }
 
-    fn pending_bytes(&self) -> u64 {
-        self.maintenance.values().map(|reclaim| reclaim.bytes).sum()
+    pub(crate) fn pending_bytes(&self) -> u64 {
+        self.maintenance
+            .values()
+            .map(|reclaim| match reclaim.kind {
+                ReclaimKind::Unlink {
+                    failed_truncate_bytes,
+                    ..
+                } => reclaim.bytes.saturating_add(failed_truncate_bytes),
+                ReclaimKind::Truncate { .. } => reclaim.bytes,
+            })
+            .sum()
     }
 
     pub(crate) fn maintain(&mut self) {
@@ -2939,6 +3672,7 @@ impl DiskStore {
             let announce = self.announce.as_ref();
             let Some(key) = self.index.candidate(false, |node| {
                 announce.is_some_and(|a| a.view.contains(&node.key))
+                    && self.spill_eligible_pool_node(node)
             }) else {
                 break;
             };
@@ -3013,18 +3747,59 @@ impl DiskStore {
         result
     }
 
+    fn remove_node_accounting(&mut self, ready: bool, failed: bool, bytes: u64) {
+        if ready {
+            self.committed_records -= 1;
+            self.committed_bytes = self.committed_bytes.saturating_sub(bytes);
+        } else if !failed && bytes > 0 {
+            self.reserved_records -= 1;
+            self.reserved_bytes = self.reserved_bytes.saturating_sub(bytes);
+        }
+    }
+
+    fn adjust_node_bytes(&mut self, ready: bool, failed: bool, bytes: u64, add: bool) {
+        let target = if ready {
+            &mut self.committed_bytes
+        } else if !failed {
+            &mut self.reserved_bytes
+        } else {
+            return;
+        };
+        *target = if add {
+            target.saturating_add(bytes)
+        } else {
+            target.saturating_sub(bytes)
+        };
+    }
+
     /// Return a removed node's bytes to the budget and unlink its file.
     fn unlink(&mut self, node: Node<DiskRecord>) -> Result<()> {
         self.thinning.remove(&node.key);
+        self.remove_node_accounting(node.ready, node.location.failed, node.location.bytes);
         self.used = self.used.saturating_sub(node.location.bytes);
         if node.location.bytes == 0 {
             return Ok(());
         }
         let id = self.next_job();
-        self.maintenance.insert(
+        let mut paired_truncate = None;
+        for (&pending_id, pending) in &mut self.maintenance {
+            if pending.key == node.key
+                && let ReclaimKind::Truncate { unlink } = &mut pending.kind
+                && *unlink == PairedUnlink::None
+            {
+                *unlink = PairedUnlink::Pending(id);
+                paired_truncate = Some(pending_id);
+                break;
+            }
+        }
+        self.insert_maintenance(
             id,
             Reclaim {
-                key: None,
+                key: node.key,
+                kind: ReclaimKind::Unlink {
+                    truncate: paired_truncate,
+                    failed_truncate_bytes: 0,
+                },
                 bytes: node.location.bytes,
             },
         );
@@ -3043,16 +3818,219 @@ impl DiskStore {
         Ok(())
     }
 
+    /// Unlink every removed node in a batch, preserving the first submission error
+    /// so counters stay synchronized with `self.index` even when an earlier unlink fails.
+    fn unlink_batch(&mut self, nodes: Vec<Node<DiskRecord>>) -> Result<()> {
+        let mut first_error = None;
+        for node in nodes {
+            if let Err(error) = self.unlink(node) {
+                first_error.get_or_insert(error);
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
+
+    pub(crate) fn outbound_keys(&self) -> impl Iterator<Item = PrefixKey> + '_ {
+        self.outbound.values().map(|write| write.key)
+    }
+
     pub(crate) fn expire(&mut self, key: PrefixKey) -> Result<()> {
-        for node in self.index.remove(&key, |_| false)? {
+        let removed = self.index.remove(&key, |_| false)?;
+        for node in &removed {
             if node.location.bytes == 0 {
                 self.evicted.push(node.key);
             }
             // Unready records are parked memory copies in a composite.
             self.stats.expired[usize::from(node.ready)] += 1;
-            self.unlink(node)?;
         }
-        Ok(())
+        self.unlink_batch(removed)
+    }
+
+    /// Remove an uncharged, unready metadata node (such as an evicted DRAM-only entry)
+    /// without issuing any disk I/O or cascading into its parent. Returns `Ok(true)` if
+    /// removed or absent, `Ok(false)` if still referenced by another pin or child.
+    pub(crate) fn remove_uncharged(&mut self, key: &PrefixKey) -> Result<bool> {
+        let Some(node) = self.index.node(key) else {
+            return Ok(true);
+        };
+        if node.ready || node.location.bytes != 0 || node.location.failed {
+            return Ok(false);
+        }
+        if node.children() != 0 || node.pins() > 1 {
+            return Ok(false);
+        }
+        if node.pins() == 1 {
+            self.index.unpin(key)?;
+        }
+        let node = self.index.remove_node(key)?;
+        self.thinning.remove(&node.key);
+        self.remove_node_accounting(node.ready, node.location.failed, node.location.bytes);
+        debug_assert_eq!(node.location.bytes, 0);
+        Ok(true)
+    }
+
+    /// Remove a bottom-up batch of uncharged, unready metadata nodes with single-pass
+    /// bucket and child-list cleanup (avoiding per-node scans) without issuing disk I/O
+    /// or cascading into surviving parents.
+    pub(crate) fn remove_uncharged_batch(&mut self, keys: &[PrefixKey]) -> Result<Vec<PrefixKey>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut removable = Vec::with_capacity(keys.len());
+        let mut removable_set = HashSet::with_capacity(keys.len());
+        for &key in keys {
+            if removable_set.contains(&key) {
+                continue;
+            }
+            let Some(node) = self.index.node(&key) else {
+                continue;
+            };
+            if node.ready
+                || node.location.bytes != 0
+                || node.location.failed
+                || node.pins() > 1
+                || !node.child_keys().iter().all(|c| removable_set.contains(c))
+            {
+                continue;
+            }
+            removable_set.insert(key);
+            removable.push(key);
+        }
+        if removable.is_empty() {
+            return Ok(Vec::new());
+        }
+        for &key in &removable {
+            if self.index.node(&key).is_some_and(|node| node.pins() == 1) {
+                self.index.unpin(&key)?;
+            }
+        }
+        let nodes = self.index.remove_nodes(&removable)?;
+        let mut removed = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            self.thinning.remove(&node.key);
+            self.remove_node_accounting(node.ready, node.location.failed, node.location.bytes);
+            debug_assert_eq!(node.location.bytes, 0);
+            removed.push(node.key);
+        }
+        Ok(removed)
+    }
+
+    /// Expire an uncharged, unready metadata shadow without cascading into its parent.
+    pub(crate) fn expire_uncharged(&mut self, key: &PrefixKey) -> Result<bool> {
+        let removed = self.remove_uncharged(key)?;
+        if removed {
+            self.stats.expired[0] += 1;
+        }
+        Ok(removed)
+    }
+
+    /// Uncompressed logical chain bytes restored from the pool when starting at zero
+    /// resident tokens, matching pool admission's byte-rate denominator.
+    #[cfg(test)]
+    fn pool_chain_bytes_for_node(&self, node: &Node<DiskRecord>) -> u64 {
+        disk_pool_chain_bytes_for_node(&self.layout, node)
+    }
+
+    fn spill_eligible_pool_node(&self, node: &Node<DiskRecord>) -> bool {
+        disk_pool_eligible_node(&self.layout, self.pool_spill_policy, &self.index, node)
+    }
+
+    /// Whether a standalone restore of `checkpoint` from local NVMe beats the
+    /// write-side profitability threshold. When `composite_rates` is `Some((disk_rate, memory_rate))`,
+    /// charges both disk read and DRAM-to-GPU upload to match composite cold admission.
+    fn spill_eligible_nvme_with_rates(
+        &self,
+        checkpoint: &PublishedCheckpoint,
+        row: bool,
+        composite_rates: Option<(f64, f64)>,
+    ) -> (bool, u64) {
+        let pages = checkpoint.key.consumed_tokens / self.layout.page_tokens;
+        let raw_bytes = self.layout.record_bytes_for(pages, row);
+        let transfer_seconds = match composite_rates {
+            Some((disk_rate, memory_rate)) => {
+                raw_bytes as f64 / disk_rate.max(1.0) + raw_bytes as f64 / memory_rate.max(1.0)
+            }
+            None => raw_bytes as f64 / self.active_inbound_rate.get().max(1.0),
+        };
+        (
+            crate::store::standalone_spill_profitable(transfer_seconds, checkpoint.prefill_saved_ns),
+            raw_bytes,
+        )
+    }
+
+    #[cfg(test)]
+    fn spill_eligible_nvme(&self, checkpoint: &PublishedCheckpoint, row: bool) -> (bool, u64) {
+        self.spill_eligible_nvme_with_rates(checkpoint, row, None)
+    }
+
+    pub(crate) fn store_excluding(
+        &mut self,
+        checkpoint: &PublishedCheckpoint,
+        excluded: Option<&HashSet<PrefixKey>>,
+        composite_rates: Option<(f64, f64)>,
+    ) -> Result<StoreOutcome> {
+        let row = self.needs_row_excluding(checkpoint, excluded);
+        if let Some(outcome) = self.store_status_with_row_excluding(checkpoint, row, excluded)? {
+            self.stats.store_skipped += 1;
+            if outcome == StoreOutcome::Present {
+                if checkpoint.prefill_saved_ns > 0
+                    && self.index.prefill_saved_ns(&checkpoint.key) == 0
+                {
+                    self.index
+                        .set_prefill_saved_ns(&checkpoint.key, checkpoint.prefill_saved_ns);
+                }
+                self.index.touch_ancestors(&checkpoint.key);
+            }
+            self.stats.dropped[4] += u64::from(outcome == StoreOutcome::Oversize);
+            return Ok(outcome);
+        }
+        let (parent, tail) = self.plan_record_excluding(checkpoint, excluded);
+        let (eligible, _) = self.spill_eligible_nvme_with_rates(checkpoint, row, composite_rates);
+        if !eligible {
+            self.stats.spill_skipped_unprofitable[0] += 1;
+            self.stats.spill_skipped_unprofitable_bytes[0] +=
+                self.layout.record_bytes_for(tail.len() as u64, row);
+            self.stats.store_skipped += 1;
+            return Ok(StoreOutcome::Unprofitable);
+        }
+        let Some((header, temporary, path)) = self.reserve_capture(
+            checkpoint.key,
+            parent,
+            checkpoint.bucket,
+            tail.len(),
+            row,
+            true,
+            checkpoint.capture_role,
+        )?
+        else {
+            self.stats.store_skipped += 1;
+            return Ok(StoreOutcome::Retry(StoreReason::Budget));
+        };
+        let id = self.next_job();
+        let detect = self.announce.is_none() && self.geometry.len() > 1;
+        self.index
+            .set_published_ancestors(&checkpoint.key, parent, &checkpoint.ancestors);
+        self.index
+            .set_prefill_saved_ns(&checkpoint.key, checkpoint.prefill_saved_ns);
+        let write = if row {
+            self.transport
+                .store(id, header, temporary, path, checkpoint, detect)
+        } else {
+            self.transport.store_empty(id, header, temporary, path)
+        };
+        if let Err(error) = write {
+            self.commit_record(checkpoint.key, Err(error.clone()), None)?;
+            return Err(error);
+        }
+        self.outbound.insert(
+            id,
+            Outbound {
+                checkpoint: checkpoint.id,
+                key: checkpoint.key,
+                started: Instant::now(),
+            },
+        );
+        Ok(StoreOutcome::Queued)
     }
 
     /// Drop a compacted node's row segment from its file and the budget.
@@ -3061,16 +4039,22 @@ impl DiskStore {
             .index
             .node_mut(key)
             .ok_or_else(|| invalid("cannot compact an unindexed host record"))?;
+        let ready = node.ready;
+        let failed = node.location.failed;
         let length = node.location.header.row_segment;
         let freed = node.location.bytes.saturating_sub(length);
         node.location.bytes = length;
         let path = node.location.path.clone();
         self.used = self.used.saturating_sub(freed);
+        self.adjust_node_bytes(ready, failed, freed, false);
         let id = self.next_job();
-        self.maintenance.insert(
+        self.insert_maintenance(
             id,
             Reclaim {
-                key: Some(*key),
+                key: *key,
+                kind: ReclaimKind::Truncate {
+                    unlink: PairedUnlink::None,
+                },
                 bytes: freed,
             },
         );
@@ -3097,6 +4081,10 @@ impl DiskStore {
     /// while marking it `failed` so a subsequent capture can replace it in place
     /// once outstanding pins drain (instead of spinning in `Retry(Inflight)`).
     pub(crate) fn quarantine_corrupt(&mut self, key: &PrefixKey) {
+        if let Some(node) = self.index.node(key) {
+            let (ready, failed, bytes) = (node.ready, node.location.failed, node.location.bytes);
+            self.remove_node_accounting(ready, failed, bytes);
+        }
         let _ = self.index.set_ready(key, false);
         self.index.drop_row(key);
         if let Some(node) = self.index.node_mut(key) {
@@ -3114,13 +4102,17 @@ impl DiskStore {
             .index
             .node_mut(key)
             .ok_or_else(|| invalid("cannot discard an unindexed host record"))?;
+        let ready = node.ready;
+        let failed = node.location.failed;
         node.location.failed = true;
         let bytes = std::mem::take(&mut node.location.bytes);
+        let children = node.children();
+        self.remove_node_accounting(ready, failed, bytes);
+        let _ = self.index.set_ready(key, false);
         self.used = self.used.saturating_sub(bytes);
-        if node.children() == 0 {
-            for removed in self.index.remove(key, |_| false)? {
-                self.unlink(removed)?;
-            }
+        if children == 0 {
+            let removed = self.index.remove(key, |_| false)?;
+            self.unlink_batch(removed)?;
         } else {
             self.index.drop_row(key);
         }
@@ -3167,7 +4159,7 @@ impl DiskStore {
         Ok(plan)
     }
 
-    /// A hit for `chain` priced at this store's measured inbound rate.
+    /// A hit for `chain` priced at this store's measured active inbound rate.
     pub fn hit(&self, chain: Match) -> HostHit {
         let bytes = self.layout.record_bytes(chain.pages as u64);
         HostHit {
@@ -3177,7 +4169,8 @@ impl DiskStore {
             pages: chain.pages,
             bytes,
             tier: Tier::Nvme,
-            estimated_seconds: bytes as f64 / self.inbound_rate.get().max(1.0),
+            pooled: false,
+            estimated_seconds: bytes as f64 / self.active_inbound_rate.get().max(1.0),
             chain,
         }
     }
@@ -3187,6 +4180,7 @@ impl DiskStore {
         self.stats.progress += 1;
         match event {
             TransportEvent::Stored { id, result, header } => {
+                let shard_packed = self.transport.take_shard_packed(id);
                 if self.outbound.contains_key(&id)
                     && result.as_ref().err().is_some_and(|e| {
                         e.carried().is_some_and(|e| e.is::<disk::ReplicaMismatch>())
@@ -3194,12 +4188,17 @@ impl DiskStore {
                 {
                     self.stats.abandoned_stores += 1;
                 }
-                self.finish_outbound(id, result, header.map(|h| *h), true, events);
+                self.finish_outbound(id, result, header.map(|h| *h), shard_packed, true, events);
             }
             TransportEvent::StoreInvalidated { id, error } => {
-                self.finish_outbound(id, Err(error), None, false, events);
+                let _ = self.transport.take_shard_packed(id);
+                self.finish_outbound(id, Err(error), None, None, false, events);
             }
-            TransportEvent::Fetched { id, result } => {
+            TransportEvent::Fetched {
+                id,
+                result,
+                excluded_wait,
+            } => {
                 let Some(job) = self.inbound.remove(&id) else {
                     return;
                 };
@@ -3218,7 +4217,21 @@ impl DiskStore {
                         self.stats.restores_by_tier[crate::Tier::Nvme as usize] += 1;
                         self.stats.bytes_in += bytes;
                         self.stats.reused_tokens += job.tokens;
-                        self.inbound_rate.observe(*bytes, job.started.elapsed());
+                        if *bytes > 0 && job.has_pages {
+                            let elapsed = job.started.elapsed();
+                            observe_inbound_rate(
+                                &mut self.inbound_rate,
+                                job.logical_bytes,
+                                elapsed,
+                                job.rode_preexisting,
+                            );
+                            observe_inbound_rate(
+                                &mut self.active_inbound_rate,
+                                job.logical_bytes,
+                                elapsed.saturating_sub(excluded_wait),
+                                job.rode_preexisting,
+                            );
+                        }
                     }
                     Err(error) => {
                         self.stats.fetch_failed += 1;
@@ -3239,24 +4252,76 @@ impl DiskStore {
                 });
             }
             TransportEvent::Truncated { id, result } | TransportEvent::Unlinked { id, result } => {
-                let Some(reclaim) = self.maintenance.remove(&id) else {
+                let Some(reclaim) = self.remove_maintenance(&id) else {
                     return;
                 };
-                let Reclaim { key, bytes } = reclaim;
-                if result.is_ok() {
-                    self.sync_budget();
-                    return;
+                match reclaim.kind {
+                    ReclaimKind::Truncate { unlink } => match unlink {
+                        PairedUnlink::None | PairedUnlink::Failed => {
+                            if result.is_err() {
+                                // The file keeps its row bytes until the next startup scan
+                                // reconciles the directory. For `PairedUnlink::Failed`, the
+                                // record is already out of the index, so only `self.used` updates.
+                                if let Some(node) = self.index.node_mut(&reclaim.key)
+                                    && node.location.bytes == node.location.header.row_segment
+                                {
+                                    let (ready, failed) = (node.ready, node.location.failed);
+                                    node.location.bytes += reclaim.bytes;
+                                    self.adjust_node_bytes(ready, failed, reclaim.bytes, true);
+                                }
+                                self.used = self.used.saturating_add(reclaim.bytes);
+                            }
+                        }
+                        PairedUnlink::Pending(unlink_id) => {
+                            if let Some(Reclaim {
+                                kind:
+                                    ReclaimKind::Unlink {
+                                        truncate,
+                                        failed_truncate_bytes,
+                                    },
+                                ..
+                            }) = self.maintenance.get_mut(&unlink_id)
+                            {
+                                *truncate = None;
+                                if result.is_err() {
+                                    *failed_truncate_bytes =
+                                        failed_truncate_bytes.saturating_add(reclaim.bytes);
+                                }
+                            }
+                        }
+                        PairedUnlink::Succeeded => {}
+                    },
+                    ReclaimKind::Unlink {
+                        truncate,
+                        failed_truncate_bytes,
+                    } => {
+                        if result.is_ok() {
+                            if let Some(truncate_id) = truncate
+                                && let Some(pending) = self.maintenance.get_mut(&truncate_id)
+                            {
+                                if let ReclaimKind::Truncate { unlink, .. } = &mut pending.kind {
+                                    *unlink = PairedUnlink::Succeeded;
+                                }
+                                pending.bytes = 0;
+                            }
+                        } else {
+                            // Unlink failed: the surviving file still occupies its shortened
+                            // length plus any row bytes from an already-failed truncate.
+                            self.used = self
+                                .used
+                                .saturating_add(reclaim.bytes)
+                                .saturating_add(failed_truncate_bytes);
+                            if let Some(truncate_id) = truncate
+                                && let Some(Reclaim {
+                                    kind: ReclaimKind::Truncate { unlink, .. },
+                                    ..
+                                }) = self.maintenance.get_mut(&truncate_id)
+                            {
+                                *unlink = PairedUnlink::Failed;
+                            }
+                        }
+                    }
                 }
-                // The file keeps the bytes, so they stay charged against the
-                // limit until the next startup scan reconciles the directory.
-                // Only an accepted compaction makes the row unmatchable. An
-                // unlinked record is already out of the index.
-                if let Some(node) = key.and_then(|key| self.index.node_mut(&key))
-                    && node.location.bytes == node.location.header.row_segment
-                {
-                    node.location.bytes += bytes;
-                }
-                self.used = self.used.saturating_add(bytes);
                 self.sync_budget();
             }
         }
@@ -3267,6 +4332,7 @@ impl DiskStore {
         id: JobId,
         result: Result<u64>,
         header: Option<Header>,
+        shard_packed: Option<crate::shared::packed::ShardPacked>,
         prior_readable: bool,
         events: &mut Vec<StoreEvent>,
     ) {
@@ -3277,7 +4343,13 @@ impl DiskStore {
             self.outbound_rate.observe(*bytes, job.started.elapsed());
         }
         let pressure = result.as_ref().err().is_some_and(Error::no_space);
-        let result = match self.finish_record(job.key, result.clone(), header, prior_readable) {
+        let result = match self.finish_record(
+            job.key,
+            result.clone(),
+            header,
+            shard_packed,
+            prior_readable,
+        ) {
             Ok(()) => result,
             Err(error) => Err(error),
         };
@@ -3296,6 +4368,45 @@ impl DiskStore {
             }
         });
     }
+
+    #[cfg(any(debug_assertions, test))]
+    fn assert_disk_accounting(&self) {
+        let mut committed_records = 0usize;
+        let mut committed_bytes = 0u64;
+        let mut reserved_records = 0usize;
+        let mut reserved_bytes = 0u64;
+        for node in self.index.nodes() {
+            if node.ready {
+                committed_records += 1;
+                committed_bytes += node.location.bytes;
+            } else if !node.location.failed && node.location.bytes > 0 {
+                reserved_records += 1;
+                reserved_bytes += node.location.bytes;
+            }
+        }
+        assert_eq!(self.committed_records, committed_records);
+        assert_eq!(self.committed_bytes, committed_bytes);
+        assert_eq!(self.reserved_records, reserved_records);
+        assert_eq!(self.reserved_bytes, reserved_bytes);
+        let mut expected_reclaims: HashMap<PrefixKey, usize> = HashMap::new();
+        for reclaim in self.maintenance.values() {
+            *expected_reclaims.entry(reclaim.key).or_insert(0) += 1;
+        }
+        assert_eq!(self.pending_reclaims, expected_reclaims);
+    }
+}
+
+fn observe_inbound_rate(
+    rate: &mut Rate,
+    logical_bytes: u64,
+    elapsed: Duration,
+    rode_preexisting: bool,
+) {
+    let should_observe = !rode_preexisting
+        || (!elapsed.is_zero() && (logical_bytes as f64 / elapsed.as_secs_f64()) < rate.get());
+    if should_observe {
+        rate.observe(logical_bytes, elapsed);
+    }
 }
 
 impl HostStore for DiskStore {
@@ -3313,51 +4424,15 @@ impl HostStore for DiskStore {
     }
 
     fn store(&mut self, checkpoint: &PublishedCheckpoint) -> Result<StoreOutcome> {
-        let row = self.needs_row(checkpoint);
-        if let Some(outcome) = self.store_status_with_row(checkpoint, row)? {
-            self.stats.store_skipped += 1;
-            if outcome == StoreOutcome::Present {
-                self.index.touch_ancestors(&checkpoint.key);
-            }
-            self.stats.dropped[4] += u64::from(outcome == StoreOutcome::Oversize);
-            return Ok(outcome);
-        }
-        let (parent, tail) = self.plan_record(checkpoint);
-        let Some((header, temporary, path)) = self.reserve_capture(
-            checkpoint.key,
-            parent,
-            checkpoint.bucket,
-            tail.len(),
-            row,
-            true,
-            checkpoint.capture_role,
-        )?
-        else {
-            self.stats.store_skipped += 1;
-            return Ok(StoreOutcome::Retry(StoreReason::Budget));
-        };
-        let id = self.next_job();
-        let detect = self.announce.is_none() && self.geometry.len() > 1;
-        self.index.set_published_ancestors(&checkpoint.key, parent, &checkpoint.ancestors);
-        let write = if row {
-            self.transport
-                .store(id, header, temporary, path, checkpoint, detect)
-        } else {
-            self.transport.store_empty(id, header, temporary, path)
-        };
-        if let Err(error) = write {
-            self.commit_record(checkpoint.key, Err(error.clone()), None)?;
-            return Err(error);
-        }
-        self.outbound.insert(
-            id,
-            Outbound {
-                checkpoint: checkpoint.id,
-                key: checkpoint.key,
-                started: Instant::now(),
-            },
-        );
-        Ok(StoreOutcome::Queued)
+        self.store_excluding(checkpoint, None, None)
+    }
+
+    fn can_fetch(&self, _hit: &HostHit) -> bool {
+        self.inbound.len() < RECORDS_IN_FLIGHT
+    }
+
+    fn inbound_in_flight(&self) -> usize {
+        self.inbound.len()
     }
 
     fn fetch(&mut self, hit: HostHit, ticket: InboundTicket) -> Result<()> {
@@ -3389,21 +4464,41 @@ impl HostStore for DiskStore {
                 return Err(error);
             }
         }
+        let read_nodes: Vec<PrefixKey> = chain
+            .nodes
+            .iter()
+            .zip(&plan)
+            .filter(|(_, segment)| segment.pages > 0 || segment.row)
+            .map(|(&key, _)| key)
+            .collect();
+        let rode_preexisting = self
+            .inbound
+            .values()
+            .any(|active| active.read_nodes.iter().any(|node| read_nodes.contains(node)));
         let id = self.next_job();
+        let started = Instant::now();
         if let Err(error) = self.transport.fetch(id, plan, &ticket) {
             for key in &chain.nodes {
                 let _ = self.index.unpin(key);
             }
             return Err(error);
         }
-        self.inbound_rate.started();
+        let has_pages = pages > 0;
+        if has_pages && !rode_preexisting {
+            self.inbound_rate.started();
+            self.active_inbound_rate.started();
+        }
         self.inbound.insert(
             id,
             Inbound {
                 key: hit.key,
                 nodes: chain.nodes,
+                read_nodes,
+                logical_bytes: self.layout.record_bytes(chain.pages as u64),
                 tokens: chain.consumed_tokens.saturating_sub(chain.resident_tokens),
-                started: Instant::now(),
+                started,
+                has_pages,
+                rode_preexisting,
             },
         );
         Ok(())
@@ -3426,6 +4521,8 @@ impl HostStore for DiskStore {
     }
 
     fn stats(&self) -> StoreStats {
+        #[cfg(any(debug_assertions, test))]
+        self.assert_disk_accounting();
         let pool = self.transport.staged().and_then(Staged::pool);
         let decode = self
             .transport
@@ -3439,12 +4536,14 @@ impl HostStore for DiskStore {
             intake_slots: pool.map_or(0, |pool| pool.intake_slots()),
             outbound_in_flight: self.outbound.len(),
             inbound_in_flight: self.inbound.len(),
-            disk_records: self.index.len(),
-            disk_bytes: self.used,
-            progress: self.stats.progress
-                + self.budget.as_ref().map_or(0, |budget| budget.progress()),
+            disk_records: self.committed_records,
+            disk_bytes: self.committed_bytes,
+            disk_reserved_records: self.reserved_records,
+            disk_reserved_bytes: self.reserved_bytes,
+            progress: self.progress(),
             outbound_rate: self.outbound_rate.get(),
             inbound_rate: self.inbound_rate.get(),
+            active_inbound_rate: self.active_inbound_rate.get(),
             ..self.stats
         }
     }
@@ -3482,8 +4581,24 @@ impl crate::store::TierStore for DiskStore {
         self.stats.progress += u64::from(self.spill != enabled);
         self.spill = enabled;
     }
+    fn set_pool_spill_policy(&mut self, policy: Option<crate::store::PoolSpillPolicy>) {
+        if self.pool_spill_policy != policy {
+            self.pool_spill_policy = policy;
+            self.stats.progress += 1;
+        }
+    }
+    fn spill_eligible_pool(&self, key: PrefixKey) -> bool {
+        self.index
+            .node(&key)
+            .is_none_or(|node| self.spill_eligible_pool_node(node))
+    }
     fn take_retiring(&mut self) -> Vec<Retiring> {
         std::mem::take(&mut self.retiring)
+    }
+    fn record_is_packed(&self, key: PrefixKey) -> bool {
+        self.index
+            .node(&key)
+            .is_some_and(|node| node.location.is_packed())
     }
     fn retirement_predecessor(&self, key: PrefixKey, candidates: bool) -> Option<Retiring> {
         let node = self.index.node(&key)?;
@@ -3514,7 +4629,7 @@ impl crate::store::TierStore for DiskStore {
                 ),
         })
     }
-    fn retired(&mut self, key: PrefixKey, tier: PoolTier, how: Retirement) {
+    fn retired(&mut self, key: PrefixKey, tier: PoolTier, how: Retirement, _: &[Retiring]) {
         if tier == PoolTier::Nvme {
             let _ = DiskStore::retired(self, &key, how);
         }
@@ -3536,20 +4651,20 @@ mod tests {
         time::UNIX_EPOCH,
     };
 
-    const IDENTITY: [u8; 32] = [0x5a; 32];
-    const FINGERPRINT: [u8; 16] = [0xa5; 16];
-    const PAGE_TOKENS: u64 = 64;
+    pub(super) const IDENTITY: [u8; 32] = [0x5a; 32];
+    pub(super) const FINGERPRINT: [u8; 16] = [0xa5; 16];
+    pub(super) const PAGE_TOKENS: u64 = 64;
     /// Page record bytes of the test geometry: two 8 KiB planes.
-    const PAGE_RECORD: u64 = 16384;
+    pub(super) const PAGE_RECORD: u64 = 16384;
     /// Row record bytes of the test geometry: one 4 KiB row.
-    const ROW_RECORD: u64 = 4096;
+    pub(super) const ROW_RECORD: u64 = 4096;
     const CREATED: Duration = Duration::from_secs(1_700_000_000);
 
-    fn geometry() -> Vec<CacheGeometry> {
+    pub(super) fn geometry() -> Vec<CacheGeometry> {
         vec![rank(PAGE_TOKENS, &[("k", 8192), ("v", 8192)], 4096)]
     }
 
-    fn history(tokens: u64) -> PrefixHistory {
+    pub(super) fn history(tokens: u64) -> PrefixHistory {
         let mut history = PrefixHistory::new(IDENTITY);
         let tokens: Vec<u32> = (0..tokens as u32)
             .map(|t| t.wrapping_mul(2654435761))
@@ -3558,7 +4673,7 @@ mod tests {
         history
     }
 
-    fn header(
+    pub(super) fn header(
         geometry: &[CacheGeometry],
         history: &PrefixHistory,
         consumed: u64,
@@ -3587,7 +4702,7 @@ mod tests {
         header(geometry, history, consumed, parent).with_capture_role(crate::CaptureRole::Endpoint)
     }
 
-    fn scanned(directory: &Path, header: Header, age: u64, row: bool) -> Scanned {
+    pub(super) fn scanned(directory: &Path, header: Header, age: u64, row: bool) -> Scanned {
         let bytes = if row {
             header.length_with_row()
         } else {
@@ -3602,7 +4717,7 @@ mod tests {
         }
     }
 
-    fn pages(range: std::ops::Range<u32>) -> Vec<PageId> {
+    pub(super) fn pages(range: std::ops::Range<u32>) -> Vec<PageId> {
         range.map(PageId).collect()
     }
 
@@ -3642,6 +4757,8 @@ mod tests {
         events: Vec<TransportEvent>,
         closed: bool,
         fail_truncate: bool,
+        fail_next_unlink: bool,
+        receive_profiles: Vec<[u8; 32]>,
     }
 
     /// A transport that records what the store asks of it and replies with
@@ -3709,12 +4826,21 @@ mod tests {
 
         fn unlink(&mut self, id: JobId, path: PathBuf) -> Result<()> {
             self.0.borrow_mut().calls.push(Call::Unlink { id, path });
+            let mut log = self.0.borrow_mut();
+            if log.fail_next_unlink {
+                log.fail_next_unlink = false;
+                return Err(invalid("unlink submission failed"));
+            }
             Ok(())
         }
 
         fn poll(&mut self, events: &mut Vec<TransportEvent>) -> Result<()> {
             events.append(&mut self.0.borrow_mut().events);
             Ok(())
+        }
+
+        fn codec_receive_profiles(&self) -> Vec<[u8; 32]> {
+            self.0.borrow().receive_profiles.clone()
         }
 
         fn close(&mut self) -> Result<()> {
@@ -3732,7 +4858,18 @@ mod tests {
     }
 
     fn store_with(scanned: Vec<Scanned>, limit: u64) -> (DiskStore, Rc<RefCell<Log>>) {
-        let log = Rc::new(RefCell::new(Log::default()));
+        store_with_profiles(scanned, limit, Vec::new())
+    }
+
+    fn store_with_profiles(
+        scanned: Vec<Scanned>,
+        limit: u64,
+        receive_profiles: Vec<[u8; 32]>,
+    ) -> (DiskStore, Rc<RefCell<Log>>) {
+        let log = Rc::new(RefCell::new(Log {
+            receive_profiles,
+            ..Log::default()
+        }));
         let store = DiskStore::new(
             crate::testing::directory_lock(&directory()).unwrap(),
             IDENTITY,
@@ -4170,6 +5307,7 @@ mod tests {
         log.borrow_mut().events.push(TransportEvent::Fetched {
             id: JobId(1),
             result: Ok(hit.bytes),
+            excluded_wait: Duration::ZERO,
         });
         let mut events = Vec::new();
         store.poll(&mut events).unwrap();
@@ -4226,6 +5364,15 @@ mod tests {
         store.index.pin(&parent.key).unwrap();
         store.poll(&mut Vec::new()).unwrap();
         store.expire(child.key).unwrap();
+        let unlink_id = *store.maintenance.keys().next().unwrap();
+        complete(
+            &log,
+            TransportEvent::Unlinked {
+                id: unlink_id,
+                result: Ok(()),
+            },
+            &mut store,
+        );
         store
             .reserve_capture(
                 child.key,
@@ -5119,6 +6266,7 @@ mod tests {
             TransportEvent::Fetched {
                 id: JobId(1),
                 result: Err(invalid("copy cancelled")),
+                excluded_wait: Duration::ZERO,
             },
             &mut store,
         );
@@ -5156,6 +6304,7 @@ mod tests {
         log.borrow_mut().events.push(TransportEvent::Fetched {
             id: JobId(1),
             result: Err(invalid("page checksum mismatch").with_record_read()),
+            excluded_wait: Duration::ZERO,
         });
         let mut events = Vec::new();
         store.poll(&mut events).unwrap();
@@ -5170,6 +6319,46 @@ mod tests {
         // dropped.
         assert_eq!(store.lookup(&full, 0, u64::MAX).unwrap().key, root.key);
         assert!(store.lookup(&full, 700, u64::MAX).is_none());
+    }
+
+    #[test]
+    fn can_fetch_tracks_records_in_flight_limit() {
+        let geometry = geometry();
+        let directory = directory();
+        let full = history(1000);
+        let root = header(&geometry, &full, 700, None);
+        let record = scanned(&directory, root.clone(), 0, true);
+        let bytes = record.bytes;
+        let (mut store, log) = store_with(vec![record], 2 * bytes);
+        let hit = store.lookup(&full, 0, u64::MAX).unwrap();
+        let ticket = InboundTicket {
+            key: hit.key,
+            pages: (100..100 + hit.pages as u32).map(PageId).collect(),
+            slot: StateSlotId(1),
+        };
+
+        for idx in 0..RECORDS_IN_FLIGHT {
+            assert!(store.can_fetch(&hit), "slot {idx} should be available");
+            store.fetch(hit.clone(), ticket.clone()).unwrap();
+        }
+        assert_eq!(store.stats().inbound_in_flight, RECORDS_IN_FLIGHT);
+        assert!(!store.can_fetch(&hit));
+        assert!(store.fetch(hit.clone(), ticket.clone()).is_err());
+
+        let events = complete(
+            &log,
+            TransportEvent::Fetched {
+                id: JobId(1),
+                result: Ok(hit.bytes),
+                excluded_wait: Duration::ZERO,
+            },
+            &mut store,
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(store.stats().inbound_in_flight, RECORDS_IN_FLIGHT - 1);
+        assert!(store.can_fetch(&hit));
+        store.fetch(hit, ticket).unwrap();
+        assert_eq!(store.stats().inbound_in_flight, RECORDS_IN_FLIGHT);
     }
 
     #[test]
@@ -5293,6 +6482,7 @@ mod tests {
             TransportEvent::Fetched {
                 id: JobId(1),
                 result: Ok(bytes),
+                excluded_wait: Duration::ZERO,
             },
             &mut store,
         );
@@ -5317,6 +6507,7 @@ mod tests {
             TransportEvent::Fetched {
                 id: JobId(2),
                 result: Err("checksum".into()),
+                excluded_wait: Duration::ZERO,
             },
             &mut store,
         );
@@ -5722,10 +6913,17 @@ mod tests {
         );
         let stats = store.stats();
         assert_eq!(
-            (stats.disk_records, stats.disk_bytes),
             (
-                2,
-                root.length_with_row() + reserved.length_with_row() + child.row_segment
+                stats.disk_records,
+                stats.disk_bytes,
+                stats.disk_reserved_records,
+                stats.disk_reserved_bytes,
+            ),
+            (
+                1,
+                root.length_with_row(),
+                1,
+                reserved.length_with_row(),
             )
         );
         assert!(store.maintenance.is_empty());
@@ -5847,7 +7045,7 @@ mod tests {
 
     #[test]
     fn windows_split_segments_at_the_window_size_and_carry_the_row_last() {
-        let plans = plan_windows([(5u32, 3usize, false), (0, 0, false), (2, 130, true)]);
+        let plans = plan_windows([(5u32, 3usize, false), (0, 0, false), (2, 130, true)], false);
         let summary: Vec<_> = plans
             .iter()
             .map(|plan| {
@@ -5870,14 +7068,14 @@ mod tests {
                 (2, 3, 130, 2, 131, true),
             ]
         );
-        let row_only = plan_windows([(0, 0, true)]);
+        let row_only = plan_windows([(0, 0, true)], false);
         assert_eq!(row_only.len(), 1);
         assert_eq!((row_only[0].count, row_only[0].row), (0, true));
-        let exact = plan_windows([(0, 64, true)]);
+        let exact = plan_windows([(0, 64, true)], false);
         assert_eq!(exact.len(), 1);
         assert_eq!((exact[0].count, exact[0].row), (64, true));
-        assert!(plan_windows([]).is_empty());
-        assert!(plan_windows([(0, 0, false)]).is_empty());
+        assert!(plan_windows([], false).is_empty());
+        assert!(plan_windows([(0, 0, false)], false).is_empty());
     }
 
     fn stopped_transfers() -> SharedCopier {
@@ -5931,15 +7129,17 @@ mod tests {
         events
     }
 
-    /// Nothing in flight, no disk job owned, and no disk reply awaited.
-    fn settled(staged: &Staged) -> bool {
+    /// Nothing in flight, no disk job owned, no shared segment or window held,
+    /// and no disk reply awaited.
+    pub(super) fn settled(staged: &Staged) -> bool {
         staged.in_flight() == (0, 0)
             && staged.owners.is_empty()
             && staged.resources.disk_outstanding == 0
             && staged.maintenance.is_empty()
+            && staged.device.settled()
     }
 
-    fn corrupt(path: &Path, offset: u64) {
+    pub(super) fn corrupt(path: &Path, offset: u64) {
         let mut file = fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -6335,7 +7535,7 @@ mod tests {
             )
             .unwrap();
         match &transport_events(&mut staged, 1)[..] {
-            [TransportEvent::Fetched { id, result }] => {
+            [TransportEvent::Fetched { id, result, .. }] => {
                 assert_eq!(*id, JobId(2));
                 assert_eq!(
                     *result.as_ref().unwrap(),
@@ -6362,7 +7562,7 @@ mod tests {
             )
             .unwrap();
         match &transport_events(&mut staged, 1)[..] {
-            [TransportEvent::Fetched { id, result }] => {
+            [TransportEvent::Fetched { id, result, .. }] => {
                 assert_eq!(*id, JobId(3));
                 assert_eq!(*result.as_ref().unwrap(), 2 * layout.page_record_bytes);
             }
@@ -6385,7 +7585,7 @@ mod tests {
             )
             .unwrap();
         match &transport_events(&mut staged, 1)[..] {
-            [TransportEvent::Fetched { id, result }] => {
+            [TransportEvent::Fetched { id, result, .. }] => {
                 assert_eq!(*id, JobId(4));
                 assert!(result.as_ref().unwrap_err().is_record_read());
             }
@@ -6407,7 +7607,7 @@ mod tests {
             )
             .unwrap();
         match &transport_events(&mut staged, 1)[..] {
-            [TransportEvent::Fetched { id, result }] => {
+            [TransportEvent::Fetched { id, result, .. }] => {
                 assert_eq!(*id, JobId(5));
                 assert!(result.as_ref().unwrap_err().is_record_read());
                 assert!(
@@ -6446,7 +7646,7 @@ mod tests {
             )
             .unwrap();
         match &transport_events(&mut staged, 1)[..] {
-            [TransportEvent::Fetched { id, result }] => {
+            [TransportEvent::Fetched { id, result, .. }] => {
                 assert_eq!(*id, JobId(7));
                 assert!(result.is_err());
             }
@@ -6612,7 +7812,7 @@ mod tests {
             .unwrap();
         assert_eq!(free(&staged), count - 4);
         match &transport_events(&mut staged, 1)[..] {
-            [TransportEvent::Fetched { id, result }] => {
+            [TransportEvent::Fetched { id, result, .. }] => {
                 assert_eq!(*id, JobId(3));
                 assert!(!result.as_ref().unwrap_err().is_record_read());
                 assert!(
@@ -6634,7 +7834,7 @@ mod tests {
         other.header = device.clone();
         staged.fetch(JobId(4), vec![other], &ticket).unwrap();
         match &transport_events(&mut staged, 1)[..] {
-            [TransportEvent::Fetched { id, result }] => {
+            [TransportEvent::Fetched { id, result, .. }] => {
                 assert_eq!(*id, JobId(4));
                 assert!(
                     result
@@ -6723,6 +7923,56 @@ mod tests {
         );
         staged.close().unwrap();
         fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn staged_close_waits_for_remaining_disk_jobs_even_with_queued_events() {
+        let dir = std::env::temp_dir().join(format!(
+            "flare-staged-close-queued-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let geometry = geometry();
+        let transfers = StoppedCopier::shared(&geometry).unwrap();
+        let (gate, ready, release) = crate::disk::IoGate::new();
+        let disk = DiskThread::start_with_faults(
+            "staged-close-queued",
+            crate::disk::Faults {
+                io_gate: Some(gate),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut staged = Staged::new(None, transfers, disk);
+        // First job (Unlink) finishes immediately without hitting IoGate, queuing an event.
+        staged.unlink(JobId(1), dir.join("missing.ckpt")).unwrap();
+        let wait_first = Instant::now();
+        while staged.events.is_empty() {
+            assert!(wait_first.elapsed() < Duration::from_secs(5));
+            staged.step();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!staged.events.is_empty());
+        // Second job (Truncate) blocks on IoGate while `self.events` is non-empty.
+        let target = dir.join("second.ckpt");
+        fs::write(&target, b"0123456789").unwrap();
+        staged.truncate(JobId(2), target.clone(), 4).unwrap();
+        staged.step();
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(20));
+            release.send(()).unwrap();
+        });
+        // `wait_disk_reply_inner(..., false)` must actually block rather than spinning on queued events.
+        let before = Instant::now();
+        assert!(staged.wait_disk_reply_inner(Duration::from_secs(5), false));
+        assert!(before.elapsed() >= Duration::from_millis(10));
+        assert!(before.elapsed() < Duration::from_secs(2));
+        releaser.join().unwrap();
+        staged.close().unwrap();
+        assert_eq!(fs::metadata(&target).unwrap().len(), 4);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -6832,7 +8082,7 @@ mod tests {
 
     /// Write the record file of `header` with known pages, their checksums and a
     /// row; returns the pages and the row.
-    fn write_record(directory: &Path, header: &mut Header, seed: u8) -> (Vec<Vec<u8>>, Vec<u8>) {
+    pub(super) fn write_record(directory: &Path, header: &mut Header, seed: u8) -> (Vec<Vec<u8>>, Vec<u8>) {
         let tail = header.tail_pages as usize;
         let pages: Vec<Vec<u8>> = (0..tail)
             .map(|p| {
@@ -6987,14 +8237,26 @@ mod tests {
         assert!(store.take_retiring().is_empty());
 
         // A failed move keeps the file, which is offered again.
-        crate::store::TierStore::retired(&mut store, cold.key, PoolTier::Nvme, Retirement::Failed);
+        crate::store::TierStore::retired(
+            &mut store,
+            cold.key,
+            PoolTier::Nvme,
+            Retirement::Failed,
+            &[],
+        );
         assert!(unlinked(&log).is_empty());
         assert!(!store.index.node(&cold.key).unwrap().pinned());
         assert!(!store.make_room(PAGE_RECORD).unwrap());
         assert_eq!(store.take_retiring()[0].key, cold.key);
 
         // Once moved, the file is unlinked and its bytes are free.
-        crate::store::TierStore::retired(&mut store, cold.key, PoolTier::Nvme, Retirement::Moved);
+        crate::store::TierStore::retired(
+            &mut store,
+            cold.key,
+            PoolTier::Nvme,
+            Retirement::Moved,
+            &[],
+        );
         assert_eq!(unlinked(&log).len(), 1);
         assert!(!store.index.contains(&cold.key));
         assert_eq!(store.take_evicted(), [cold.key]);
@@ -7074,7 +8336,13 @@ mod tests {
         assert_eq!(store.take_retiring().remove(0).key, leaf.key);
         let pin = store.pin_export(PoolTier::Nvme, leaf.key, 0, true).unwrap();
 
-        crate::store::TierStore::retired(&mut store, leaf.key, PoolTier::Nvme, Retirement::Moved);
+        crate::store::TierStore::retired(
+            &mut store,
+            leaf.key,
+            PoolTier::Nvme,
+            Retirement::Moved,
+            &[],
+        );
         assert!(unlinked(&log).is_empty(), "a pin still reads the file");
         drop(pin);
         store.flush_announcements();
@@ -7187,8 +8455,7 @@ mod tests {
                             StateSlotId(1),
                         );
                         assert_eq!(store.store(&checkpoint).unwrap(), StoreOutcome::Queued);
-                        let deadline = Instant::now() + Duration::from_secs(10);
-                        poll_until(&mut *store, deadline, |e| {
+                        poll_until(&mut *store, Instant::now() + Duration::from_secs(15), |e| {
                             matches!(e, StoreEvent::Stored { result: Ok(_), .. })
                         });
                         store.close().unwrap();
@@ -7269,9 +8536,11 @@ mod tests {
                                 },
                             )
                             .unwrap();
-                        poll_until(&mut recovered, deadline, |e| {
-                            matches!(e, StoreEvent::Fetched { result: Ok(_), .. })
-                        });
+                        poll_until(
+                            &mut recovered,
+                            Instant::now() + Duration::from_secs(15),
+                            |e| matches!(e, StoreEvent::Fetched { result: Ok(_), .. }),
+                        );
                         for (index, bytes) in page_data.iter().skip(2).enumerate() {
                             assert_eq!(
                                 &restored.pages.lock().unwrap()[&(1000 + index as u32)],
@@ -7332,9 +8601,11 @@ mod tests {
                                     },
                                 )
                                 .unwrap();
-                            poll_until(&mut promoted, deadline, |e| {
-                                matches!(e, StoreEvent::Fetched { result: Ok(_), .. })
-                            });
+                            poll_until(
+                                &mut promoted,
+                                Instant::now() + Duration::from_secs(15),
+                                |e| matches!(e, StoreEvent::Fetched { result: Ok(_), .. }),
+                            );
                             for (i, bytes) in page_data.iter().enumerate() {
                                 assert_eq!(&gpu.pages.lock().unwrap()[&(3000 + i as u32)], bytes);
                             }
@@ -7344,8 +8615,10 @@ mod tests {
                                 u64::from(mode == 0 || same_row)
                             );
                             promoted.close().unwrap();
+                            drop(promoted);
                         } else {
                             recovered.close().unwrap();
+                            drop(recovered);
                         }
                         fs::remove_dir_all(directory).unwrap();
                     }
@@ -8009,5 +9282,1868 @@ mod tests {
         assert!(is_packed_content_error(&stored_bad));
         assert!(is_packed_content_error(&orig_bad));
         assert!(is_packed_content_error(&corrupt_pkt));
+    }
+
+    #[test]
+    fn staged_pump_all_prioritizes_inbound_ahead_of_outbound_and_maintenance() {
+        let Some(directory) = test_directory("disk-store", "pump-priority") else {
+            return;
+        };
+        let geometry = geometry();
+        let h_in = history(PAGE_TOKENS);
+        let in_header = header(&geometry, &h_in, PAGE_TOKENS, None);
+        let in_path = directory.join(record::file_name(&in_header.key));
+        let in_tmp = directory.join(record::temporary_name(&in_header.key));
+        let h_out = history(2 * PAGE_TOKENS);
+        let out_header = header(&geometry, &h_out, 2 * PAGE_TOKENS, None);
+        let out_path = directory.join(record::file_name(&out_header.key));
+        let out_tmp = directory.join(record::temporary_name(&out_header.key));
+        let stale_path = directory.join("stale.ckpt");
+        fs::write(&stale_path, vec![0u8; 4096]).unwrap();
+
+        let mut pool = host_pool();
+        let src_pages = page_slabs(&mut pool, in_header.tail_pages as usize, 10);
+        let src_row = row_slab(&mut pool, 20);
+        let out_pages = page_slabs(&mut pool, out_header.tail_pages as usize, 30);
+        let out_row = row_slab(&mut pool, 40);
+        let dst_pages = page_slabs(&mut pool, in_header.tail_pages as usize, 0);
+        let dst_row = row_slab(&mut pool, 0);
+
+        let mut staged = Staged::new(
+            None,
+            stopped_transfers(),
+            DiskThread::start("pump-priority").unwrap(),
+        );
+        staged
+            .write_from(
+                JobId(1),
+                in_header.clone(),
+                in_tmp,
+                in_path.clone(),
+                addresses(&pool, &src_pages),
+                Some(vec![pool.slot_address(src_row)]),
+                None,
+            )
+            .unwrap();
+        assert!(matches!(
+            &transport_events(&mut staged, 1)[..],
+            [TransportEvent::Stored {
+                id: JobId(1),
+                result: Ok(_),
+                ..
+            }]
+        ));
+        assert!(settled(&staged));
+
+        // Saturate the disk queue bookkeeping so queued jobs wait for `pump_all`.
+        staged.resources.disk_outstanding = disk::QUEUE_DEPTH;
+        staged.unlink(JobId(10), stale_path.clone()).unwrap();
+        staged
+            .write_from(
+                JobId(11),
+                out_header.clone(),
+                out_tmp,
+                out_path.clone(),
+                addresses(&pool, &out_pages),
+                Some(vec![pool.slot_address(out_row)]),
+                None,
+            )
+            .unwrap();
+        staged
+            .read_into(
+                JobId(12),
+                in_path.clone(),
+                in_header.clone(),
+                0,
+                addresses(&pool, &dst_pages),
+                Some(vec![pool.slot_address(dst_row)]),
+            )
+            .unwrap();
+        assert_eq!(staged.maintenance.len(), 1);
+        assert!(staged.outbound[&JobId(11)].file == TemporaryFile::Unsubmitted);
+        assert!(staged.host_inbound[&JobId(12)].segments[0].state == FileState::Unopened);
+
+        // First three freed slots go to inbound (Open, ReadPages, ReadRow).
+        let mut submitted = 0usize;
+        for expected_inbound in 1..=3 {
+            staged.resources.disk_outstanding = disk::QUEUE_DEPTH - 1;
+            staged.pump_all();
+            submitted += 1;
+            assert_eq!(staged.host_inbound[&JobId(12)].outstanding, expected_inbound);
+            assert!(staged.host_inbound[&JobId(12)].segments[0].state == FileState::Opened);
+            assert!(staged.outbound[&JobId(11)].file == TemporaryFile::Unsubmitted);
+            assert_eq!(staged.maintenance.len(), 1);
+        }
+
+        // Next three freed slots go to outbound (Create, WritePages, WriteRow) before maintenance.
+        for expected_outbound in 1..=3 {
+            staged.resources.disk_outstanding = disk::QUEUE_DEPTH - 1;
+            staged.pump_all();
+            submitted += 1;
+            assert_eq!(staged.outbound[&JobId(11)].outstanding, expected_outbound);
+            assert!(staged.outbound[&JobId(11)].file == TemporaryFile::Creating);
+            assert_eq!(staged.maintenance.len(), 1);
+        }
+
+        // Once inbound and outbound have no immediately submittable disk jobs, maintenance runs.
+        staged.resources.disk_outstanding = disk::QUEUE_DEPTH - 1;
+        staged.pump_all();
+        submitted += 1;
+        assert!(staged.maintenance.is_empty());
+
+        // Restore actual in-flight count and let all three jobs complete cleanly.
+        staged.resources.disk_outstanding = submitted;
+        let events = transport_events(&mut staged, 3);
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TransportEvent::Fetched {
+                id: JobId(12),
+                result: Ok(_),
+                ..
+            }
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TransportEvent::Stored {
+                id: JobId(11),
+                result: Ok(_),
+                ..
+            }
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            TransportEvent::Unlinked {
+                id: JobId(10),
+                result: Ok(())
+            }
+        )));
+        assert!(settled(&staged));
+        assert!(!stale_path.exists());
+        assert!(out_path.is_file());
+        staged.close().unwrap();
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn sustained_inbound_burst_still_drains_maintenance_and_reclaims_bytes() {
+        let Some(directory) = test_directory("disk-store", "burst-maintenance") else {
+            return;
+        };
+        let geometry = geometry();
+        let layout = Layout::new(&geometry).unwrap();
+        let intake = crate::offload::intake_slots(&layout, 8);
+        let pool = SlabPool::new(layout.page_record_bytes, intake + 64, intake).unwrap();
+        let (copier, gpu) = crate::testing::SimulatedGpu::shared_mapped(&geometry).unwrap();
+        let guard = crate::testing::directory_lock(&directory).unwrap();
+        let mut store = DiskStore::new(
+            guard,
+            IDENTITY,
+            FINGERPRINT,
+            1 << 30,
+            geometry.clone(),
+            Vec::new(),
+            Box::new(Staged::new(
+                Some(pool),
+                copier,
+                DiskThread::start("burst-maintenance").unwrap(),
+            )),
+        )
+        .unwrap();
+
+        const PAGES: u32 = 4;
+        let mut ids = Ids::new();
+        let mut histories = Vec::new();
+        let mut keys = Vec::new();
+        for index in 0..4u32 {
+            let mut h = PrefixHistory::new(IDENTITY);
+            h.append(
+                &vec![index + 1; PAGES as usize * PAGE_TOKENS as usize],
+                &[],
+            )
+            .unwrap();
+            let base = index * PAGES;
+            for page in 0..PAGES {
+                gpu.pages.lock().unwrap().insert(
+                    base + page,
+                    vec![(index * 17 + page + 3) as u8; layout.page_record_bytes as usize],
+                );
+            }
+            gpu.rows.lock().unwrap().insert(
+                index,
+                vec![(index * 29 + 7) as u8; layout.row_record_bytes as usize],
+            );
+            let ckpt = checkpoint(
+                &mut ids,
+                &h,
+                PAGES as u64 * PAGE_TOKENS,
+                None,
+                pages(base..base + PAGES),
+                PAGES as usize,
+                StateSlotId(index),
+            );
+            keys.push(ckpt.key);
+            histories.push(h);
+            assert_eq!(store.store(&ckpt).unwrap(), StoreOutcome::Queued);
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut stored_count = 0usize;
+        while stored_count < 4 {
+            let events = poll_until(&mut store, deadline, |e| {
+                matches!(e, StoreEvent::Stored { .. })
+            });
+            for event in events {
+                if let StoreEvent::Stored { result, .. } = event {
+                    result.unwrap();
+                    stored_count += 1;
+                }
+            }
+        }
+        let record_bytes = store.record(&keys[0]).unwrap().bytes;
+        let unlinked_paths = [
+            store.record(&keys[0]).unwrap().path.clone(),
+            store.record(&keys[1]).unwrap().path.clone(),
+        ];
+        let close_unlink_path = store.record(&keys[3]).unwrap().path.clone();
+        let limit = 4 * record_bytes;
+        let budget = super::super::input::DiskBudget::new(limit, limit);
+        store.set_limit(limit);
+        store.share_budget(budget.clone());
+        assert_eq!(store.free_retention_bytes(), 0);
+        assert!(!budget.reserve_checkpoint(1));
+
+        // Hold the disk queue full while queueing two unlinks and continuous inbound fetches
+        // so every `pump_all` pass sees ready inbound work competing for one freed slot.
+        store.transport.staged_mut().unwrap().resources.disk_outstanding = disk::QUEUE_DEPTH;
+        for &victim in &keys[..2] {
+            for node in store.index.remove(&victim, |_| false).unwrap() {
+                store.unlink(node).unwrap();
+            }
+        }
+        assert_eq!(store.pending_bytes(), 2 * record_bytes);
+        assert_eq!(store.free_retention_bytes(), 2 * record_bytes);
+        // Pending unlinks stay charged against the shared retention budget until completion.
+        assert!(!store.make_room(1).unwrap());
+        assert!(!budget.reserve_checkpoint(1));
+        assert_eq!(store.transport.staged().unwrap().maintenance.len(), 2);
+
+        let mut submitted = 0usize;
+        let mut next_ticket_page = 100u32;
+        let mut next_slot = 10u32;
+        let enqueue_burst_fetches =
+            |store: &mut DiskStore, next_page: &mut u32, next_slot: &mut u32| {
+                while store.stats().inbound_in_flight < 4 {
+                    let target = if store.stats().inbound_in_flight % 2 == 0 {
+                        2
+                    } else {
+                        3
+                    };
+                    if store.inbound.values().any(|inb| inb.key == keys[target]) {
+                        break;
+                    }
+                    let hit = store.lookup(&histories[target], 0, u64::MAX).unwrap();
+                    let p = *next_page;
+                    *next_page += PAGES;
+                    let s = *next_slot;
+                    *next_slot += 1;
+                    store
+                        .fetch(
+                            hit,
+                            InboundTicket {
+                                key: keys[target],
+                                pages: pages(p..p + PAGES),
+                                slot: StateSlotId(s),
+                            },
+                        )
+                        .unwrap();
+                }
+            };
+        enqueue_burst_fetches(&mut store, &mut next_ticket_page, &mut next_slot);
+
+        // Add host-buffer reads so inbound has more than `2 * MAINTENANCE_DEFER_LIMIT`
+        // ready disk submissions waiting in `staged.host_inbound`.
+        let mut host = host_pool();
+        let keep_header = store.record(&keys[2]).unwrap().header.clone();
+        let keep_path = store.record(&keys[2]).unwrap().path.clone();
+        for extra in 0..8u64 {
+            let dst_pages = page_slabs(&mut host, PAGES as usize, 0);
+            let dst_row = row_slab(&mut host, 0);
+            store
+                .transport
+                .staged_mut()
+                .unwrap()
+                .read_into(
+                    JobId(500 + extra),
+                    keep_path.clone(),
+                    keep_header.clone(),
+                    0,
+                    addresses(&host, &dst_pages),
+                    Some(vec![host.slot_address(dst_row)]),
+                )
+                .unwrap();
+        }
+
+        for pass in 1..=(MAINTENANCE_DEFER_LIMIT + 1) {
+            let staged = store.transport.staged_mut().unwrap();
+            staged.resources.disk_outstanding = disk::QUEUE_DEPTH - 1;
+            staged.pump_all();
+            submitted += 1;
+            if pass <= MAINTENANCE_DEFER_LIMIT {
+                assert_eq!(staged.maintenance.len(), 2, "early drain on pass {pass}");
+            } else {
+                assert_eq!(staged.maintenance.len(), 1);
+            }
+        }
+        for pass in 1..=(MAINTENANCE_DEFER_LIMIT + 1) {
+            let staged = store.transport.staged_mut().unwrap();
+            staged.resources.disk_outstanding = disk::QUEUE_DEPTH - 1;
+            staged.pump_all();
+            submitted += 1;
+            if pass <= MAINTENANCE_DEFER_LIMIT {
+                assert_eq!(staged.maintenance.len(), 1, "early drain on pass {pass}");
+            } else {
+                assert!(staged.maintenance.is_empty());
+            }
+        }
+
+        // Release real outstanding accounting and keep restores active while completions reclaim budget.
+        store.transport.staged_mut().unwrap().resources.disk_outstanding = submitted;
+        while store.pending_bytes() > 0 || store.stats().inbound_in_flight > 0 {
+            assert!(Instant::now() < deadline, "burst maintenance reclamation stalled");
+            let mut events = Vec::new();
+            store.poll(&mut events).unwrap();
+            if store.pending_bytes() > 0 {
+                enqueue_burst_fetches(&mut store, &mut next_ticket_page, &mut next_slot);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        while !settled(store.transport.staged().unwrap()) {
+            assert!(Instant::now() < deadline, "staged host reads stalled");
+            let mut ignored = Vec::new();
+            store.transport.poll(&mut ignored).unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        assert_eq!(store.pending_bytes(), 0);
+        assert_eq!(store.free_retention_bytes(), 2 * record_bytes);
+        assert!(store.make_room(2 * record_bytes).unwrap());
+        assert!(budget.reserve_checkpoint(record_bytes));
+        for path in &unlinked_paths {
+            assert!(!path.exists(), "{} still exists after unlink", path.display());
+        }
+
+        // Verify `store.close()` drains queued maintenance alongside an active restore.
+        let hit = store.lookup(&histories[2], 0, u64::MAX).unwrap();
+        store
+            .fetch(
+                hit,
+                InboundTicket {
+                    key: keys[2],
+                    pages: pages(next_ticket_page..next_ticket_page + PAGES),
+                    slot: StateSlotId(next_slot),
+                },
+            )
+            .unwrap();
+        for node in store.index.remove(&keys[3], |_| false).unwrap() {
+            store.unlink(node).unwrap();
+        }
+        assert_eq!(store.transport.staged().unwrap().maintenance.len(), 1);
+        store.close().unwrap();
+        assert!(!close_unlink_path.exists());
+        drop(store);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn integrated_two_window_intake_serializes_concurrent_unique_prefix_restores() {
+        let Some(directory) = test_directory("disk-store", "two-window-burst") else {
+            return;
+        };
+        let geometry = geometry();
+        let layout = Layout::new(&geometry).unwrap();
+        let bounded_slots = crate::offload::intake_slots(&layout, 1);
+        let pool = SlabPool::new(layout.page_record_bytes, bounded_slots, bounded_slots).unwrap();
+        let (copier, gpu) = crate::testing::SimulatedGpu::shared_mapped(&geometry).unwrap();
+        let guard = crate::testing::directory_lock(&directory).unwrap();
+        let mut store = DiskStore::new(
+            guard,
+            IDENTITY,
+            FINGERPRINT,
+            1 << 30,
+            geometry,
+            Vec::new(),
+            Box::new(Staged::new(
+                Some(pool),
+                copier,
+                DiskThread::start("two-window-burst").unwrap(),
+            )),
+        )
+        .unwrap();
+
+        // Each prefix spans two windows (`WINDOW_PAGES + 8`), so four concurrent restores
+        // require eight windows and serialize through `intake_slots(&layout, 1)`.
+        const PREFIXES: usize = 4;
+        const PAGES: usize = WINDOW_PAGES + 8;
+        let page_fill = |prefix: usize, page: u32| ((prefix as u32 * 31 + page * 7 + 5) % 251) as u8;
+        let row_fill = |prefix: usize| (prefix as u8).wrapping_mul(37).wrapping_add(9);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut ids = Ids::new();
+        let mut entries = Vec::with_capacity(PREFIXES);
+
+        for prefix in 0..PREFIXES {
+            let mut h = PrefixHistory::new(IDENTITY);
+            h.append(&vec![(prefix + 11) as u32; PAGES * PAGE_TOKENS as usize], &[])
+                .unwrap();
+            let base = (prefix * PAGES) as u32;
+            for page in 0..PAGES as u32 {
+                gpu.pages.lock().unwrap().insert(
+                    base + page,
+                    vec![page_fill(prefix, page); layout.page_record_bytes as usize],
+                );
+            }
+            gpu.rows.lock().unwrap().insert(
+                prefix as u32,
+                vec![row_fill(prefix); layout.row_record_bytes as usize],
+            );
+            let ckpt = checkpoint(
+                &mut ids,
+                &h,
+                PAGES as u64 * PAGE_TOKENS,
+                None,
+                pages(base..base + PAGES as u32),
+                PAGES,
+                StateSlotId(prefix as u32),
+            );
+            assert_eq!(store.store(&ckpt).unwrap(), StoreOutcome::Queued);
+            assert!(matches!(
+                &poll_until(&mut store, deadline, |e| matches!(e, StoreEvent::Stored { .. }))[..],
+                [StoreEvent::Stored { result: Ok(_), .. }]
+            ));
+            entries.push((h, ckpt.key));
+        }
+
+        for (prefix, (h, key)) in entries.iter().enumerate() {
+            let hit = store.lookup(h, 0, u64::MAX).unwrap();
+            let dst_base = 1000 + (prefix * PAGES) as u32;
+            store
+                .fetch(
+                    hit,
+                    InboundTicket {
+                        key: *key,
+                        pages: pages(dst_base..dst_base + PAGES as u32),
+                        slot: StateSlotId(100 + prefix as u32),
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(store.stats().inbound_in_flight, PREFIXES);
+
+        let mut completed = 0usize;
+        while completed < PREFIXES {
+            for event in poll_until(&mut store, deadline, |e| {
+                matches!(e, StoreEvent::Fetched { .. })
+            }) {
+                if let StoreEvent::Fetched { result, .. } = event {
+                    result.unwrap();
+                    completed += 1;
+                }
+            }
+        }
+        assert_eq!(store.stats().fetch_failed, 0);
+        assert_eq!(
+            store.transport.staged().unwrap().pool().unwrap().free_slots(),
+            bounded_slots
+        );
+
+        let (gpu_pages, gpu_rows) = (gpu.pages.lock().unwrap(), gpu.rows.lock().unwrap());
+        for prefix in 0..PREFIXES {
+            let dst_base = 1000 + (prefix * PAGES) as u32;
+            for page in 0..PAGES as u32 {
+                assert_eq!(
+                    gpu_pages[&(dst_base + page)],
+                    vec![page_fill(prefix, page); layout.page_record_bytes as usize]
+                );
+            }
+            assert_eq!(
+                gpu_rows[&(100 + prefix as u32)],
+                vec![row_fill(prefix); layout.row_record_bytes as usize]
+            );
+        }
+        drop((gpu_pages, gpu_rows));
+        store.close().unwrap();
+        drop(store);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    fn disk_accounting(store: &DiskStore) -> (usize, u64, usize, u64) {
+        let stats = store.stats();
+        (
+            stats.disk_records,
+            stats.disk_bytes,
+            stats.disk_reserved_records,
+            stats.disk_reserved_bytes,
+        )
+    }
+
+    fn last_job_id(log: &Rc<RefCell<Log>>) -> JobId {
+        match log.borrow().calls.last().expect("expected transport call") {
+            Call::Empty { id, .. }
+            | Call::Store { id, .. }
+            | Call::Fetch { id, .. }
+            | Call::Truncate { id, .. }
+            | Call::Unlink { id, .. } => *id,
+        }
+    }
+
+    fn parent_child_store(
+        parent_row: bool,
+    ) -> (PrefixHistory, Header, Header, DiskStore, Rc<RefCell<Log>>) {
+        let full = history(192);
+        let parent_header = if parent_row {
+            endpoint_header(&geometry(), &full, 64, None)
+        } else {
+            header(&geometry(), &full, 64, None)
+        };
+        let child_header = endpoint_header(&geometry(), &full, 128, Some(64));
+        let (store, log) = store_with(
+            vec![
+                scanned(&directory(), parent_header.clone(), 0, parent_row),
+                scanned(
+                    &directory(),
+                    child_header.clone(),
+                    u64::from(parent_row),
+                    true,
+                ),
+            ],
+            1 << 30,
+        );
+        (full, parent_header, child_header, store, log)
+    }
+
+    #[test]
+    fn stats_separate_reserved_from_committed_across_commit_compaction_and_removal() {
+        let full = history(1200);
+        let key = full.key_at(640).unwrap();
+        let bucket = full.bucket_at(640).unwrap();
+        let (mut store, log) = store_with(Vec::new(), 1 << 30);
+        let directory = store.directory().to_path_buf();
+
+        // Reserve without committing: counted only as reserved.
+        let (header, _, _) = store
+            .reserve_capture(
+                key,
+                None,
+                bucket,
+                10,
+                true,
+                true,
+                crate::CaptureRole::Endpoint,
+            )
+            .unwrap()
+            .unwrap();
+        let full_len = header.length_with_row();
+        assert_eq!(disk_accounting(&store), (0, 0, 1, full_len));
+
+        // Commit: moves from reserved to committed.
+        store.commit_record(key, Ok(full_len), None).unwrap();
+        assert_eq!(disk_accounting(&store), (1, full_len, 0, 0));
+        assert_eq!(store.stats().disk_bytes, store.used());
+
+        // Compact row segment, then simulate failed truncate restoring the bytes.
+        store.compact(&key).unwrap();
+        assert_eq!(store.stats().disk_bytes, header.row_segment);
+        assert_eq!(store.used(), header.row_segment);
+        let events = complete(
+            &log,
+            TransportEvent::Truncated {
+                id: JobId(1),
+                result: Err("io error".into()),
+            },
+            &mut store,
+        );
+        assert!(events.is_empty());
+        assert_eq!(store.stats().disk_bytes, full_len);
+        assert_eq!(store.used(), full_len);
+
+        // Successful compact followed by removal drops committed counts to zero.
+        store.compact(&key).unwrap();
+        let events = complete(
+            &log,
+            TransportEvent::Truncated {
+                id: JobId(2),
+                result: Ok(()),
+            },
+            &mut store,
+        );
+        assert!(events.is_empty());
+        assert_eq!(store.stats().disk_bytes, header.row_segment);
+
+        store.expire(key).unwrap();
+        assert_eq!(disk_accounting(&store), (0, 0, 0, 0));
+        assert_eq!(store.used(), 0);
+        drop(store);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn unlink_failure_on_first_cascaded_node_keeps_disk_accounting_exact() {
+        let (_full, parent_header, child_header, mut store, log) = parent_child_store(false);
+        let parent_len = parent_header.row_segment;
+        let child_len = child_header.length_with_row();
+        let directory = store.directory().to_path_buf();
+
+        assert_eq!(disk_accounting(&store), (2, parent_len + child_len, 0, 0));
+        assert_eq!(store.used(), parent_len + child_len);
+
+        // Fail the first unlink in the 2-node cascade (the leaf); the newly childless
+        // page-only parent must still be unlinked and all four gauges must match the index.
+        log.borrow_mut().fail_next_unlink = true;
+        let err = store.expire(child_header.key).unwrap_err();
+        assert!(err.to_string().contains("unlink submission failed"), "{err}");
+
+        assert_eq!(disk_accounting(&store), (0, 0, 0, 0));
+        // The failed leaf unlink retains its budget charge; the succeeded parent unlink releases its charge.
+        assert_eq!(store.used(), child_len);
+        assert_eq!(
+            log.borrow()
+                .calls
+                .iter()
+                .filter(|c| matches!(c, Call::Unlink { .. }))
+                .count(),
+            2
+        );
+        drop(store);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn store_invalidated_unlink_failure_on_first_cascaded_node_keeps_disk_accounting_exact() {
+        let (full, parent_header, child_header, mut store, log) = parent_child_store(false);
+        let parent_len = parent_header.row_segment;
+        let child_len = child_header.length_with_row();
+        let directory = store.directory().to_path_buf();
+
+        // Start a replacement of the leaf (same key with upgraded capture role).
+        let mut ids = Ids::new();
+        let mut replacement = checkpoint(
+            &mut ids,
+            &full,
+            128,
+            Some(64),
+            pages(0..2),
+            1,
+            StateSlotId(1),
+        );
+        replacement.capture_role = crate::CaptureRole::Message;
+        assert_eq!(store.store(&replacement).unwrap(), StoreOutcome::Queued);
+        let job_id = last_job_id(&log);
+
+        // Fail the first unlink when StoreInvalidated cascades across the leaf and its
+        // newly childless page-only parent.
+        log.borrow_mut().fail_next_unlink = true;
+        let events = complete(
+            &log,
+            TransportEvent::StoreInvalidated {
+                id: job_id,
+                error: invalid("rank 1: disk full"),
+            },
+            &mut store,
+        );
+        assert!(matches!(
+            events.as_slice(),
+            [StoreEvent::Stored { key, result: Err(_), .. }] if *key == child_header.key
+        ));
+
+        assert_eq!(disk_accounting(&store), (0, 0, 0, 0));
+        // The parent's unlink succeeded and released its budget; the leaf's failed unlink kept its charge.
+        assert_eq!(store.used(), child_len);
+        assert!(store.used() < parent_len + child_len);
+        assert_eq!(
+            log.borrow()
+                .calls
+                .iter()
+                .filter(|c| matches!(c, Call::Unlink { .. }))
+                .count(),
+            2
+        );
+        drop(store);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn local_replacement_dir_sync_failure_emits_store_invalidated_and_evicts_record() {
+        let Some(directory) = test_directory("disk-store", "replace-dir-sync-fail") else {
+            return;
+        };
+        let geometry = geometry();
+        let layout = Layout::new(&geometry).unwrap();
+        let slots = crate::offload::intake_slots(&layout, 1);
+        let pool = SlabPool::new(layout.page_record_bytes, slots, slots).unwrap();
+        let (copier, gpu) = crate::testing::SimulatedGpu::shared_mapped(&geometry).unwrap();
+        let fail_dir_sync = directory.join("fail-dir-sync");
+        let guard = crate::testing::directory_lock(&directory).unwrap();
+        let mut store = DiskStore::new(
+            guard,
+            IDENTITY,
+            FINGERPRINT,
+            1 << 30,
+            geometry,
+            Vec::new(),
+            Box::new(Staged::new(
+                Some(pool),
+                copier,
+                DiskThread::start_with_faults(
+                    "replace-dir-sync-fail",
+                    disk::Faults {
+                        fail_dir_sync: Some(fail_dir_sync.clone()),
+                        ..disk::Faults::default()
+                    },
+                )
+                .unwrap(),
+            )),
+        )
+        .unwrap();
+
+        let full = history(128);
+        for page in 0..2u32 {
+            gpu.pages.lock().unwrap().insert(
+                page,
+                vec![(page as u8).wrapping_add(17); layout.page_record_bytes as usize],
+            );
+        }
+        gpu.rows
+            .lock()
+            .unwrap()
+            .insert(0, vec![0x42; layout.row_record_bytes as usize]);
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut ids = Ids::new();
+        let initial = checkpoint(&mut ids, &full, 128, None, pages(0..2), 2, StateSlotId(0));
+        assert_eq!(store.store(&initial).unwrap(), StoreOutcome::Queued);
+        assert!(matches!(
+            &poll_until(&mut store, deadline, |e| matches!(e, StoreEvent::Stored { .. }))[..],
+            [StoreEvent::Stored { result: Ok(_), .. }]
+        ));
+        let path = directory.join(record::file_name(&initial.key));
+        assert!(path.exists());
+        assert!(store.lookup(&full, 0, u64::MAX).is_some());
+
+        // Arm post-rename directory-sync failure and start an actual replacement of the key.
+        fs::write(&fail_dir_sync, b"fail").unwrap();
+        let mut replacement =
+            checkpoint(&mut ids, &full, 128, None, pages(0..2), 2, StateSlotId(0));
+        replacement.capture_role = crate::CaptureRole::Message;
+        assert_eq!(store.store(&replacement).unwrap(), StoreOutcome::Queued);
+
+        // Poll transport events directly so we assert `StoreInvalidated` is emitted by `Staged`.
+        let mut saw_invalidated = false;
+        let mut store_events = Vec::new();
+        while !saw_invalidated {
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for replacement StoreInvalidated"
+            );
+            let mut transport_events = Vec::new();
+            store.poll_transport(&mut transport_events).unwrap();
+            for event in transport_events {
+                if matches!(event, TransportEvent::StoreInvalidated { .. }) {
+                    saw_invalidated = true;
+                }
+                store.apply(event, &mut store_events);
+            }
+            if !saw_invalidated {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+        assert!(saw_invalidated);
+        assert!(matches!(
+            store_events.as_slice(),
+            [StoreEvent::Stored { key, result: Err(_), .. }] if *key == initial.key
+        ));
+        // Drain the follow-up unlink maintenance submitted by `finish_record`.
+        while store.pending_bytes() > 0 {
+            assert!(Instant::now() < deadline, "timed out draining follow-up unlink");
+            store.poll(&mut Vec::new()).unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        assert!(
+            !path.exists(),
+            "post-rename directory-sync failure removed the replaced file"
+        );
+        assert!(
+            store.index().node(&initial.key).is_none(),
+            "invalidated leaf must be removed instead of reinstated as ready"
+        );
+        assert!(store.lookup(&full, 0, u64::MAX).is_none());
+        assert_eq!(disk_accounting(&store), (0, 0, 0, 0));
+        assert_eq!(store.used(), 0);
+        store.assert_disk_accounting();
+
+        store.close().unwrap();
+        drop(store);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn paired_truncate_and_unlink_failures_retain_full_budget_in_both_orders() {
+        let full = history(192);
+        let parent_header = endpoint_header(&geometry(), &full, 64, None);
+        let full_len = parent_header.length_with_row();
+        let short_len = parent_header.row_segment;
+        let row_len = full_len - short_len;
+        assert!(row_len > 0);
+
+        // Exercise both completion orders when both truncate and unlink fail, plus mixed outcomes.
+        for (truncate_first, truncate_ok, unlink_ok, expected_used) in [
+            (true, false, false, full_len),
+            (false, false, false, full_len),
+            (true, true, false, short_len),
+            (false, true, false, short_len),
+            (true, false, true, 0),
+            (false, false, true, 0),
+        ] {
+            let (mut store, log) = store_with(
+                vec![scanned(&directory(), parent_header.clone(), 0, true)],
+                full_len,
+            );
+            let directory = store.directory().to_path_buf();
+            let budget = super::super::input::DiskBudget::new(full_len, full_len);
+            store.share_budget(budget.clone());
+
+            store.compact(&parent_header.key).unwrap();
+            let truncate_id = last_job_id(&log);
+            let removed = store.index.remove(&parent_header.key, |_| false).unwrap();
+            store.unlink_batch(removed).unwrap();
+            let unlink_id = last_job_id(&log);
+
+            assert_eq!(store.used(), 0);
+            assert_eq!(store.pending_bytes(), full_len);
+            assert!(!budget.reserve_checkpoint(1));
+
+            let truncate_event = TransportEvent::Truncated {
+                id: truncate_id,
+                result: if truncate_ok {
+                    Ok(())
+                } else {
+                    Err(invalid("truncate failed"))
+                },
+            };
+            let unlink_event = TransportEvent::Unlinked {
+                id: unlink_id,
+                result: if unlink_ok {
+                    Ok(())
+                } else {
+                    Err(invalid("unlink failed"))
+                },
+            };
+            if truncate_first {
+                complete(&log, truncate_event, &mut store);
+                complete(&log, unlink_event, &mut store);
+            } else {
+                complete(&log, unlink_event, &mut store);
+                complete(&log, truncate_event, &mut store);
+            }
+
+            assert!(store.maintenance.is_empty());
+            assert_eq!(store.pending_bytes(), 0);
+            assert_eq!(
+                store.used(),
+                expected_used,
+                "case (truncate_first={truncate_first}, truncate_ok={truncate_ok}, unlink_ok={unlink_ok})"
+            );
+            assert_eq!(disk_accounting(&store), (0, 0, 0, 0));
+            store.assert_disk_accounting();
+            let free = full_len - expected_used;
+            if free > 0 {
+                assert!(budget.reserve_checkpoint(free));
+            }
+            assert!(!budget.reserve_checkpoint(1));
+
+            drop(store);
+            let _ = fs::remove_dir_all(directory);
+        }
+    }
+
+    #[test]
+    fn row_only_fetch_does_not_train_bulk_inbound_rate() {
+        let full = history(200);
+        let record_header = header(&geometry(), &full, 150, None);
+        let (mut store, log) = store_with(
+            vec![scanned(&directory(), record_header.clone(), 0, true)],
+            1 << 30,
+        );
+        let directory = store.directory().to_path_buf();
+        let initial_rate = store.stats().inbound_rate;
+        assert_eq!(initial_rate, INITIAL_STAGED_DISK_RATE);
+
+        // Resident=128 covers both complete 64-token pages of the 150-token record, yielding a
+        // row-only restore (`hit.pages == 0`).
+        let row_hit = store.lookup(&full, 128, u64::MAX).unwrap();
+        assert_eq!(row_hit.pages, 0);
+        store
+            .fetch(
+                row_hit,
+                InboundTicket {
+                    key: record_header.key,
+                    pages: Vec::new(),
+                    slot: StateSlotId(0),
+                },
+            )
+            .unwrap();
+        let row_fetch_id = last_job_id(&log);
+        std::thread::sleep(Duration::from_millis(5));
+        complete(
+            &log,
+            TransportEvent::Fetched {
+                id: row_fetch_id,
+                result: Ok(store.layout().row_record_bytes),
+                excluded_wait: Duration::ZERO,
+            },
+            &mut store,
+        );
+        assert_eq!(
+            store.stats().inbound_rate,
+            initial_rate,
+            "row-only restore must not update bulk inbound_rate"
+        );
+
+        // A page-bearing restore still observes and updates `inbound_rate`.
+        let page_hit = store.lookup(&full, 0, u64::MAX).unwrap();
+        assert_eq!(page_hit.pages, 2);
+        let logical_bytes = page_hit.bytes;
+        store
+            .fetch(
+                page_hit,
+                InboundTicket {
+                    key: record_header.key,
+                    pages: pages(0..2),
+                    slot: StateSlotId(1),
+                },
+            )
+            .unwrap();
+        let page_fetch_id = last_job_id(&log);
+        std::thread::sleep(Duration::from_millis(5));
+        complete(
+            &log,
+            TransportEvent::Fetched {
+                id: page_fetch_id,
+                result: Ok(logical_bytes),
+                excluded_wait: Duration::ZERO,
+            },
+            &mut store,
+        );
+        assert_ne!(
+            store.stats().inbound_rate,
+            initial_rate,
+            "page-bearing restore should observe bulk inbound_rate"
+        );
+
+        drop(store);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn pending_reclaim_blocks_readmission_until_maintenance_completes() {
+        let (full, root_header, child_header, mut store, log) = parent_child_store(true);
+        let directory = store.directory().to_path_buf();
+        let mut ids = Ids::new();
+
+        // Case 1: Eviction/expiry removes the index entry while its unlink is still pending.
+        // Re-admission via `store()` or `reserve_capture()` must be deferred without leaking
+        // pins, reservations, or issuing an outbound write ahead of the queued unlink.
+        store.expire(child_header.key).unwrap();
+        assert!(store.index().node(&child_header.key).is_none());
+        assert!(store.has_pending_reclaim(child_header.key));
+        let unlink_id = *store.maintenance.keys().next().unwrap();
+
+        let calls_before = log.borrow().calls.len();
+        let readmit = checkpoint(
+            &mut ids,
+            &full,
+            128,
+            Some(64),
+            pages(0..2),
+            1,
+            StateSlotId(1),
+        );
+        assert_eq!(
+            store.store(&readmit).unwrap(),
+            StoreOutcome::Retry(StoreReason::Inflight)
+        );
+        assert!(
+            store
+                .reserve_capture(
+                    child_header.key,
+                    Some(root_header.key),
+                    child_header.bucket,
+                    1,
+                    true,
+                    true,
+                    crate::CaptureRole::Endpoint,
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(log.borrow().calls.len(), calls_before);
+        assert!(!store.index().node(&root_header.key).unwrap().pinned());
+        store.assert_disk_accounting();
+
+        // Completing the unlink clears the pending reclaim and allows re-admission.
+        complete(
+            &log,
+            TransportEvent::Unlinked {
+                id: unlink_id,
+                result: Ok(()),
+            },
+            &mut store,
+        );
+        assert!(!store.has_pending_reclaim(child_header.key));
+        assert_eq!(store.store(&readmit).unwrap(), StoreOutcome::Queued);
+        let write_id = last_job_id(&log);
+        complete(
+            &log,
+            TransportEvent::Stored {
+                id: write_id,
+                result: Ok(child_header.length_with_row()),
+                header: None,
+            },
+            &mut store,
+        );
+
+        // Case 2: Both a Truncate and a paired Unlink are pending for the same key.
+        // Re-admission must stay blocked until BOTH maintenance replies complete.
+        store.compact(&child_header.key).unwrap();
+        store.index_mut().drop_row(&child_header.key);
+        let truncate_id = *store.maintenance.keys().next().unwrap();
+        store.expire(child_header.key).unwrap();
+        let paired_unlink_id = *store
+            .maintenance
+            .keys()
+            .find(|&&id| id != truncate_id)
+            .unwrap();
+        assert!(store.has_pending_reclaim(child_header.key));
+
+        // After only the unlink finishes, the paired truncate is still pending -> still blocked.
+        complete(
+            &log,
+            TransportEvent::Unlinked {
+                id: paired_unlink_id,
+                result: Ok(()),
+            },
+            &mut store,
+        );
+        assert!(store.has_pending_reclaim(child_header.key));
+        assert_eq!(
+            store.store(&readmit).unwrap(),
+            StoreOutcome::Retry(StoreReason::Inflight)
+        );
+        assert!(
+            store
+                .reserve_capture(
+                    child_header.key,
+                    Some(root_header.key),
+                    child_header.bucket,
+                    1,
+                    true,
+                    true,
+                    crate::CaptureRole::Endpoint,
+                )
+                .unwrap()
+                .is_none()
+        );
+
+        // Once the paired truncate also finishes, re-admission succeeds cleanly.
+        complete(
+            &log,
+            TransportEvent::Truncated {
+                id: truncate_id,
+                result: Ok(()),
+            },
+            &mut store,
+        );
+        assert!(!store.has_pending_reclaim(child_header.key));
+        assert_eq!(store.store(&readmit).unwrap(), StoreOutcome::Queued);
+        store.assert_disk_accounting();
+
+        drop(store);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn failed_pre_rename_replacement_after_failed_truncate_does_not_readvertise_row() {
+        let full = history(192);
+        let record_header = endpoint_header(&geometry(), &full, 128, None);
+        let key = record_header.key;
+        let full_len = record_header.length_with_row();
+        let (mut store, log) = store_with(
+            vec![scanned(&directory(), record_header.clone(), 0, true)],
+            1 << 30,
+        );
+        let directory = store.directory().to_path_buf();
+
+        // Compact withdraws the row logically, then a failed truncate restores full
+        // physical byte charge while leaving `node.row == false`.
+        store.compact(&key).unwrap();
+        store.index_mut().drop_row(&key);
+        let truncate_id = *store.maintenance.keys().next().unwrap();
+        complete(
+            &log,
+            TransportEvent::Truncated {
+                id: truncate_id,
+                result: Err(invalid("rank 1: truncate io error")),
+            },
+            &mut store,
+        );
+        assert_eq!(store.record(&key).unwrap().bytes, full_len);
+        assert!(!store.index().node(&key).unwrap().row);
+        assert!(store.lookup(&full, 0, u64::MAX).is_none());
+
+        // Start a replacement of the withdrawn-row key, then fail it pre-rename.
+        let mut ids = Ids::new();
+        let replacement = checkpoint(&mut ids, &full, 128, None, pages(0..2), 2, StateSlotId(1));
+        assert_eq!(store.store(&replacement).unwrap(), StoreOutcome::Queued);
+        let store_id = last_job_id(&log);
+        let events = complete(
+            &log,
+            TransportEvent::Stored {
+                id: store_id,
+                result: Err(invalid("pre-rename write failure")),
+                header: None,
+            },
+            &mut store,
+        );
+        assert!(matches!(
+            events.as_slice(),
+            [StoreEvent::Stored { key: event_key, result: Err(_), .. }] if *event_key == key
+        ));
+
+        // Rollback preserves readiness and physical byte charge, but must NOT
+        // reconstruct `node.row = true` from `old.bytes` or re-advertise the row.
+        let node = store.index().node(&key).unwrap();
+        assert!(node.ready);
+        assert!(!node.row);
+        assert_eq!(node.location.bytes, full_len);
+        assert!(store.lookup(&full, 0, u64::MAX).is_none());
+        let stats = store.stats();
+        assert_eq!((stats.disk_records, stats.disk_bytes), (1, full_len));
+        store.assert_disk_accounting();
+
+        drop(store);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn disk_only_unprofitable_checkpoint_returns_unprofitable_without_writing() {
+        let (mut store, log) = store_with(Vec::new(), 1 << 30);
+        let directory = store.directory().to_path_buf();
+        let full = history(256);
+        let mut ids = Ids::new();
+
+        // Raw record size = 1 * 16 KiB + 4 KiB = 20 KiB -> ~6.8 us at 3 GB/s.
+        // With prefill_saved_ns = 10_000 ns (half = 5 us), disk-only store rejects as Unprofitable.
+        let mut short = checkpoint(&mut ids, &full, 64, None, pages(0..1), 1, StateSlotId(1));
+        short.prefill_saved_ns = 10_000;
+        assert_eq!(store.store(&short).unwrap(), StoreOutcome::Unprofitable);
+        assert!(log.borrow().calls.is_empty());
+        assert!(!store.index().contains(&short.key));
+        let stats = store.stats();
+        assert_eq!(stats.disk_records, 0);
+        assert_eq!(stats.disk_reserved_records, 0);
+        assert_eq!(stats.store_skipped, 1);
+        assert_eq!(stats.spill_skipped_unprofitable, [1, 0]);
+        assert_eq!(
+            stats.spill_skipped_unprofitable_bytes,
+            [PAGE_RECORD + ROW_RECORD, 0]
+        );
+        store.assert_disk_accounting();
+
+        // A profitable checkpoint is queued and written normally.
+        let mut long = checkpoint(&mut ids, &full, 192, None, pages(0..3), 3, StateSlotId(2));
+        long.prefill_saved_ns = 50_000_000;
+        assert_eq!(store.store(&long).unwrap(), StoreOutcome::Queued);
+        assert_eq!(log.borrow().calls.len(), 1);
+
+        drop(store);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn disk_store_spill_eligible_nvme_excludes_row_bytes_when_row_is_absent() {
+        let (store, _log) = store_with(Vec::new(), 1 << 30);
+        let directory = store.directory().to_path_buf();
+        let full = history(128);
+        let mut ids = Ids::new();
+
+        // 1 page (16 KiB) + row (4 KiB) = 20 KiB -> ~6.83 us at 3 GB/s.
+        // 1 page only (16 KiB)          = 16 KiB -> ~5.46 us at 3 GB/s.
+        // With prefill_saved_ns = 12_000 ns (half = 6.0 us): unprofitable with row, profitable without.
+        let mut cp = checkpoint(&mut ids, &full, 64, None, pages(0..1), 1, StateSlotId(1));
+        cp.prefill_saved_ns = 12_000;
+        assert_eq!(
+            store.spill_eligible_nvme(&cp, true),
+            (false, PAGE_RECORD + ROW_RECORD)
+        );
+        assert_eq!(store.spill_eligible_nvme(&cp, false), (true, PAGE_RECORD));
+
+        drop(store);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn disk_store_pool_spill_gate_keeps_pool_unprofitable_record_on_nvme_and_evicts_locally() {
+        use crate::store::TierStore;
+
+        let full = history(256);
+        let mut ids = Ids::new();
+        let header_size = endpoint_header(&geometry(), &full, 64, None).length_with_row();
+        // Limit fits exactly one 1-page record so storing a second record forces space pressure.
+        let (mut store, log) = store_with(Vec::new(), header_size);
+        let directory = store.directory().to_path_buf();
+        let announcer = Announcer::new(Arc::new(tokio::sync::Notify::new()));
+        store.announce_to(announcer);
+        store.set_spill(true);
+        // Remote pool at 400 MB/s (slow) vs local NVMe at 3 GB/s:
+        // 1 page (16 KiB) + row (4 KiB) = 20 KiB:
+        // - local NVMe @ 3 GB/s: ~6.8 us -> profitable at prefill_saved_ns = 40_000 ns (half = 20 us)
+        // - remote pool @ 400 MB/s: ~51.2 us -> unprofitable at prefill_saved_ns = 40_000 ns!
+        store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
+            level: crate::levels::Level::RemoteNvme,
+            rate_bytes_per_sec: 400_000_000.0,
+        }));
+
+        let mut cp1 = checkpoint(&mut ids, &full, 64, None, pages(0..1), 1, StateSlotId(1));
+        cp1.prefill_saved_ns = 40_000;
+        assert_eq!(store.store(&cp1).unwrap(), StoreOutcome::Queued);
+        let write1 = last_job_id(&log);
+        complete(
+            &log,
+            TransportEvent::Stored {
+                id: write1,
+                result: Ok(header_size),
+                header: None,
+            },
+            &mut store,
+        );
+        store.flush_announcements();
+        assert!(!store.spill_eligible_pool(cp1.key));
+
+        // Retirement / maintenance must NOT hand the pool-unprofitable record to the pool.
+        assert!(!store.retire_for(header_size));
+        assert!(store.take_retiring().is_empty());
+        assert!(store.index().contains(&cp1.key));
+        assert_eq!(store.stats().spill_skipped_unprofitable, [0, 0]);
+
+        // Storing a second NVMe-profitable record forces local NVMe eviction of `cp1` instead of
+        // retiring `cp1` to the slow pool, and counts the skipped pool spill once.
+        let mut h2 = PrefixHistory::new(IDENTITY);
+        h2.append(&vec![999u32; 64], &[]).unwrap();
+        let mut cp2 = checkpoint(&mut ids, &h2, 64, None, pages(1..2), 1, StateSlotId(2));
+        cp2.prefill_saved_ns = 40_000;
+        assert_eq!(store.store(&cp2).unwrap(), StoreOutcome::Queued);
+        assert!(store.take_retiring().is_empty());
+        assert!(!store.index().contains(&cp1.key));
+        assert_eq!(store.stats().spill_skipped_unprofitable, [0, 1]);
+        assert_eq!(
+            store.stats().spill_skipped_unprofitable_bytes,
+            [0, PAGE_RECORD + ROW_RECORD]
+        );
+        store.assert_disk_accounting();
+
+        drop(store);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn disk_store_remove_uncharged_preserves_rowless_committed_parent_without_unlink() {
+        let full = history(192);
+        let parent_header = endpoint_header(&geometry(), &full, 64, None);
+        let parent_key = parent_header.key;
+        let child_key = full.key_at(128).unwrap();
+        let child_bucket = full.bucket_at(128).unwrap();
+        let (mut store, log) = store_with(
+            vec![scanned(&directory(), parent_header.clone(), 0, false)],
+            1 << 30,
+        );
+        let directory = store.directory().to_path_buf();
+
+        // Durable committed parent has no row (`row == false`) and real disk bytes.
+        assert!(store.index().node(&parent_key).unwrap().ready);
+        assert!(!store.index().node(&parent_key).unwrap().row);
+        assert!(store.index().node(&parent_key).unwrap().location.bytes > 0);
+
+        // Attach an uncharged DRAM-only shadow leaf below the rowless committed parent.
+        assert!(
+            store
+                .reserve_capture(
+                    child_key,
+                    Some(parent_key),
+                    child_bucket,
+                    1,
+                    true,
+                    false,
+                    crate::CaptureRole::Endpoint,
+                )
+                .unwrap()
+                .is_some()
+        );
+        let calls_before = log.borrow().calls.len();
+        // Uncharged shadow has no disk reservation and must not inflate reserved gauges.
+        assert_eq!(store.stats().disk_reserved_records, 0);
+        assert_eq!(store.stats().disk_reserved_bytes, 0);
+        store.assert_disk_accounting();
+
+        // Removing the uncharged shadow must remove ONLY the child with ZERO unlink I/O
+        // and leave the rowless committed parent completely intact.
+        assert!(store.remove_uncharged(&child_key).unwrap());
+        assert!(!store.index().contains(&child_key));
+        assert!(store.index().contains(&parent_key));
+        assert!(store.index().node(&parent_key).unwrap().ready);
+        assert_eq!(log.borrow().calls.len(), calls_before);
+        assert_eq!(store.stats().disk_records, 1);
+        assert_eq!(store.stats().disk_reserved_records, 0);
+        assert_eq!(store.stats().disk_reserved_bytes, 0);
+        store.assert_disk_accounting();
+
+        drop(store);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn disk_store_packed_record_pool_profitability_uses_logical_bytes() {
+        use crate::shared::wire::{
+            PackedOffer, PackedUnit,
+            packed_unit::{Kind, Representation},
+        };
+        use crate::store::TierStore;
+
+        let full = history(128);
+        let base = endpoint_header(&geometry(), &full, 64, None);
+        let packed_header = base
+            .with_packed(PackedOffer {
+                first_page: 0,
+                units: vec![
+                    PackedUnit {
+                        kind: Kind::Page as i32,
+                        logical_index: 0,
+                        stored_rank: 0,
+                        representation: Representation::Packet as i32,
+                        profile: vec![0x42; 32],
+                        original_length: PAGE_RECORD,
+                        stored_length: 128,
+                        replicas: Vec::new(),
+                        stored_crc: 1,
+                        original_crc: 2,
+                        raw_xxh3: 0,
+                    },
+                    PackedUnit {
+                        kind: Kind::Row as i32,
+                        logical_index: 0,
+                        stored_rank: 0,
+                        representation: Representation::Packet as i32,
+                        profile: vec![0x42; 32],
+                        original_length: ROW_RECORD,
+                        stored_length: 128,
+                        replicas: Vec::new(),
+                        stored_crc: 3,
+                        original_crc: 4,
+                        raw_xxh3: 0,
+                    },
+                ],
+            })
+            .unwrap();
+        let key = packed_header.key;
+        let (mut store, _log) = store_with_profiles(
+            vec![scanned(&directory(), packed_header, 0, true)],
+            1 << 30,
+            vec![[0x42; 32]],
+        );
+        let directory = store.directory().to_path_buf();
+
+        // Logical size is PAGE_RECORD + ROW_RECORD (20 KiB); compressed payload is 256 B.
+        // At 1 MB/s logical pool rate:
+        // - logical restore takes 20.48 ms -> unprofitable for prefill_saved_ns = 10 ms (half = 5 ms)
+        // - compressed size (256 B) would falsely estimate 0.256 ms and pass!
+        store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
+            level: crate::levels::Level::RemoteNvme,
+            rate_bytes_per_sec: 1_000_000.0,
+        }));
+        store.index_mut().set_prefill_saved_ns(&key, 10_000_000);
+        assert_eq!(
+            store.pool_chain_bytes_for_node(store.index().node(&key).unwrap()),
+            PAGE_RECORD + ROW_RECORD
+        );
+        assert!(!store.spill_eligible_pool(key));
+
+        drop(store);
+        let _ = fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn rowless_nvme_leaf_cascade_unlinks_local_file_on_move() {
+        use crate::pool::{
+            PoolPort, PutOutcome, PutRefusal, PutRequest, PutSource, cascade::Cascade,
+        };
+
+        let Some(dir) = test_directory("disk", "rowless-nvme-cascade-unlink") else {
+            return;
+        };
+        let full = history(4 * PAGE_TOKENS);
+        let mut a = endpoint_header(&geometry(), &full, 2 * PAGE_TOKENS, None);
+        let mut b = endpoint_header(&geometry(), &full, 4 * PAGE_TOKENS, Some(2 * PAGE_TOKENS));
+        write_record(&dir, &mut a, 1);
+        write_record(&dir, &mut b, 2);
+        let b_path = dir.join(record::file_name(&b.key));
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&b_path)
+            .unwrap()
+            .set_len(b.row_segment)
+            .unwrap();
+
+        let log = Rc::new(RefCell::new(Log::default()));
+        let mut store = DiskStore::new(
+            crate::testing::directory_lock(&dir).unwrap(),
+            IDENTITY,
+            FINGERPRINT,
+            1 << 30,
+            geometry(),
+            vec![
+                scanned(&dir, a.clone(), 0, true),
+                scanned(&dir, b.clone(), 1, false),
+            ],
+            Box::new(Recorder(log.clone())),
+        )
+        .unwrap();
+
+        let announcer = Announcer::new(Arc::new(tokio::sync::Notify::new()));
+        announcer.begin_session();
+        store.announce_records(announcer.clone());
+        let initial = announcer.take_batch(32).unwrap();
+        assert_eq!(initial.len(), 2);
+        store.set_spill(true);
+        store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
+            level: crate::levels::Level::RemoteNvme,
+            rate_bytes_per_sec: 1_000_000.0,
+        }));
+        // Root A is unprofitable (1 ms vs 36 ms); rowless leaf B is profitable (1 s).
+        store.index_mut().set_prefill_saved_ns(&a.key, 1_000_000);
+        store
+            .index_mut()
+            .set_prefill_saved_ns(&b.key, 1_000_000_000);
+
+        // Pin disk limit to current usage so `retire_for(1)` must spill a record to make room.
+        let used = store.used();
+        store.set_limit(used);
+        assert!(store.retire_for(1));
+        assert!(store.held.contains_key(&b.key));
+
+        struct ColdManager {
+            next_id: u64,
+            held: HashSet<PrefixKey>,
+            log: Vec<(PrefixKey, bool, Option<PrefixKey>)>,
+            completed: Vec<(u64, PutOutcome)>,
+        }
+        impl PoolPort for ColdManager {
+            fn begin_lookup(&self, _: &dyn crate::History, _: u64) -> crate::pool::LookupTicket {
+                unreachable!()
+            }
+            fn fetch(&mut self, _: crate::pool::PoolFetch) -> Result<u64> {
+                unreachable!()
+            }
+            fn poll(&mut self, _: &mut Vec<crate::pool::PoolEvent>) -> Result<()> {
+                Ok(())
+            }
+            fn saved(&self, _: crate::pool::IndexEntry) {}
+            fn evicted(&self, _: PrefixKey, _: PoolTier, _: Option<crate::pool::IndexEntry>) {}
+            fn evictions_lost(&self) {}
+            fn cancel_put(&mut self, _: u64) {}
+            fn announcer(&self) -> Announcer {
+                unreachable!()
+            }
+            fn host_pinned(&mut self, _: crate::ExportId, _: Box<dyn HostPin>) {}
+            fn export_pinned(&mut self, _: crate::ExportId, _: crate::ExportChain) {}
+            fn export_refused(&mut self, _: crate::ExportId, _: ExportRefusal) {}
+            fn close(&mut self) -> Result<()> {
+                Ok(())
+            }
+            fn ready(&self) -> bool {
+                true
+            }
+            fn put(&mut self, req: PutRequest) -> Result<u64> {
+                self.next_id += 1;
+                let id = self.next_id;
+                let linked = req
+                    .ancestor_keys
+                    .iter()
+                    .copied()
+                    .find(|k| self.held.contains(k));
+                if linked.is_none() && !req.row {
+                    self.completed
+                        .push((id, PutOutcome::Refused(PutRefusal::Unlinked)));
+                    return Ok(id);
+                }
+                let first_page = linked.map_or(0, |p| (p.consumed_tokens / PAGE_TOKENS) as u32);
+                let tail_pages = req.chain_pages as u32 - first_page;
+                let PutSource::Host(mut bytes) = req.source;
+                let len = tail_pages as usize * PAGE_RECORD as usize
+                    + usize::from(req.row) * ROW_RECORD as usize;
+                let mut dst = vec![0u8; len];
+                bytes.fill(u64::from(first_page), tail_pages, req.row, &mut dst)?;
+                self.held.insert(req.key);
+                self.log.push((req.key, req.row, linked));
+                self.completed.push((
+                    id,
+                    PutOutcome::Stored {
+                        bytes: len as u64,
+                        pages: tail_pages as u64,
+                        linked,
+                    },
+                ));
+                Ok(id)
+            }
+        }
+
+        let mut mgr = ColdManager {
+            next_id: 0,
+            held: HashSet::new(),
+            log: Vec::new(),
+            completed: Vec::new(),
+        };
+        let mut cascade = Cascade::new(store.layout());
+        for _ in 0..4 {
+            cascade.pump(&mut store, &mut mgr);
+            for (id, outcome) in mgr.completed.drain(..) {
+                assert!(cascade.ended(&mut store, id, &outcome));
+            }
+            store.poll(&mut Vec::new()).unwrap();
+        }
+
+        assert_eq!(
+            mgr.log,
+            vec![(a.key, true, None), (b.key, false, Some(a.key))],
+            "cold manager must receive row-bearing root A then linked rowless leaf B"
+        );
+        assert!(
+            !store.index().contains(&b.key),
+            "retired rowless NVMe leaf B must be removed from local disk index"
+        );
+        assert!(
+            store.index().contains(&a.key),
+            "row-bearing root A must stay indexed locally after B moves"
+        );
+        assert!(store.held.is_empty());
+        assert!(store.finishing.is_empty());
+        assert!(
+            log.borrow()
+                .calls
+                .iter()
+                .any(|call| matches!(call, Call::Unlink { path, .. } if *path == b_path)),
+            "production DiskStore::retired must issue Call::Unlink for retired rowless NVMe leaf B"
+        );
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_pool_fork_promotion_credits_only_marginal_pages_above_profitable_ancestor() {
+        use crate::store::TierStore;
+
+        // Geometry with PAGE = 16 KiB, ROW = 64 KiB (4 * PAGE):
+        // - 1 marginal page with 2 children: (2 - 1) * 16 KiB = 16 KiB <= 64 KiB -> false
+        // - 101 total pages with 2 children: (2 - 1) * 101 * 16 KiB > 64 KiB -> true
+        let geom = vec![rank(PAGE_TOKENS, &[("k", 8192), ("v", 8192)], 65_536)];
+        let Some(dir) = test_directory("disk", "pool-fork-marginal-pages") else {
+            return;
+        };
+
+        let base_toks: Vec<u32> = (0..(101 * PAGE_TOKENS) as u32)
+            .map(|t| t.wrapping_mul(2654435761).wrapping_add(7))
+            .collect();
+        let mut h1 = PrefixHistory::new(IDENTITY);
+        let mut t1 = base_toks.clone();
+        t1.extend((0..PAGE_TOKENS as u32).map(|t| t + 100_000));
+        h1.append(&t1, &[]).unwrap();
+
+        let mut h2 = PrefixHistory::new(IDENTITY);
+        let mut t2 = base_toks;
+        t2.extend((0..PAGE_TOKENS as u32).map(|t| t + 200_000));
+        h2.append(&t2, &[]).unwrap();
+
+        let p = endpoint_header(&geom, &h1, 100 * PAGE_TOKENS, None);
+        let a = endpoint_header(&geom, &h1, 101 * PAGE_TOKENS, Some(100 * PAGE_TOKENS));
+        let c1 = endpoint_header(&geom, &h1, 102 * PAGE_TOKENS, Some(101 * PAGE_TOKENS));
+        let c2 = endpoint_header(&geom, &h2, 102 * PAGE_TOKENS, Some(101 * PAGE_TOKENS));
+
+        let log = Rc::new(RefCell::new(Log::default()));
+        let mut store = DiskStore::new(
+            crate::testing::directory_lock(&dir).unwrap(),
+            IDENTITY,
+            FINGERPRINT,
+            1 << 30,
+            geom.clone(),
+            vec![
+                scanned(&dir, p.clone(), 4, true),
+                scanned(&dir, a.clone(), 3, true),
+                scanned(&dir, c1.clone(), 2, true),
+                scanned(&dir, c2.clone(), 1, true),
+            ],
+            Box::new(Recorder(log)),
+        )
+        .unwrap();
+        // At 1 MB/s: 100 pages + 64 KiB row = 1_703_936 B -> ~1.70 s transfer.
+        store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
+            level: crate::levels::Level::RemoteNvme,
+            rate_bytes_per_sec: 1_000_000.0,
+        }));
+        store.index_mut().set_prefill_saved_ns(&p.key, 10_000_000_000); // 10 s -> profitable
+        store.index_mut().set_prefill_saved_ns(&a.key, 1_000_000); // 1 ms -> unprofitable
+        store.index_mut().set_prefill_saved_ns(&c1.key, 10_000_000_000);
+        store.index_mut().set_prefill_saved_ns(&c2.key, 10_000_000_000);
+
+        assert!(store.spill_eligible_pool(p.key));
+        assert_eq!(store.index().node(&a.key).unwrap().children(), 2);
+        assert!(
+            !store.spill_eligible_pool(a.key),
+            "fork child A with 1 marginal page above standalone-profitable P must not be promoted"
+        );
+
+        // If P itself is unprofitable with only 1 child, A has all 101 marginal pages above 0.
+        store.index_mut().set_prefill_saved_ns(&p.key, 1_000_000);
+        assert!(!store.spill_eligible_pool(p.key));
+        assert!(
+            store.spill_eligible_pool(a.key),
+            "without a profitable ancestor, A's 101 marginal pages justify fork promotion"
+        );
+
+        // Giving unprofitable P a second child promotes P via fork deduplication (100 pages),
+        // which reduces nested child fork A to 1 marginal page and stops double-counting P.
+        let mut hp_side = PrefixHistory::new(IDENTITY);
+        let mut tp_side: Vec<u32> = (0..(100 * PAGE_TOKENS) as u32)
+            .map(|t| t.wrapping_mul(2654435761).wrapping_add(7))
+            .collect();
+        tp_side.extend((0..PAGE_TOKENS as u32).map(|t| t + 300_000));
+        hp_side.append(&tp_side, &[]).unwrap();
+        let p_side = endpoint_header(&geom, &hp_side, 101 * PAGE_TOKENS, Some(100 * PAGE_TOKENS));
+        let p_side_path = dir.join("p_side.bin");
+        store
+            .index_mut()
+            .insert(
+                p_side.key,
+                Some(p.key),
+                p_side.bucket,
+                p_side.tail_pages as usize,
+                true,
+                true,
+                DiskRecord {
+                    header: p_side.clone(),
+                    shard_packed: crate::shared::packed::ShardPacked::default(),
+                    path: p_side_path,
+                    bytes: p_side.length_with_row(),
+                    failed: false,
+                },
+            )
+            .unwrap();
+        store
+            .index_mut()
+            .set_prefill_saved_ns(&p_side.key, 10_000_000_000);
+        assert_eq!(store.index().node(&p.key).unwrap().children(), 2);
+        assert!(
+            store.spill_eligible_pool(p.key),
+            "100-page fork P with 2 children is eligible via fork deduplication"
+        );
+        assert!(
+            !store.spill_eligible_pool(a.key),
+            "nested fork A must not double-count fork-eligible ancestor P's 100 pages"
+        );
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_rowless_root_does_not_cover_descendant_fork_dedup_credit() {
+        use crate::store::TierStore;
+
+        let Some(dir) = test_directory("disk", "rowless-root-coverage") else {
+            return;
+        };
+        let geom = vec![rank(PAGE_TOKENS, &[("k", 8192), ("v", 8192)], 65_536)];
+
+        let base_toks: Vec<u32> = (0..(101 * PAGE_TOKENS) as u32)
+            .map(|t| t.wrapping_mul(2654435761).wrapping_add(19))
+            .collect();
+        let mut h1 = PrefixHistory::new(IDENTITY);
+        let mut t1 = base_toks.clone();
+        t1.extend((0..PAGE_TOKENS as u32).map(|t| t + 100_000));
+        h1.append(&t1, &[]).unwrap();
+
+        let mut h2 = PrefixHistory::new(IDENTITY);
+        let mut t2 = base_toks;
+        t2.extend((0..PAGE_TOKENS as u32).map(|t| t + 200_000));
+        h2.append(&t2, &[]).unwrap();
+
+        // Rowless root P (100 pages, high prefill_saved_ns so it would be standalone-profitable
+        // if it carried a row) above row-bearing fork A (101 pages, 2 children c1/c2).
+        let p = endpoint_header(&geom, &h1, 100 * PAGE_TOKENS, None);
+        let a = endpoint_header(&geom, &h1, 101 * PAGE_TOKENS, Some(100 * PAGE_TOKENS));
+        let c1 = endpoint_header(&geom, &h1, 102 * PAGE_TOKENS, Some(101 * PAGE_TOKENS));
+        let c2 = endpoint_header(&geom, &h2, 102 * PAGE_TOKENS, Some(101 * PAGE_TOKENS));
+
+        let log = Rc::new(RefCell::new(Log::default()));
+        let mut store = DiskStore::new(
+            crate::testing::directory_lock(&dir).unwrap(),
+            IDENTITY,
+            FINGERPRINT,
+            1 << 30,
+            geom,
+            vec![
+                scanned(&dir, p.clone(), 4, false),
+                scanned(&dir, a.clone(), 3, true),
+                scanned(&dir, c1.clone(), 2, true),
+                scanned(&dir, c2.clone(), 1, true),
+            ],
+            Box::new(Recorder(log)),
+        )
+        .unwrap();
+        store.set_pool_spill_policy(Some(crate::PoolSpillPolicy {
+            level: crate::levels::Level::RemoteNvme,
+            rate_bytes_per_sec: 1_000_000.0,
+        }));
+        store.index_mut().set_prefill_saved_ns(&p.key, 10_000_000_000);
+        store.index_mut().set_prefill_saved_ns(&a.key, 1_000_000);
+        store.index_mut().set_prefill_saved_ns(&c1.key, 10_000_000_000);
+        store.index_mut().set_prefill_saved_ns(&c2.key, 10_000_000_000);
+
+        assert!(
+            !store.spill_eligible_pool(p.key),
+            "rowless root P cannot start a put on a cold manager and must not be eligible"
+        );
+        assert!(
+            store.spill_eligible_pool(a.key),
+            "rowless root P must not reduce descendant fork A's 101-page deduplication credit"
+        );
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn standalone_disk_admission_and_spill_use_active_inbound_rate_while_stats_keep_wall_rate() {
+        let full = history(500);
+        let rec_header = header(&geometry(), &full, 2 * PAGE_TOKENS, None);
+        let (mut store, log) = store_with(
+            vec![scanned(&directory(), rec_header.clone(), 0, true)],
+            1 << 30,
+        );
+        let dir = store.directory().to_path_buf();
+
+        // Restore completes after 200 ms wall time, of which 199 ms was excluded copier
+        // gate/queue wait and ~1 ms was active NVMe+copy transfer.
+        let hit = store.lookup(&full, 0, u64::MAX).unwrap();
+        let bytes = hit.bytes;
+        store
+            .fetch(
+                hit,
+                InboundTicket {
+                    key: rec_header.key,
+                    pages: pages(0..2),
+                    slot: StateSlotId(1),
+                },
+            )
+            .unwrap();
+        let fetch_id = last_job_id(&log);
+        store.inbound.get_mut(&fetch_id).unwrap().started =
+            Instant::now() - Duration::from_millis(200);
+        complete(
+            &log,
+            TransportEvent::Fetched {
+                id: fetch_id,
+                result: Ok(bytes),
+                excluded_wait: Duration::from_millis(199),
+            },
+            &mut store,
+        );
+
+        // `StoreStats::inbound_rate` preserves contended wall-clock throughput for observability,
+        // while `DiskStore::hit` uses `active_inbound_rate` to match uncontended prefill pricing.
+        let stats = store.stats();
+        let wall_seconds = bytes as f64 / stats.inbound_rate.max(1.0);
+        assert!(
+            !crate::worth_restore(wall_seconds, 0.100),
+            "StoreStats::inbound_rate lost wall-clock wait: wall_seconds={wall_seconds}s (inbound_rate={})",
+            stats.inbound_rate
+        );
+        let contended_hit = store.lookup(&full, 0, u64::MAX).unwrap();
+        assert!(
+            crate::worth_restore(contended_hit.estimated_seconds, 0.100),
+            "DiskStore::hit must price with active_inbound_rate: estimated={}s (active_rate={}, wall_rate={})",
+            contended_hit.estimated_seconds,
+            stats.active_inbound_rate,
+            stats.inbound_rate
+        );
+
+        // Standalone write-side NVMe spill profitability uses active_inbound_rate.
+        let mut ids = Ids::new();
+        let mut candidate = checkpoint(
+            &mut ids,
+            &full,
+            2 * PAGE_TOKENS,
+            None,
+            pages(20..22),
+            2,
+            StateSlotId(9),
+        );
+        candidate.prefill_saved_ns = 100_000_000;
+        assert!(
+            store.spill_eligible_nvme_with_rates(&candidate, true, None).0,
+            "standalone DiskStore spill must use active_inbound_rate ({}) rather than contended wall rate ({})",
+            store.active_inbound_rate.get(),
+            store.stats().inbound_rate
+        );
+
+        // Genuine slow NVMe (zero excluded_wait) still degrades active_inbound_rate and rejects
+        // both online restores and spills.
+        for seq in 0..3u32 {
+            let h = store.lookup(&full, 0, u64::MAX).unwrap();
+            let b = h.bytes;
+            store
+                .fetch(
+                    h,
+                    InboundTicket {
+                        key: rec_header.key,
+                        pages: pages(10 + seq * 2..12 + seq * 2),
+                        slot: StateSlotId(2 + seq),
+                    },
+                )
+                .unwrap();
+            let id = last_job_id(&log);
+            store.inbound.get_mut(&id).unwrap().started =
+                Instant::now() - Duration::from_millis(200);
+            complete(
+                &log,
+                TransportEvent::Fetched {
+                    id,
+                    result: Ok(b),
+                    excluded_wait: Duration::ZERO,
+                },
+                &mut store,
+            );
+        }
+        let slow_hit = store.lookup(&full, 0, u64::MAX).unwrap();
+        assert!(
+            !crate::worth_restore(slow_hit.estimated_seconds, 0.100),
+            "genuine slow NVMe must reject online restores: estimated={}s (active_rate={})",
+            slow_hit.estimated_seconds,
+            store.active_inbound_rate.get()
+        );
+        assert!(
+            !store.spill_eligible_nvme_with_rates(&candidate, true, None).0,
+            "genuine slow NVMe must degrade active_inbound_rate ({}) and skip unprofitable spills",
+            store.active_inbound_rate.get()
+        );
+
+        drop(store);
+        let _ = fs::remove_dir_all(dir);
     }
 }

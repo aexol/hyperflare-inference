@@ -17,8 +17,8 @@ and notice texts. [packages.json](third_party/rust/packages.json) records versio
 source locations, and runtime versus build/proc-macro roles for each target.
 Build-tool notices are included conservatively; this does not mean the tools are
 distributed. The inventory covers the default Flare build for Linux x86_64,
-Linux aarch64, and Windows x86_64 MSVC. Optional `rdma` builds require their own
-dependency review before release.
+Linux aarch64, Windows x86_64 MSVC, and Windows aarch64 MSVC. Optional `rdma`
+builds require their own dependency review before release.
 
 The release packager, `packaging/archive.py`, copies the Rust standard library's
 notices from the build toolchain into `third_party/rust-standard-library/` inside
@@ -45,26 +45,32 @@ PyTorch-derived image resizing code is compiled into the native runtime; its
 full license and copyrights are included in `licenses/PyTorch.txt` in binary
 archives and in `helios/licenses/PyTorch.txt` in the source tree.
 
-The Linux aarch64 runtime also compiles the RoCE proxy in
-`helios/native/roce_proxy.c`, contributed by its original author from the pinned
-FlashInfer/b12x source. Its upstream Apache-2.0 license
-is retained in `helios/licenses/FlashInfer.txt` and included in binary archives.
-This native C source is distinct from the separately installed Python package.
+Linux builds with the `roce` feature (including Linux aarch64) compile the
+native Rust RoCE proxy in `helios/src/execution/roce_proxy/`, which uses ABI
+declarations derived from `verbs.h` under the OpenIB.org BSD license
+alternative (`helios/licenses/libibverbs.txt`, packaged as
+`licenses/libibverbs.txt`). The preparation modules in
+`ignition/components/roce/` adapt RoCE GPU doorbell kernels and collective
+preparation code from FlashInfer/b12x; its upstream Apache-2.0 license is
+retained in `helios/licenses/FlashInfer.txt` and included in binary archives.
 
-The vLLM-derived sampler and DeepSeek recipe assets belong to the source and
-preparation tools. Their existing notices and license texts remain in the source
-tree. They are not part of the native executable's dependency graph.
+The vLLM-derived sampler belongs to the source and preparation tools in this
+repository, while DeepSeek recipe assets live in
+[local-inference-lab/hyperflare-recipes](https://github.com/local-inference-lab/hyperflare-recipes).
+Their notices and license texts remain with their respective source trees and
+are not part of the native executable's dependency graph.
 
 ## Preparation and build dependencies
 
-`pyproject.toml` and `uv.lock` describe the separately installed preparation and
+`pyproject.toml` (alongside `local-inference-lab/hyperflare-recipes`
+for official recipe exports) describes the separately installed preparation and
 test environment, including PyTorch, Transformers, FlashInfer/b12x, CUDA Python
 bindings, and NVIDIA CUDA wheels. Heliopause is a native extension used by that
 Python preparation environment, not a shipped runtime library. These packages
 are installed from their own distributions and retain their own license terms.
 They must be included in a source-repository review, but are not bundled into
-Flare's native binary release. The copied native RoCE proxy described above is
-compiled into the executable on Linux aarch64.
+Flare's native binary release. The native Rust RoCE proxy described above is
+compiled into Linux executables built with the `roce` feature.
 
 Upstream chat templates are fetched from the model repositories during model
 preparation and annotated using the bundled insertion patches. They are not
@@ -73,10 +79,11 @@ part of Flare's source.
 
 ## External runtime libraries
 
-The NVIDIA CUDA driver is loaded from the user's system. Linux aarch64 builds
-also link the system libibverbs and pthread interfaces for RoCE. Platform C/C++
-runtime libraries remain system dependencies for the CLI. The CLI release
-archive packager copies no shared libraries or CUDA SDK components.
+The NVIDIA CUDA driver is loaded from the user's system. Linux builds with the
+`roce` feature dynamically load `libibverbs.so.1` at runtime via `dlopen` (no
+build-time link dependency on `libibverbs`). Platform C/C++ runtime libraries
+remain system dependencies for the CLI. The CLI release archive packager copies
+no shared libraries or CUDA SDK components.
 
 The Windows desktop instead bundles app-local Windows App SDK and Visual C++
 runtime files. Its dependency versions are pinned in
@@ -84,13 +91,15 @@ runtime files. Its dependency versions are pinned in
 `flare-winui/launcher/Cargo.lock`. The CLI notice inventory above does not
 cover the desktop.
 
-The desktop release archive carries the desktop's notices. `packaging/archive.py
---winui-packages` collects the Rust dependency notices of the two desktop
-lockfiles for the archive's target into `third_party/rust/`, and the license and
-notice files of every NuGet package pinned in `flare-winui/packages.config` into
-`third_party/nuget/`. Packaging fails when a pinned crate or NuGet package has
-no license text. The pinned WebView2 package supplies build metadata only; its
-notices are included although none of its files are bundled.
+The Windows release archive carries both `flare.exe` and `flare-app.exe` along
+with their notices. `packaging/archive.py --binary ... --desktop-binary ...
+--winui-packages ...` collects the Rust dependency notices of `flare-cli`,
+`flare-winui/bridge`, and `flare-winui/launcher` for the archive's target into
+`third_party/rust/`, and the license and notice files of every NuGet package
+pinned in `flare-winui/packages.config` into `third_party/nuget/`. Packaging
+fails when a pinned crate or NuGet package has no license text. The pinned
+WebView2 package supplies build metadata only; its notices are included although
+none of its files are bundled.
 
 The Visual C++ runtime DLLs are copied from the newest app-local runtime
 directory, such as `Microsoft.VC143.CRT`, of the Visual Studio installation that
@@ -100,7 +109,7 @@ permits distributing unmodified files from that folder with a program, subject
 to the Visual Studio license terms. Visual Studio supplies no license file
 beside them, and the archive contains none for them.
 
-The single-file `Flare.exe` embeds the bundled runtime but no notices.
+The single-file `flare-app.exe` embeds the bundled runtime but no notices.
 Distribute it inside the release archive.
 
 | System component | Terms and use |
@@ -152,16 +161,19 @@ packager includes LICENSE, NOTICE, this document, adapted-code licenses, native
 dependency notices, and toolchain notices. It copies no Python packages,
 Heliopause extension, model weights, or prepared model assets.
 
-Package the Windows desktop after `scripts/build_winui.ps1 -SingleFile`, from
-the shell that `scripts/dev_windows.ps1` configures, so that `cargo` and `rustc`
-are the toolchain that built it. `--winui-packages` names the directory into
-which the build restored the pinned NuGet packages:
+Package the Windows release archive after building the desktop with
+`scripts/build_winui.ps1 -SingleFile` and building `flare.exe`, from the shell
+that `scripts/dev_windows.ps1` configures, so that `cargo` and `rustc` are the
+toolchain that built them. `--winui-packages` names the directory into which
+the build restored the pinned NuGet packages:
 
 ```powershell
 rustup component add rust-docs
-python packaging/archive.py --binary .local-dev/winui/ARM64/SingleFile/Flare.exe `
+python packaging/archive.py `
+  --binary "$env:LOCALAPPDATA\FlareDev\winui-target\aarch64-pc-windows-msvc\release\flare.exe" `
+  --desktop-binary .local-dev/winui/ARM64/SingleFile/flare-app.exe `
   --target aarch64-pc-windows-msvc --winui-packages .local-dev/native-packages `
   --output flare-windows-arm64.zip
 ```
 
-[Binary releases](docs/release.md) lists the archives a release publishes.
+[Binary releases](docs/packaging-and-release.md#binary-releases) lists the archives a release publishes.

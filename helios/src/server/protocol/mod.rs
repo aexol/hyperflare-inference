@@ -10,7 +10,7 @@ mod decode;
 pub(in crate::server) mod decisions;
 mod encode;
 use super::{inference, observation::ObservationOptions};
-pub(super) use decode::decode;
+pub(super) use decode::{attach_raw_strict_tool_parameters, decode};
 pub(super) use encode::{Encoder, Frame, PromptUsage};
 use serde_json::Value;
 
@@ -28,6 +28,18 @@ impl Protocol {
             "/v1/responses" => Self::Responses,
             "/v1/completions" => Self::Completions,
             _ => Self::Chat,
+        }
+    }
+    pub fn request_metric(self, count: bool) -> usize {
+        if count {
+            4
+        } else {
+            match self {
+                Self::Chat => 0,
+                Self::Completions => 1,
+                Self::Messages => 2,
+                Self::Responses => 3,
+            }
         }
     }
     pub fn error(self, status: axum::http::StatusCode, message: impl std::fmt::Display) -> Value {
@@ -64,6 +76,10 @@ pub(super) struct Decoded {
     pub echo: bool,
     pub observation: ObservationOptions,
     pub metadata: Value,
+    pub text_format: Option<Value>,
+    pub previous_response_id: Option<String>,
+    pub generate: bool,
+    pub instructions: Option<String>,
 }
 
 #[cfg(test)]

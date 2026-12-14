@@ -5,18 +5,25 @@ from hashlib import sha256
 from io import BytesIO
 import pickle
 
-from b12x.preparation import CandidateResourceIneligibleError
-
-from b12x.preparation.session import _coalesce_requests, _declaration_key, _expand_requests, _plans_of
-from b12x.preparation.types import _CompositePlan, _plan_scope
+from b12x.preparation import (
+    CandidateResourceIneligibleError,
+    coalesce_requests,
+    declaration_key,
+    expand_requests,
+    is_composite_plan,
+    iter_plans,
+    plan_compile_jobs,
+    plan_memory_requirements,
+    plan_variants,
+)
 
 
 def portable_declaration(plan):
-    if isinstance(plan, _CompositePlan):
+    if is_composite_plan(plan):
         return (plan.component_id, plan.composite_semantic_version, plan.capacity_metadata, plan.shared,
-                tuple((rows, portable_declaration(child)) for rows, child in plan.variants.items()))
+                tuple((rows, portable_declaration(child)) for rows, child in plan_variants(plan).items()))
     # Placement does not specify a different kernel on equivalent devices.
-    return (*_declaration_key(plan)[:-1], getattr(plan, "shared", False))
+    return (*declaration_key(plan)[:-1], getattr(plan, "shared", False))
 
 
 def local_components(requests):
@@ -35,8 +42,8 @@ def local_components(requests):
             if dependency not in links:
                 raise ValueError(f"unknown preparation dependency {dependency!r} for {name!r}")
             links[root(name)] = root(dependency)
-        for plan in _plans_of(request):
-            other = aliases.setdefault(_declaration_key(plan), name)
+        for plan in iter_plans(request):
+            other = aliases.setdefault(declaration_key(plan), name)
             links[root(name)] = root(other)
 
     groups = {}
@@ -59,8 +66,8 @@ def materialization_key(session, group):
     """
     digest = sha256()
     owners = {}
-    expanded, _ = _expand_requests(group)
-    for equivalent in _coalesce_requests(expanded):
+    expanded, _ = expand_requests(group)
+    for equivalent in coalesce_requests(expanded):
         plan = equivalent[0].plan
         choice = plan.contract.configure(plan.query, device=session.device.identity, override=plan.override)
         configs = (choice.pinned,) if choice.pinned is not None else (
@@ -80,8 +87,7 @@ def materialization_key(session, group):
                     continue
                 seen_plans.add(bound)
                 try:
-                    with _plan_scope(bound):
-                        memory = bound._memory_requirements(config, session.device)
+                    memory = plan_memory_requirements(bound, config, session.device)
                 except CandidateResourceIneligibleError:
                     footprint.append(None)
                     continue
@@ -92,7 +98,7 @@ def materialization_key(session, group):
                     tuple((owners.setdefault(m.key, len(owners)), m.required_nbytes, m.resident_nbytes)
                           for m in memory.persistent),
                 ))
-            jobs = () if None in footprint else tuple(plan._compile_jobs(config, session.device))
+            jobs = () if None in footprint else plan_compile_jobs(plan, config, session.device)
             declaration = (payload, jobs, tuple(footprint))
             # Compiler metadata is acyclic. Equal arguments can nonetheless
             # have different object sharing across ranks; identity memoization

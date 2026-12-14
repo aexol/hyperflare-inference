@@ -12,7 +12,7 @@
 //! rank 0 (destination pages, pins) until every rank's `Done` is in: a rank whose drain can
 //! never be established is quarantined and stops the pool instead.
 
-use std::{collections::HashMap, sync::Arc};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use crate::{Error, Result};
 
@@ -31,12 +31,14 @@ pub(crate) enum RankEvent {
         index: u32,
         result: std::result::Result<(), String>,
         sums: Option<SliceSums>,
+        excluded_wait: Duration,
     },
     Done {
         rank: usize,
         xfer: u64,
         result: std::result::Result<(), String>,
         quarantined: bool,
+        excluded_wait: Duration,
     },
     /// The rank's agent will not use the pool (for instance its registration was not
     /// approved).
@@ -48,6 +50,12 @@ pub(crate) enum RankEvent {
     Detached,
     /// The link failed: nothing more will come from this rank, drained or not.
     Lost { rank: usize, reason: String },
+    /// A peer answered a packed-metadata inspection query.
+    PackedReply {
+        rank: usize,
+        query: u64,
+        result: std::result::Result<Vec<(bool, Option<wire::PackedOffer>)>, String>,
+    },
 }
 
 /// A peer rank's part of a claim.
@@ -57,6 +65,10 @@ pub(crate) struct PeerPart {
     pub(crate) shared: bool,
     /// The agent's `Done`: the rank has drained and covered its slice (or failed).
     pub(crate) done: Option<std::result::Result<(), String>>,
+    /// Instant rank 0 observed this peer's `Done`.
+    pub(crate) done_at: Option<std::time::Instant>,
+    /// Copier wait reported by this peer on successful `Done`.
+    pub(crate) excluded_wait: std::time::Duration,
     /// The agent could not prove it drained.
     pub(crate) quarantined: bool,
     pub(crate) cancelled: bool,
@@ -172,6 +184,9 @@ pub(crate) struct Ranks {
     next_xfer: u64,
     /// Open transfers: owner and rank.
     xfers: HashMap<u64, (XferOwner, usize)>,
+    next_query: u64,
+    /// In-flight packed inspection queries: query id -> owner.
+    queries: HashMap<u64, XferOwner>,
 }
 
 impl Ranks {
@@ -210,6 +225,8 @@ impl Ranks {
                 xfer,
                 shared,
                 done: None,
+                done_at: None,
+                excluded_wait: std::time::Duration::ZERO,
                 quarantined: false,
                 cancelled: false,
             });
@@ -254,6 +271,8 @@ impl Ranks {
             peers,
             next_xfer: 0,
             xfers: HashMap::new(),
+            next_query: 0,
+            queries: HashMap::new(),
         })
     }
 
@@ -287,6 +306,39 @@ impl Ranks {
             State::Attached { mode, .. } => Some(mode),
             _ => None,
         }
+    }
+
+    /// Query every peer rank (`1..world`) for its packed-record offers covering `records`.
+    pub(crate) fn send_packed_query(
+        &mut self,
+        owner: XferOwner,
+        records: Vec<wire::Record>,
+    ) -> std::result::Result<u64, String> {
+        for rank in 1..self.world() {
+            if !matches!(self.peers[rank - 1].state, State::Attached { .. }) {
+                return Err(format!("rank {rank} is not attached"));
+            }
+        }
+        self.next_query += 1;
+        let query = self.next_query;
+        for rank in 1..self.world() {
+            if !self.peers[rank - 1].end.send_rank(Msg::PackedQuery {
+                query,
+                records: records.clone(),
+            }) {
+                return Err(format!("rank {rank}'s link is down"));
+            }
+        }
+        self.queries.insert(query, owner);
+        Ok(query)
+    }
+
+    pub(crate) fn query_owner(&self, query: u64) -> Option<XferOwner> {
+        self.queries.get(&query).copied()
+    }
+
+    pub(crate) fn finish_query(&mut self, query: u64) {
+        self.queries.remove(&query);
     }
 
     /// Start a transfer on `rank`: the next id, bound to the agent's current attachment.
@@ -465,6 +517,7 @@ impl Ranks {
                 ok,
                 error,
                 sums,
+                excluded_wait,
             } => {
                 let result = if ok { Ok(()) } else { Err(error) };
                 events.push(RankEvent::WindowDone {
@@ -473,6 +526,7 @@ impl Ranks {
                     index,
                     result,
                     sums,
+                    excluded_wait,
                 });
             }
             Msg::Done {
@@ -480,12 +534,27 @@ impl Ranks {
                 ok,
                 error,
                 quarantined,
+                excluded_wait,
             } => {
                 events.push(RankEvent::Done {
                     rank,
                     xfer,
                     result: if ok { Ok(()) } else { Err(error) },
                     quarantined,
+                    excluded_wait,
+                });
+            }
+            Msg::PackedReply {
+                query,
+                ok,
+                error,
+                entries,
+            } => {
+                let result = if ok { Ok(entries) } else { Err(error) };
+                events.push(RankEvent::PackedReply {
+                    rank,
+                    query,
+                    result,
                 });
             }
             _ => self.lose(
@@ -551,7 +620,6 @@ mod tests {
         pool::rank::memory_links,
         shared::{Geometry, RankPlanes},
     };
-    use std::time::Duration;
 
     #[test]
     fn an_agent_is_bound_only_after_hello_names_the_pool() {

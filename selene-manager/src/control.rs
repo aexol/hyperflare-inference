@@ -55,11 +55,12 @@ struct UnixConnection {
 impl UnixConnection {
     fn new(stream: UnixStream, pidfd_warning_logged: &mut bool) -> Self {
         let uds = stream.connect_info();
-        let pidfd = if let Some(cred) = uds.peer_cred.filter(|cred| cred.pid() == Some(0)) {
+        let pidfd = if let Some(cred) = uds.peer_cred {
             match peer_pidfd(&stream) {
                 Ok(fd) => Some(Arc::new(fd)),
                 Err(error) => {
-                    if !*pidfd_warning_logged
+                    if cred.pid() == Some(0)
+                        && !*pidfd_warning_logged
                         && cred.uid() == unsafe { libc::geteuid() }
                         && cred.gid() == unsafe { libc::getegid() }
                     {
@@ -318,6 +319,7 @@ pub fn serve(config: Config, stop: Arc<AtomicBool>) -> Result<()> {
         ))
     })?;
     let (commands, receiver) = mpsc::channel::<StoreCommand>(64);
+    store.set_wakeup(commands.clone());
     // Instances on other hosts copy through the data channel, which binds before the
     // pool exists so a taken port fails startup.
     let (channel, channel_events) = match config.data_address()? {
@@ -347,7 +349,7 @@ pub fn serve(config: Config, stop: Arc<AtomicBool>) -> Result<()> {
             crate::proto::v2::Encryption::Plaintext
         },
         transports: pool_transports(&config),
-        channel,
+        channel: channel.clone(),
         regions: Some(regions.clone()),
         held: store.held_flag(),
     };
@@ -456,6 +458,7 @@ pub fn serve(config: Config, stop: Arc<AtomicBool>) -> Result<()> {
                 Some(tokio::spawn(async move {
                     let mut streams = TcpListenerStream::new(listener);
                     let (accepted, incoming) = mpsc::channel(64);
+                    let handshake_permits = Arc::new(tokio::sync::Semaphore::new(64));
                     let mut handshakes = tokio::task::JoinSet::new();
                     let accept = async move {
                         while let Some(stream) = streams.next().await {
@@ -471,15 +474,27 @@ pub fn serve(config: Config, stop: Arc<AtomicBool>) -> Result<()> {
                                     continue;
                                 }
                             };
+                            let Ok(permit) = handshake_permits.clone().acquire_owned().await else {
+                                break;
+                            };
                             let (tls, accepted) = (tls.clone(), accepted.clone());
                             handshakes.spawn(async move {
+                                let _permit = permit;
                                 let conn = match tls {
-                                    Some(config) => tokio_rustls::TlsAcceptor::from(config)
-                                        .accept(stream)
-                                        .await
-                                        .map(|stream| {
-                                            Box::new(stream) as Box<dyn crate::data::channel::Conn>
-                                        }),
+                                    Some(config) => match tokio::time::timeout(
+                                        Duration::from_secs(5),
+                                        tokio_rustls::TlsAcceptor::from(config).accept(stream),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(stream)) => Ok(Box::new(stream)
+                                            as Box<dyn crate::data::channel::Conn>),
+                                        Ok(Err(error)) => Err(error),
+                                        Err(_) => Err(io::Error::new(
+                                            io::ErrorKind::TimedOut,
+                                            "TLS handshake timed out",
+                                        )),
+                                    },
                                     None => {
                                         Ok(Box::new(stream) as Box<dyn crate::data::channel::Conn>)
                                     }
@@ -537,6 +552,9 @@ pub fn serve(config: Config, stop: Arc<AtomicBool>) -> Result<()> {
         // A local-server error must not leave the network listener waiting for a stop that no
         // signal will set.
         serve_stop.notify_one();
+        if let Some(hub) = &channel {
+            hub.shutdown();
+        }
         pool_task.abort();
         if let Some(task) = network_task {
             let _ = task.await;
@@ -694,16 +712,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unix_connect_info_leaves_visible_pid_unwatched() {
+    async fn unix_connect_info_watches_visible_pid_when_supported() {
         let path =
             std::env::temp_dir().join(format!("selene-peer-pidfd-{}.sock", std::process::id()));
         let listener = tokio::net::UnixListener::bind(&path).unwrap();
         let client = UnixStream::connect(&path).await.unwrap();
         let (stream, _) = listener.accept().await.unwrap();
         fs::remove_file(path).unwrap();
-        match peer_pidfd(&stream) {
+        let pidfd_supported = match peer_pidfd(&stream) {
             Err(error) if error.raw_os_error() == Some(libc::ENOPROTOOPT) => {
-                eprintln!("SO_PEERPIDFD unavailable; checking the visible-pid path");
+                eprintln!("SO_PEERPIDFD unavailable; checking the visible-pid fallback");
+                false
             }
             result => {
                 let pidfd = result.unwrap();
@@ -711,8 +730,9 @@ mod tests {
                     unsafe { libc::fcntl(pidfd.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC,
                     0
                 );
+                true
             }
-        }
+        };
         let mut warning_logged = false;
         let connection = UnixConnection::new(stream, &mut warning_logged);
         let info = connection.connect_info();
@@ -721,7 +741,7 @@ mod tests {
             Some(std::process::id() as i32)
         );
         assert!(info.uds.peer_addr.is_some());
-        assert!(info.pidfd.is_none());
+        assert_eq!(info.pidfd.is_some(), pidfd_supported);
         assert!(!warning_logged);
         drop(client);
     }

@@ -160,6 +160,7 @@ pub(crate) struct Engine {
     drain_started: Option<Instant>,
     pub(crate) closing: bool,
     filler: Option<hostfill::HostFiller>,
+    meta_worker: Option<hostfill::MetaWorker>,
     /// The registered slots windows of a session without shared memory pass through.
     pub(crate) net: Option<Arc<Staging>>,
     pub(crate) net_events: Arc<net::Events>,
@@ -204,6 +205,7 @@ impl Engine {
             drain_started: None,
             closing: false,
             filler: None,
+            meta_worker: None,
             net: None,
             attachment: None,
             net_events,
@@ -337,7 +339,16 @@ impl Engine {
         };
         self.dial = None;
         self.announce.end_session();
-        self.out.clear();
+        for msg in self.out.drain(..) {
+            if let Some(m) = msg.m
+                && matches!(
+                    m,
+                    Out::FenceAck(_) | Out::ExportEnd(_) | Out::WindowReleased(_)
+                )
+            {
+                self.owed.push(m);
+            }
+        }
         if let Some(regions) = sess.regions {
             self.draining.push(regions);
         }
@@ -546,13 +557,19 @@ impl Engine {
 
     /// Drain cannot be established: keep every pin, mapping and registration
     /// for the life of the process and report it.
-    fn quarantine(&mut self) {
+    pub(crate) fn quarantine(&mut self) {
         if self.quarantined {
             return;
         }
         self.quarantined = true;
         self.shared.set_quarantined();
         for regions in self.draining.drain(..) {
+            std::mem::forget(regions);
+        }
+        if let Some(regions) = self.sess.as_mut().and_then(|sess| sess.regions.take()) {
+            std::mem::forget(regions);
+        }
+        if let Some(super::shm::Attachment::Shm { regions, .. }) = self.attachment.take() {
             std::mem::forget(regions);
         }
         if let Some(staging) = self.net.take() {
@@ -569,19 +586,40 @@ impl Engine {
     /// Poll the copier, submit queued jobs, and send resync chunks and notices.
     /// Returns whether another call has more to do right away.
     pub(crate) fn pump(&mut self, now: Instant) -> bool {
+        self.pump_flow(now, true)
+    }
+
+    /// Poll the copier and host fillers, optionally pausing index resync/notice
+    /// emission when the outbound channel has no headroom.
+    pub(crate) fn pump_flow(&mut self, now: Instant, flow_index: bool) -> bool {
         self.collect_net();
         self.collect_ranks();
-        for (owner, result) in poll_jobs(&self.copier, &mut self.jobs) {
+        self.collect_outbound_fills();
+        self.collect_meta_results();
+        for (owner, result, active_elapsed) in poll_jobs(&self.copier, &mut self.jobs) {
+            if let Owner::Claim { claim, window } = owner {
+                self.requester.note_claim_job_replied(
+                    claim,
+                    window,
+                    result.is_ok(),
+                    active_elapsed,
+                );
+            }
             self.copy_done(owner, result);
         }
         self.submit_pending();
-        let more = self.flow_index();
+        let more = if flow_index { self.flow_index() } else { false };
         let _ = now;
         more
     }
 
     fn submit_pending(&mut self) {
-        for (owner, result) in submit_pending(&self.copier, &mut self.pending, &mut self.jobs) {
+        let failed = submit_pending(&self.copier, &mut self.pending, &mut self.jobs);
+        for (owner, result) in failed {
+            if let Owner::Claim { claim, window } = owner {
+                self.requester
+                    .note_claim_job_replied(claim, window, false, None);
+            }
             self.copy_done(owner, result);
         }
     }
@@ -594,6 +632,9 @@ impl Engine {
     }
 
     pub(crate) fn queue_job(&mut self, job: Job, owner: Owner) -> JobId {
+        if let Owner::Claim { claim, window } = owner {
+            self.requester.note_claim_job_submitted(claim, window);
+        }
         queue_job(&mut self.next_job, &mut self.pending, job, owner)
     }
 
@@ -676,11 +717,12 @@ impl Engine {
                     index,
                     result,
                     sums,
+                    excluded_wait,
                 } => {
                     let owner = self.ranks.as_ref().and_then(|r| r.owner(xfer));
                     match owner {
                         Some((XferOwner::Claim(claim), _)) => {
-                            self.on_peer_window_done(claim, rank, index, result)
+                            self.on_peer_window_done(claim, rank, index, result, excluded_wait)
                         }
                         Some((owner, _)) => {
                             let result = self.outbound(owner).and_then(|out| {
@@ -701,6 +743,7 @@ impl Engine {
                     xfer,
                     result,
                     quarantined,
+                    excluded_wait,
                 } => {
                     let owner = self.ranks.as_mut().and_then(|r| {
                         let owner = r.owner(xfer);
@@ -709,7 +752,7 @@ impl Engine {
                     });
                     match owner {
                         Some((XferOwner::Claim(claim), _)) => {
-                            self.on_peer_done(claim, rank, result, quarantined)
+                            self.on_peer_done(claim, rank, result, quarantined, excluded_wait)
                         }
                         Some((owner, _)) => {
                             if let Some(out) = self.outbound(owner) {
@@ -727,7 +770,27 @@ impl Engine {
                         None => {}
                     }
                 }
-                RankEvent::Attached | RankEvent::Detached => {}
+                RankEvent::Attached => {}
+                RankEvent::Detached => {
+                    self.abort_gathering_exports();
+                    self.abort_gathering_puts();
+                }
+                RankEvent::PackedReply {
+                    rank,
+                    query,
+                    result,
+                } => {
+                    let owner = self.ranks.as_ref().and_then(|r| r.query_owner(query));
+                    match owner {
+                        Some(XferOwner::Export(id)) => {
+                            self.on_export_packed_reply(id, rank, query, result)
+                        }
+                        Some(XferOwner::Put(id)) => {
+                            self.on_put_packed_reply(id, rank, query, result)
+                        }
+                        _ => {}
+                    }
+                }
                 RankEvent::Lost { rank, reason } => self.rank_lost(
                     rank,
                     &format!("the link to rank {rank} failed ({reason}); the pool is off"),
@@ -753,6 +816,8 @@ impl Engine {
     /// A peer rank's link failed: whatever it was doing, nothing can show it stopped.
     fn rank_lost(&mut self, rank: usize, message: &str) {
         eprintln!("warning: {message}");
+        self.abort_gathering_exports();
+        self.abort_gathering_puts();
         let open = self
             .ranks
             .as_ref()
@@ -802,6 +867,35 @@ impl Engine {
             filler.collect(&mut done);
         }
         done
+    }
+
+    pub(crate) fn submit_meta_job(&mut self, job: hostfill::MetaJob) -> bool {
+        if self.meta_worker.is_none() {
+            match hostfill::MetaWorker::start(self.shared.wake.clone()) {
+                Ok(worker) => self.meta_worker = Some(worker),
+                Err(_) => return false,
+            }
+        }
+        self.meta_worker
+            .as_ref()
+            .is_some_and(|worker| worker.submit(job))
+    }
+
+    fn collect_meta_results(&mut self) {
+        let mut done = Vec::new();
+        if let Some(worker) = &self.meta_worker {
+            worker.collect(&mut done);
+        }
+        for item in done {
+            match item.owner {
+                hostfill::MetaOwner::Put(id) => {
+                    self.on_put_meta_done(id, item.query, item.result);
+                }
+                hostfill::MetaOwner::Export(id) => {
+                    self.on_export_meta_done(id, item.query, item.result);
+                }
+            }
+        }
     }
 
     pub(crate) fn goodbye(&mut self) {
@@ -854,11 +948,14 @@ pub(crate) fn submit_pending<O>(
 pub(crate) fn poll_jobs<O>(
     copier: &SharedCopier,
     jobs: &mut HashMap<JobId, O>,
-) -> Vec<(O, crate::Result<()>)> {
+) -> Vec<(O, crate::Result<()>, Option<Duration>)> {
     let mut replies = Vec::new();
     copier.lock().unwrap().poll(&mut replies);
     replies
         .into_iter()
-        .filter_map(|reply| jobs.remove(&reply.id).map(|owner| (owner, reply.result)))
+        .filter_map(|reply| {
+            jobs.remove(&reply.id)
+                .map(|owner| (owner, reply.result, reply.active_elapsed))
+        })
         .collect()
 }

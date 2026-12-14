@@ -16,7 +16,10 @@
 //! is reported only after the stream has drained, so destination ids are
 //! quiescent when the scheduler frees them. The model stream never waits on
 //! these streams: host-observed completion orders later model work after the
-//! copies.
+//! copies. When a loaded model contains CUDA graphs with in-graph peer-to-peer
+//! Copy Engine nodes, offload batches coordinate with those graphs through
+//! [`super::CopyEngineGate`] so host copies never overlap peer-copy graphs on
+//! the same devices while leaving single-GPU and non-peer-copy models ungated.
 //!
 //! Copies within one batch execute in no defined order, so a job may not name
 //! a page id or a slab address twice: either would be two writes to one range
@@ -27,10 +30,14 @@
 //! and only clone the job message per rank on the submitting thread.
 
 use std::{
+    cell::Cell,
     collections::HashMap,
-    sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TrySendError},
+    },
     thread::JoinHandle,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use flare_selene::{
@@ -42,6 +49,8 @@ use flare_selene::{
 
 mod codec;
 mod gpu_codec;
+pub(crate) use codec::SharedGpuCodecs;
+pub(crate) use gpu_codec::GpuRankCodec;
 use crate::cuda::{Event, Stream};
 
 pub use crate::cuda::{BATCH_BYTES, BATCH_ENTRIES};
@@ -72,6 +81,7 @@ struct RankReply {
     rank: usize,
     result: Result<()>,
     bytes: u64,
+    active_elapsed: Duration,
 }
 
 struct Pending {
@@ -80,6 +90,7 @@ struct Pending {
     bytes: u64,
     error: Option<Error>,
     started: Instant,
+    active_elapsed: Duration,
 }
 
 /// One contiguous copy of at most [`BATCH_BYTES`].
@@ -99,11 +110,23 @@ pub(crate) struct Descriptor {
 /// `part` resolves a slab identity to this rank's GPU address, with the planes
 /// at their offsets relative to the rank's first plane. Without a part, the
 /// addresses describe an already GPU-addressable cross-rank record.
+#[cfg(test)]
 pub(crate) fn expand(
     geometry: &CacheGeometry,
     rank: &RankLayout,
     part: Option<&RankPart>,
     job: &Job,
+    descriptors: &mut Vec<Descriptor>,
+) -> Result<()> {
+    expand_with_limit(geometry, rank, part, job, BATCH_BYTES, descriptors)
+}
+
+pub(crate) fn expand_with_limit(
+    geometry: &CacheGeometry,
+    rank: &RankLayout,
+    part: Option<&RankPart>,
+    job: &Job,
+    max_batch_bytes: usize,
     descriptors: &mut Vec<Descriptor>,
 ) -> Result<()> {
     descriptors.clear();
@@ -149,15 +172,16 @@ pub(crate) fn expand(
                 plane.unit_address(id),
                 record + offset,
                 plane.unit_bytes,
+                max_batch_bytes,
                 descriptors,
             );
         }
     }
     if let Some((slot, slots)) = &job.row {
         let index = u64::from(slot.0);
-        if index >= geometry.row_capacity {
+        if index == 0 || index >= geometry.row_capacity {
             return Err(invalid(format!(
-                "state slot {index} is outside the cache's {} rows",
+                "state slot {index} is outside the cache's live rows 1..{}",
                 geometry.row_capacity
             )));
         }
@@ -184,6 +208,7 @@ pub(crate) fn expand(
                     geometry.row.unit_address(index) + offset,
                     row,
                     (geometry.row.unit_bytes - offset).min(share),
+                    max_batch_bytes,
                     descriptors,
                 );
             }
@@ -196,6 +221,7 @@ pub(crate) fn expand(
                 geometry.row.unit_address(index),
                 slab_address(slots[0])? + rank.row_offset,
                 geometry.row.unit_bytes,
+                max_batch_bytes,
                 descriptors,
             );
         }
@@ -245,11 +271,13 @@ fn push_unit(
     device: u64,
     host: u64,
     bytes: u64,
+    max_batch_bytes: usize,
     descriptors: &mut Vec<Descriptor>,
 ) {
+    let limit = max_batch_bytes.max(1) as u64;
     let mut offset = 0;
     while offset < bytes {
-        let chunk = (bytes - offset).min(BATCH_BYTES as u64);
+        let chunk = (bytes - offset).min(limit);
         let (destination, source) = match direction {
             Direction::Out => (host + offset, device + offset),
             Direction::In => (device + offset, host + offset),
@@ -263,13 +291,47 @@ fn push_unit(
     }
 }
 
+/// Merge adjacent contiguous copy descriptors (matching both `source + bytes` and
+/// `destination + bytes`, capped at `max_batch_bytes`) to reduce `cuMemcpyBatchAsync_v2`
+/// descriptor counts and CPU driver submission overhead.
+pub(crate) fn coalesce_descriptors(descriptors: &mut Vec<Descriptor>, max_batch_bytes: usize) {
+    if descriptors.len() <= 1 {
+        return;
+    }
+    descriptors.sort_unstable_by_key(|d| (d.source, d.destination));
+    let mut write = 0usize;
+    for read in 1..descriptors.len() {
+        let next = descriptors[read];
+        let prev = &mut descriptors[write];
+        if prev.source.checked_add(prev.bytes as u64) == Some(next.source)
+            && prev.destination.checked_add(prev.bytes as u64) == Some(next.destination)
+            && prev.bytes.saturating_add(next.bytes) <= max_batch_bytes
+        {
+            prev.bytes += next.bytes;
+        } else {
+            write += 1;
+            descriptors[write] = next;
+        }
+    }
+    descriptors.truncate(write + 1);
+}
+
 /// End of the longest run of descriptors from `start` that one batched copy may carry.
+#[cfg(test)]
 pub(crate) fn batch_end(descriptors: &[Descriptor], start: usize) -> usize {
+    batch_end_with_limit(descriptors, start, BATCH_BYTES)
+}
+
+pub(crate) fn batch_end_with_limit(
+    descriptors: &[Descriptor],
+    start: usize,
+    max_batch_bytes: usize,
+) -> usize {
     let mut end = start;
     let mut bytes = 0;
     while end < descriptors.len()
         && end - start < BATCH_ENTRIES
-        && bytes + descriptors[end].bytes <= BATCH_BYTES
+        && bytes + descriptors[end].bytes <= max_batch_bytes
     {
         bytes += descriptors[end].bytes;
         end += 1;
@@ -277,9 +339,205 @@ pub(crate) fn batch_end(descriptors: &[Descriptor], start: usize) -> usize {
     end
 }
 
+pub(super) fn offload_priority(direction: Direction) -> super::OffloadPriority {
+    match direction {
+        Direction::In => super::OffloadPriority::Urgent,
+        Direction::Out => super::OffloadPriority::Background,
+    }
+}
+
+pub(super) fn copy_batch_limit_for_gate(
+    direction: Direction,
+    copy_gate: Option<&super::CopyEngineGate>,
+) -> usize {
+    if direction == Direction::Out {
+        if let Some(gate) = copy_gate {
+            return gate.background_batch_bytes().min(BATCH_BYTES);
+        }
+    }
+    BATCH_BYTES
+}
+
 /// Lower scheduling priority where the host permits it.
 fn lower_priority() {
     crate::os::lower_priority(NICE);
+}
+
+/// Wait for every copy issued on `stream` so far, sleeping on `event` where it
+/// can be recorded and spinning on the stream otherwise.
+pub(super) fn drain_stream(stream: &Stream, event: &Event) {
+    if stream.record(event).is_err() || event.synchronize().is_err() {
+        let _ = stream.synchronize();
+    }
+}
+
+/// Per-worker view of [`super::CopyEngineGate`] that accumulates time spent
+/// blocked waiting for peer-copy graphs to yield so active transfer timing
+/// excludes gate wait without changing call-site arity.
+pub(super) struct TimedGate<'a> {
+    gate: &'a super::CopyEngineGate,
+    wait: Cell<Duration>,
+}
+
+impl<'a> TimedGate<'a> {
+    pub(super) fn new(gate: &'a super::CopyEngineGate) -> Self {
+        Self {
+            gate,
+            wait: Cell::new(Duration::ZERO),
+        }
+    }
+
+    pub(super) fn enter_offload_batch(
+        &self,
+        priority: super::OffloadPriority,
+    ) -> Result<super::copy_gate::OffloadBatchGuard<'a>> {
+        let wait_started = Instant::now();
+        let guard = self
+            .gate
+            .enter_offload_batch(priority)
+            .map_err(|e| invalid(e.to_string()))?;
+        self.wait
+            .set(self.wait.get().saturating_add(wait_started.elapsed()));
+        Ok(guard)
+    }
+
+    pub(super) fn try_enter_offload_batch(
+        &self,
+        priority: super::OffloadPriority,
+    ) -> Result<Option<super::copy_gate::OffloadBatchGuard<'a>>> {
+        self.gate
+            .try_enter_offload_batch(priority)
+            .map_err(|e| invalid(e.to_string()))
+    }
+
+    pub(super) fn would_wait_offload(&self, priority: super::OffloadPriority) -> Result<bool> {
+        self.gate
+            .would_wait_offload(priority)
+            .map_err(|e| invalid(e.to_string()))
+    }
+
+    pub(super) fn gate(&self) -> &super::CopyEngineGate {
+        self.gate
+    }
+
+    pub(super) fn wait(&self) -> Duration {
+        self.wait.get()
+    }
+}
+
+/// Sequences one or more batched Copy Engine transfers with optional [`TimedGate`]
+/// coordination and automatic stream drain on error.
+///
+/// When `copy_gate` is `Some`, each [`Self::batch`] call synchronizes the batch
+/// (draining the stream before releasing the lease on error). Non-urgent batches
+/// acquire and release an offload lease per call; urgent background waves may
+/// retain and carry a single lease across consecutive batches and immediately
+/// queued outbound windows via [`Self::with_lease`] and
+/// [`Self::finish_returning_lease`] while `should_continue_wave()` holds. When
+/// `None`, batches enqueue without intermediate syncs and [`Self::finish`]
+/// performs one sync at window end; dropping before `finish` drains any
+/// already-enqueued ungated batches.
+pub(super) struct GatedCopies<'a, 'g> {
+    stream: &'a Stream,
+    event: &'a Event,
+    copy_gate: Option<&'a TimedGate<'g>>,
+    priority: super::OffloadPriority,
+    lease: Option<super::copy_gate::OffloadBatchGuard<'g>>,
+    needs_drain: bool,
+}
+
+impl<'a, 'g> GatedCopies<'a, 'g> {
+    pub(super) fn new(
+        stream: &'a Stream,
+        event: &'a Event,
+        copy_gate: Option<&'a TimedGate<'g>>,
+        direction: Direction,
+    ) -> Self {
+        Self::with_lease(stream, event, copy_gate, direction, None)
+    }
+
+    pub(super) fn with_lease(
+        stream: &'a Stream,
+        event: &'a Event,
+        copy_gate: Option<&'a TimedGate<'g>>,
+        direction: Direction,
+        lease: Option<super::copy_gate::OffloadBatchGuard<'g>>,
+    ) -> Self {
+        Self {
+            stream,
+            event,
+            copy_gate,
+            priority: offload_priority(direction),
+            lease,
+            needs_drain: false,
+        }
+    }
+
+    /// # Safety
+    /// Every `(destination, source, bytes)` entry must point to live, mapped,
+    /// non-overlapping ranges valid for the duration of the copy.
+    pub(super) unsafe fn batch(
+        &mut self,
+        destinations: &[u64],
+        sources: &[u64],
+        sizes: &[usize],
+    ) -> Result<()> {
+        if let Some(gate) = self.copy_gate {
+            super::copy_gate::OffloadBatchGuard::release_unless_continuing(&mut self.lease, true);
+            if let Some(lease) = &self.lease {
+                lease.record_continued_quantum();
+            } else {
+                self.lease = Some(gate.enter_offload_batch(self.priority)?);
+            }
+            let result = (|| -> Result<()> {
+                unsafe {
+                    self.stream.copy_batch(destinations, sources, sizes)?;
+                }
+                self.stream.record(self.event)?;
+                self.event.synchronize()?;
+                Ok(())
+            })();
+            if result.is_err() {
+                drain_stream(self.stream, self.event);
+            }
+            super::copy_gate::OffloadBatchGuard::release_unless_continuing(
+                &mut self.lease,
+                result.is_ok(),
+            );
+            result
+        } else {
+            self.needs_drain = true;
+            unsafe {
+                self.stream.copy_batch(destinations, sources, sizes)?;
+            }
+            Ok(())
+        }
+    }
+
+    pub(super) fn finish(self) -> Result<()> {
+        let _ = self.finish_returning_lease()?;
+        Ok(())
+    }
+
+    pub(super) fn finish_returning_lease(
+        mut self,
+    ) -> Result<Option<super::copy_gate::OffloadBatchGuard<'g>>> {
+        if self.copy_gate.is_none() {
+            self.stream.record(self.event)?;
+            self.event.synchronize()?;
+        }
+        self.needs_drain = false;
+        Ok(self.lease.take())
+    }
+}
+
+impl Drop for GatedCopies<'_, '_> {
+    fn drop(&mut self) {
+        if self.needs_drain {
+            drain_stream(self.stream, self.event);
+        }
+        self.lease = None;
+    }
 }
 
 struct RankWorker {
@@ -290,6 +548,7 @@ struct RankWorker {
     /// Resolves slab identities to GPU addresses; without it host addresses are
     /// already GPU-addressable, as for memory registered with identical addresses.
     part: Option<RankPart>,
+    copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
     stream: Stream,
     event: Event,
     descriptors: Vec<Descriptor>,
@@ -301,6 +560,7 @@ struct RankWorker {
 impl RankWorker {
     /// Bind the rank's context to the calling thread and size the descriptor
     /// arrays for one window and one batch.
+    #[allow(clippy::too_many_arguments)]
     fn open(
         rank: usize,
         context: usize,
@@ -310,6 +570,7 @@ impl RankWorker {
         decode: Option<flare_selene::codec_copy::DecodeCounters>,
         gpu_cubin: Option<std::sync::Arc<Vec<u8>>>,
         shared_gpu: Option<codec::SharedGpuCodecs>,
+        copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
     ) -> Result<Self> {
         let stream = Stream::open_lowest_priority(context, device)?;
         let event = stream.blocking_event()?;
@@ -327,7 +588,8 @@ impl RankWorker {
                 )
             })
             .transpose()?;
-        let chunks = |bytes: u64| bytes.div_ceil(BATCH_BYTES as u64) as usize;
+        let min_batch_limit = copy_batch_limit_for_gate(Direction::Out, copy_gate.as_deref()) as u64;
+        let chunks = |bytes: u64| bytes.div_ceil(min_batch_limit) as usize;
         let window = geometry
             .planes
             .iter()
@@ -341,6 +603,7 @@ impl RankWorker {
             geometry,
             layout,
             part: None,
+            copy_gate,
             stream,
             event,
             descriptors: Vec::with_capacity(window),
@@ -351,8 +614,14 @@ impl RankWorker {
     }
 
     /// Issue every batch of the job, then wait for the last one; returns the bytes copied.
-    fn run(&mut self, job: &Job) -> Result<u64> {
+    fn run<'g>(
+        &mut self,
+        job: &Job,
+        copy_gate: Option<&TimedGate<'g>>,
+        carried_lease: &mut Option<super::copy_gate::OffloadBatchGuard<'g>>,
+    ) -> Result<u64> {
         if let Some(window) = &job.codec {
+            *carried_lease = None;
             return self
                 .codec
                 .as_mut()
@@ -363,21 +632,38 @@ impl RankWorker {
                     &self.layout,
                     &self.stream,
                     &self.event,
+                    copy_gate,
                     job,
                     window,
                 );
         }
-        expand(
+        let batch_limit = copy_batch_limit_for_gate(job.direction, copy_gate.map(TimedGate::gate));
+        expand_with_limit(
             &self.geometry,
             &self.layout,
             self.part.as_ref(),
             job,
+            batch_limit,
             &mut self.descriptors,
         )?;
+        coalesce_descriptors(&mut self.descriptors, batch_limit);
+        let initial_lease = if job.direction == Direction::Out {
+            carried_lease.take()
+        } else {
+            *carried_lease = None;
+            None
+        };
+        let mut copies = GatedCopies::with_lease(
+            &self.stream,
+            &self.event,
+            copy_gate,
+            job.direction,
+            initial_lease,
+        );
         let mut start = 0;
         let mut bytes = 0u64;
         while start < self.descriptors.len() {
-            let end = batch_end(&self.descriptors, start);
+            let end = batch_end_with_limit(&self.descriptors, start, batch_limit);
             if end == start {
                 return Err(invalid("copy descriptor exceeds the batch byte limit"));
             }
@@ -394,48 +680,110 @@ impl RankWorker {
             // the id checks in `expand`, and the submitting store keeps every
             // slab mapped, registered, and unchanged until this job's reply.
             unsafe {
-                self.stream
-                    .copy_batch(&self.destinations, &self.sources, &self.sizes)?;
+                copies.batch(&self.destinations, &self.sources, &self.sizes)?;
             }
             start = end;
         }
-        self.stream.record(&self.event)?;
-        self.event.synchronize()?;
+        *carried_lease = copies.finish_returning_lease()?;
         Ok(bytes)
     }
 
     /// Wait for every copy issued so far, sleeping on the blocking event where
     /// it can be recorded and spinning on the stream otherwise.
     fn drain(&self) {
-        if self.stream.record(&self.event).is_err() || self.event.synchronize().is_err() {
-            let _ = self.stream.synchronize();
-        }
+        drain_stream(&self.stream, &self.event);
     }
 
     fn serve(mut self, jobs: Receiver<Job>, replies: Sender<RankReply>) {
-        for job in jobs {
-            let (result, bytes) = match self.run(&job) {
+        let rank = self.rank;
+        let copy_gate = self.copy_gate.take();
+        serve_jobs_with_lease(rank, copy_gate, jobs, replies, |job, gate, carried| {
+            match self.run(job, gate, carried) {
                 Ok(bytes) => (Ok(()), bytes),
                 Err(error) => {
                     // Drain the stream before reporting, so destination ids
                     // are quiescent when the caller frees them.
                     self.drain();
+                    *carried = None;
                     (Err(error), 0)
                 }
-            };
-            let reply = RankReply {
-                id: job.id,
-                window: job.window,
-                rank: self.rank,
-                result,
-                bytes,
-            };
-            if replies.send(reply).is_err() {
-                break;
             }
-        }
+        });
         self.drain();
     }
+}
+
+/// Worker loop shared by production [`RankWorker::serve`] and CPU tests.
+///
+/// Measures active per-rank execution time starting after `job` is dequeued
+/// from `jobs` and ending before sending [`RankReply`], subtracting any time
+/// spent blocked in [`TimedGate::enter_offload_batch`]. Carries an active
+/// urgent background wave lease only into an immediately queued outbound job;
+/// drops the lease before blocking on `jobs.recv()`, on inbound jobs, or on
+/// errors.
+fn serve_jobs_with_lease<F>(
+    rank: usize,
+    copy_gate: Option<Arc<super::CopyEngineGate>>,
+    jobs: Receiver<Job>,
+    replies: Sender<RankReply>,
+    mut execute: F,
+) where
+    F: for<'g> FnMut(
+        &Job,
+        Option<&TimedGate<'g>>,
+        &mut Option<super::copy_gate::OffloadBatchGuard<'g>>,
+    ) -> (Result<()>, u64),
+{
+    let gate_ref = copy_gate.as_deref();
+    let mut carried: Option<super::copy_gate::OffloadBatchGuard<'_>> = None;
+    let mut next_job = jobs.recv().ok();
+    while let Some(job) = next_job {
+        if job.direction != Direction::Out {
+            carried = None;
+        }
+        let timed_gate = gate_ref.map(TimedGate::new);
+        let started = Instant::now();
+        let (result, bytes) = execute(&job, timed_gate.as_ref(), &mut carried);
+        let gate_wait = timed_gate.as_ref().map_or(Duration::ZERO, TimedGate::wait);
+        let active_elapsed = started.elapsed().saturating_sub(gate_wait);
+        super::copy_gate::OffloadBatchGuard::release_unless_continuing(
+            &mut carried,
+            result.is_ok(),
+        );
+        let reply = RankReply {
+            id: job.id,
+            window: job.window,
+            rank,
+            result,
+            bytes,
+            active_elapsed,
+        };
+        if replies.send(reply).is_err() {
+            break;
+        }
+        // Only carry an urgent background wave lease into an immediately queued
+        // outbound job; always drop before blocking on `jobs.recv()`.
+        next_job = if carried.is_some() {
+            match jobs.try_recv() {
+                Ok(queued) if queued.direction == Direction::Out => Some(queued),
+                Ok(queued) => {
+                    carried = None;
+                    Some(queued)
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    carried = None;
+                    jobs.recv().ok()
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    carried = None;
+                    None
+                }
+            }
+        } else {
+            jobs.recv().ok()
+        };
+    }
+    drop(carried);
 }
 
 impl Transfers {
@@ -446,6 +794,7 @@ impl Transfers {
         parts: Vec<Option<RankPart>>,
         gpu_cubins: &[std::sync::Arc<Vec<u8>>],
         shared_gpu: Option<codec::SharedGpuCodecs>,
+        copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
     ) -> Result<Self> {
         if contexts.is_empty() || contexts.len() != geometry.len() {
             return Err(invalid(format!(
@@ -505,6 +854,7 @@ impl Transfers {
                 .or_else(|| gpu_cubins.first())
                 .cloned();
             let shared_gpu = shared_gpu.clone();
+            let copy_gate = copy_gate.clone();
             let replies = reply_sender.clone();
             let thread = std::thread::Builder::new()
                 .name(format!("flare-offload-{rank}"))
@@ -518,6 +868,7 @@ impl Transfers {
                         decode,
                         gpu_cubin,
                         shared_gpu,
+                        copy_gate,
                     ) {
                         Ok(mut worker) => {
                             worker.part = part;
@@ -616,6 +967,7 @@ impl PageCopier for Transfers {
             bytes: 0,
             error: None,
             started: Instant::now(),
+            active_elapsed: Duration::ZERO,
         };
         let mut accepted = 0;
         if let Some((last, rest)) = self.ranks.split_last_mut() {
@@ -703,14 +1055,24 @@ impl Transfers {
             return;
         };
         pending.bytes += reply.bytes;
-        if let Err(error) = reply.result {
-            pending.error.get_or_insert(error);
+        match reply.result {
+            Ok(()) => {
+                // Ranks run on independent worker threads and CopyEngineGate may
+                // release a late-arriving rank in a subsequent wave, so taking the
+                // slowest rank is an allocation-free concurrent-wave approximation
+                // of parallel multi-rank active copy duration.
+                pending.active_elapsed = pending.active_elapsed.max(reply.active_elapsed);
+            }
+            Err(error) => {
+                pending.error.get_or_insert(error);
+            }
         }
         pending.remaining = pending.remaining.saturating_sub(1);
         if pending.remaining > 0 {
             return;
         }
         if let Some(pending) = self.pending.remove(&key) {
+            let active_elapsed = pending.error.is_none().then_some(pending.active_elapsed);
             replies.push(Reply {
                 id: reply.id,
                 window: reply.window,
@@ -718,6 +1080,7 @@ impl Transfers {
                 result: pending.error.map_or(Ok(()), Err),
                 bytes: pending.bytes,
                 elapsed: pending.started.elapsed(),
+                active_elapsed,
             });
         }
     }
@@ -762,8 +1125,6 @@ mod lifecycle_tests;
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
     #[cfg(feature = "runtime-core")]
     use flare_selene::testing::pattern as fill;
@@ -1072,6 +1433,29 @@ mod tests {
             )
             .is_err()
         );
+        let mut null_slot = job(Direction::Out);
+        null_slot.row = Some((StateSlotId(0), vec![0x30000]));
+        assert!(
+            expand(
+                &ranks[0],
+                &layout.ranks[0],
+                None,
+                &null_slot,
+                &mut descriptors
+            )
+            .is_err()
+        );
+        null_slot.direction = Direction::In;
+        assert!(
+            expand(
+                &ranks[0],
+                &layout.ranks[0],
+                None,
+                &null_slot,
+                &mut descriptors
+            )
+            .is_err()
+        );
         let mut null_slab = job(Direction::In);
         null_slab.pages[0].1 = 0;
         assert!(
@@ -1201,7 +1585,6 @@ mod tests {
     #[test]
     fn poll_merges_rank_replies_and_keeps_the_first_error() {
         let (mut transfers, sender) = detached(2);
-        let started = Instant::now();
         for (id, window) in [(JobId(1), 0), (JobId(1), 1)] {
             transfers.pending.insert(
                 (id, window),
@@ -1210,42 +1593,60 @@ mod tests {
                     remaining: 2,
                     bytes: 0,
                     error: None,
-                    started,
+                    started: Instant::now(),
+                    active_elapsed: Duration::ZERO,
                 },
             );
         }
-        let reply = |id, window, rank, result, bytes| RankReply {
+        let reply = |id, window, rank, result, bytes, active_elapsed| RankReply {
             id,
             window,
             rank,
             result,
             bytes,
+            active_elapsed,
         };
         let mut replies = Vec::new();
-        sender.send(reply(JobId(1), 0, 1, Ok(()), 100)).unwrap();
-        sender.send(reply(JobId(1), 1, 0, Ok(()), 7)).unwrap();
+        sender
+            .send(reply(JobId(1), 0, 1, Ok(()), 100, Duration::from_millis(2)))
+            .unwrap();
+        sender
+            .send(reply(JobId(1), 1, 0, Ok(()), 7, Duration::from_millis(5)))
+            .unwrap();
         transfers.poll(&mut replies);
         assert!(replies.is_empty());
         assert_eq!(transfers.in_flight(), 2);
         assert_eq!(transfers.ranks[1].outstanding, 0);
         assert_eq!(transfers.ranks[0].outstanding, 0);
         sender
-            .send(reply(JobId(1), 0, 0, Err(invalid("first")), 0))
+            .send(reply(
+                JobId(1),
+                0,
+                0,
+                Err(invalid("first")),
+                0,
+                Duration::from_millis(50),
+            ))
             .unwrap();
-        sender.send(reply(JobId(1), 1, 1, Ok(()), 8)).unwrap();
+        sender
+            .send(reply(JobId(1), 1, 1, Ok(()), 8, Duration::from_millis(3)))
+            .unwrap();
         transfers.poll(&mut replies);
         assert_eq!(replies.len(), 2);
         let failed = replies.iter().find(|reply| reply.window == 0).unwrap();
         assert_eq!(failed.id, JobId(1));
         assert_eq!(failed.direction, Direction::Out);
         assert_eq!(failed.bytes, 100);
+        assert_eq!(failed.active_elapsed, None);
         assert_eq!(failed.result.as_ref().unwrap_err().to_string(), "first");
         let finished = replies.iter().find(|reply| reply.window == 1).unwrap();
         assert!(finished.result.is_ok());
         assert_eq!(finished.bytes, 15);
-        assert!(finished.elapsed >= Duration::ZERO);
+        assert_eq!(finished.active_elapsed, Some(Duration::from_millis(5)));
         assert_eq!(transfers.in_flight(), 0);
-        sender.send(reply(JobId(42), 0, 0, Ok(()), 1)).unwrap();
+        sender
+            .send(reply(JobId(42), 0, 0, Ok(()), 1, Duration::from_millis(1)))
+            .unwrap();
         transfers.poll(&mut replies);
         assert_eq!(replies.len(), 2);
     }
@@ -1264,6 +1665,7 @@ mod tests {
                 bytes: 0,
                 error: None,
                 started: Instant::now(),
+                active_elapsed: Duration::ZERO,
             },
         );
         let error = transfers.submit(job(Direction::Out)).unwrap_err();
@@ -1342,6 +1744,7 @@ mod tests {
                 rank: 0,
                 result: Ok(()),
                 bytes: 40,
+                active_elapsed: Duration::from_millis(2),
             })
             .unwrap();
         transfers.poll(&mut replies);
@@ -1371,6 +1774,898 @@ mod tests {
         let (sender, receiver) = mpsc::sync_channel(1);
         drop(receiver);
         sender
+    }
+
+    fn spawn_test_transfers<F>(
+        geom: &[CacheGeometry],
+        copy_gate: Option<Arc<crate::offload::CopyEngineGate>>,
+        work: F,
+    ) -> Arc<std::sync::Mutex<Transfers>>
+    where
+        F: Fn(usize, &Job, Option<&TimedGate<'_>>, u64, u64) -> (Result<()>, u64)
+            + Send
+            + Sync
+            + 'static,
+    {
+        let layout = Layout::new(geom).unwrap();
+        let (reply_sender, receiver) = mpsc::channel();
+        let work = Arc::new(work);
+        let mut ranks = Vec::with_capacity(geom.len());
+        for (rank, rank_geometry) in geom.iter().enumerate() {
+            let (sender, jobs) = mpsc::sync_channel::<Job>(QUEUE_DEPTH);
+            let replies = reply_sender.clone();
+            let gate_rank = copy_gate.clone();
+            let work_rank = Arc::clone(&work);
+            let page_bytes = rank_geometry.page_record_bytes();
+            let row_bytes = rank_geometry.row.unit_bytes;
+            let thread = std::thread::spawn(move || {
+                serve_jobs_with_lease(rank, gate_rank, jobs, replies, |job, gate, _| {
+                    work_rank(rank, job, gate, page_bytes, row_bytes)
+                });
+            });
+            ranks.push(RankThread {
+                sender: Some(sender),
+                thread: Some(thread),
+                outstanding: 0,
+            });
+        }
+        Arc::new(std::sync::Mutex::new(Transfers {
+            decode: None,
+            profile: None,
+            receive_profiles: Vec::new(),
+            async_host_codec: None,
+            layout,
+            ranks,
+            receiver,
+            pending: HashMap::new(),
+        }))
+    }
+
+    fn job_bytes(job: &Job, page_bytes: u64, row_bytes: u64) -> u64 {
+        job.pages.len() as u64 * page_bytes + if job.row.is_some() { row_bytes } else { 0 }
+    }
+
+    fn poll_until_stats(
+        store: &mut impl flare_selene::HostStore,
+        events: &mut Vec<flare_selene::StoreEvent>,
+        deadline: Instant,
+        mut done: impl FnMut(&flare_selene::StoreStats) -> bool,
+    ) {
+        while !done(&store.stats()) {
+            assert!(
+                Instant::now() < deadline,
+                "timed out polling store: stats={:?}",
+                store.stats()
+            );
+            store.poll(events).unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn queued_and_poll_delayed_inbound_decouples_active_elapsed_from_wall_clock() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct ReleaseOnDrop(Arc<AtomicBool>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let rank_geom = geometry(64, &[("kv", 1 << 20)], 1 << 20);
+        let geom = vec![rank_geom.clone(), rank_geom];
+
+        // Track blocker arrival atomically with bounded waits, and release via Drop guard
+        // declared after `transfers` so unwinding never deadlocks in `Transfers::drop`.
+        let work_sleep = Duration::from_millis(5);
+        let blocker_arrived = Arc::new(AtomicUsize::new(0));
+        let blocker_release = Arc::new(AtomicBool::new(false));
+        let probe_started = Arc::new(AtomicUsize::new(0));
+        let ba = Arc::clone(&blocker_arrived);
+        let br = Arc::clone(&blocker_release);
+        let ps = Arc::clone(&probe_started);
+        let transfers = spawn_test_transfers(&geom, None, move |_rank, job, _gate, pb, rb| {
+            if job.direction == Direction::Out && job.id == JobId(999) {
+                ba.fetch_add(1, Ordering::AcqRel);
+                let worker_deadline = Instant::now() + Duration::from_secs(10);
+                while !br.load(Ordering::Acquire) && Instant::now() < worker_deadline {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                return (Ok(()), 0);
+            }
+            if job.direction == Direction::Out && job.id == JobId(998) {
+                // FIFO worker guarantee: reaching this probe happens-after serve_jobs
+                // sampled started.elapsed() and sent RankReply for JobId(1).
+                ps.fetch_add(1, Ordering::AcqRel);
+                return (Ok(()), 0);
+            }
+            std::thread::sleep(work_sleep);
+            (Ok(()), job_bytes(job, pb, rb))
+        });
+        let release_guard = ReleaseOnDrop(Arc::clone(&blocker_release));
+
+        let mut blocker = job(Direction::Out);
+        blocker.id = JobId(999);
+        blocker.window = 0;
+        blocker.pages.clear();
+        blocker.row = None;
+        transfers.lock().unwrap().submit(blocker).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while blocker_arrived.load(Ordering::Acquire) < 2 {
+            assert!(Instant::now() < deadline, "timed out waiting for rank blockers");
+            std::thread::yield_now();
+        }
+
+        let mut work = job(Direction::In);
+        work.id = JobId(1);
+        work.window = 0;
+        work.pages = vec![(PageId(0), 0x1000), (PageId(1), 0x2000)];
+        work.row = Some((StateSlotId(1), vec![0x3000]));
+        transfers.lock().unwrap().submit(work).unwrap();
+
+        let mut probe = job(Direction::Out);
+        probe.id = JobId(998);
+        probe.window = 0;
+        probe.pages.clear();
+        probe.row = None;
+        transfers.lock().unwrap().submit(probe).unwrap();
+
+        // Hold the blocker while the inbound job sits in sync_channel, wait until the
+        // follow-up probe enters both rank workers (proving serve_jobs already timed
+        // and sent RankReply for JobId(1)), then inject host poll lag.
+        let queue_hold = Duration::from_millis(200);
+        let poll_lag = Duration::from_millis(100);
+        std::thread::sleep(queue_hold);
+        drop(release_guard);
+        while probe_started.load(Ordering::Acquire) < 2 {
+            assert!(Instant::now() < deadline, "timed out waiting for probe after inbound work");
+            std::thread::yield_now();
+        }
+        std::thread::sleep(poll_lag);
+
+        let mut replies = Vec::new();
+        while !replies.iter().any(|r: &Reply| r.id == JobId(1)) {
+            assert!(Instant::now() < deadline);
+            transfers.lock().unwrap().poll(&mut replies);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let reply = replies.into_iter().find(|r| r.id == JobId(1)).unwrap();
+        assert!(reply.result.is_ok());
+        assert_eq!(reply.bytes, 6 * (1 << 20));
+        // Wall-clock Reply::elapsed keeps queue + poll latency (preserving #628 admission pricing).
+        assert!(
+            reply.elapsed >= queue_hold + poll_lag - Duration::from_millis(20),
+            "expected wall elapsed >= queue+poll wait, got {:?}",
+            reply.elapsed
+        );
+        // Reply::active_elapsed includes worker execution while excluding queue and poll wait.
+        let active = reply.active_elapsed.expect("Transfers must report active_elapsed");
+        assert!(
+            active >= work_sleep,
+            "expected active_elapsed >= work time ({work_sleep:?}), got {active:?}"
+        );
+        let excluded = reply.elapsed.saturating_sub(active);
+        assert!(
+            excluded >= queue_hold + poll_lag - Duration::from_millis(20),
+            "expected elapsed - active_elapsed >= queue+poll wait ({:?}), got {excluded:?} (elapsed={:?}, active={active:?})",
+            queue_hold + poll_lag,
+            reply.elapsed
+        );
+        transfers.lock().unwrap().close().unwrap();
+    }
+
+    #[test]
+    fn gated_outbound_quanta_cap_background_d2h_at_4_mib_while_inbound_keeps_16_mib() {
+        let g = geometry(8, &[("kv", 10 << 20)], 10 << 20);
+        let layout = Layout::new(std::slice::from_ref(&g)).unwrap();
+        let mut out_job = job(Direction::Out);
+        out_job.pages = vec![(PageId(0), 0x1000)];
+        out_job.row = None;
+
+        let default_gate = crate::offload::CopyEngineGate::new();
+        let limit_out_gated = copy_batch_limit_for_gate(Direction::Out, Some(&default_gate));
+        assert_eq!(
+            limit_out_gated,
+            crate::offload::copy_gate::GATED_BACKGROUND_BATCH_BYTES
+        );
+        assert_eq!(copy_batch_limit_for_gate(Direction::Out, None), BATCH_BYTES);
+        assert_eq!(
+            copy_batch_limit_for_gate(Direction::In, Some(&default_gate)),
+            BATCH_BYTES
+        );
+
+        let mut descs = Vec::new();
+        expand_with_limit(
+            &g,
+            &layout.ranks[0],
+            None,
+            &out_job,
+            limit_out_gated,
+            &mut descs,
+        )
+        .unwrap();
+        assert_eq!(descs.len(), 3);
+        assert_eq!(descs[0].bytes, 4 << 20);
+        assert_eq!(descs[1].bytes, 4 << 20);
+        assert_eq!(descs[2].bytes, 2 << 20);
+        assert_eq!(batch_end_with_limit(&descs, 0, limit_out_gated), 1);
+
+        let mut in_job = out_job.clone();
+        in_job.direction = Direction::In;
+        expand_with_limit(
+            &g,
+            &layout.ranks[0],
+            None,
+            &in_job,
+            copy_batch_limit_for_gate(Direction::In, Some(&default_gate)),
+            &mut descs,
+        )
+        .unwrap();
+        assert_eq!(descs.len(), 1);
+        assert_eq!(descs[0].bytes, 10 << 20);
+
+        // Explicit 16 MiB override coalesces full 16 MiB outbound descriptors, while a
+        // non-power-of-two override (3 MiB) splits and packs descriptors cleanly.
+        let wide_gate =
+            crate::offload::CopyEngineGate::with_background_batch_bytes(Some(16 << 20)).unwrap();
+        assert_eq!(copy_batch_limit_for_gate(Direction::Out, Some(&wide_gate)), 16 << 20);
+        assert_eq!(copy_batch_limit_for_gate(Direction::In, Some(&wide_gate)), BATCH_BYTES);
+        expand_with_limit(
+            &g,
+            &layout.ranks[0],
+            None,
+            &out_job,
+            copy_batch_limit_for_gate(Direction::Out, Some(&wide_gate)),
+            &mut descs,
+        )
+        .unwrap();
+        assert_eq!(descs.len(), 1);
+        assert_eq!(descs[0].bytes, 10 << 20);
+
+        let custom_gate =
+            crate::offload::CopyEngineGate::with_background_batch_bytes(Some(3 << 20)).unwrap();
+        let custom_limit = copy_batch_limit_for_gate(Direction::Out, Some(&custom_gate));
+        assert_eq!(custom_limit, 3 << 20);
+        expand_with_limit(
+            &g,
+            &layout.ranks[0],
+            None,
+            &out_job,
+            custom_limit,
+            &mut descs,
+        )
+        .unwrap();
+        assert_eq!(descs.len(), 4);
+        assert_eq!(
+            descs.iter().map(|d| d.bytes).collect::<Vec<_>>(),
+            vec![3 << 20, 3 << 20, 3 << 20, 1 << 20]
+        );
+    }
+
+    #[test]
+    fn coalesce_descriptors_merges_contiguous_runs_within_batch_limit() {
+        let limit = crate::offload::copy_gate::GATED_BACKGROUND_BATCH_BYTES;
+        let mut descs = vec![
+            Descriptor { source: 0x2000, destination: 0x12000, bytes: 0x1000 },
+            Descriptor { source: 0x1000, destination: 0x11000, bytes: 0x1000 },
+            Descriptor { source: 0x3000, destination: 0x20000, bytes: 0x1000 },
+            Descriptor { source: 0x4000, destination: 0x21000, bytes: 0x2000 },
+            Descriptor { source: 0x100_0000, destination: 0x200_0000, bytes: limit - 4096 },
+            Descriptor {
+                source: 0x100_0000 + (limit - 4096) as u64,
+                destination: 0x200_0000 + (limit - 4096) as u64,
+                bytes: 4096,
+            },
+            Descriptor {
+                source: 0x100_0000 + limit as u64,
+                destination: 0x200_0000 + limit as u64,
+                bytes: 4096,
+            },
+        ];
+        coalesce_descriptors(&mut descs, limit);
+        assert_eq!(
+            descs,
+            vec![
+                Descriptor { source: 0x1000, destination: 0x11000, bytes: 0x2000 },
+                Descriptor { source: 0x3000, destination: 0x20000, bytes: 0x3000 },
+                Descriptor { source: 0x100_0000, destination: 0x200_0000, bytes: limit },
+                Descriptor {
+                    source: 0x100_0000 + limit as u64,
+                    destination: 0x200_0000 + limit as u64,
+                    bytes: 4096,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn copy_engine_gate_wait_excluded_from_active_elapsed_but_kept_in_wall_elapsed() {
+        let gate = Arc::new(crate::offload::CopyEngineGate::new());
+        let rank_geom = geometry(64, &[("kv", 1 << 20)], 1 << 20);
+        let geom = vec![rank_geom];
+        let work_sleep = Duration::from_millis(5);
+        let transfers =
+            spawn_test_transfers(&geom, Some(Arc::clone(&gate)), move |_rank, job, gate, pb, rb| {
+                let _lease = gate
+                    .unwrap()
+                    .enter_offload_batch(offload_priority(job.direction))
+                    .unwrap();
+                std::thread::sleep(work_sleep);
+                (Ok(()), job_bytes(job, pb, rb))
+            });
+        // Declared after `transfers` so unwinding releases the gate before `Transfers::drop` joins.
+        let peer_guard = gate.enter_peer_graph().unwrap();
+
+        let mut work = job(Direction::In);
+        work.id = JobId(7);
+        work.window = 0;
+        work.pages = vec![(PageId(0), 0x1000)];
+        work.row = None;
+        transfers.lock().unwrap().submit(work).unwrap();
+
+        // Wait deterministically until the worker is actually blocked inside CopyEngineGate.
+        gate.wait_offload_waiting(1, Duration::from_secs(10));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let hold = Duration::from_millis(200);
+        let hold_started = Instant::now();
+        std::thread::sleep(hold);
+        let actual_hold = hold_started.elapsed();
+        drop(peer_guard);
+
+        let mut replies = Vec::new();
+        while replies.is_empty() {
+            assert!(Instant::now() < deadline);
+            transfers.lock().unwrap().poll(&mut replies);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(replies.len(), 1);
+        assert!(replies[0].result.is_ok());
+        assert_eq!(replies[0].bytes, 1 << 20);
+        assert!(
+            replies[0].elapsed >= actual_hold.saturating_sub(Duration::from_millis(10)),
+            "expected wall elapsed to retain gate hold ({actual_hold:?}), got {:?}",
+            replies[0].elapsed
+        );
+        let active = replies[0]
+            .active_elapsed
+            .expect("Transfers must report active_elapsed");
+        assert!(
+            active >= work_sleep,
+            "expected active_elapsed >= post-gate work ({work_sleep:?}), got {active:?}"
+        );
+        let excluded = replies[0].elapsed.saturating_sub(active);
+        assert!(
+            excluded >= actual_hold.saturating_sub(Duration::from_millis(20)),
+            "expected elapsed - active_elapsed >= gate hold ({actual_hold:?}), got {excluded:?} (elapsed={:?}, active={active:?})",
+            replies[0].elapsed
+        );
+        transfers.lock().unwrap().close().unwrap();
+    }
+
+    #[test]
+    fn composite_admission_and_nvme_spill_survive_gate_contention_while_stats_keep_wall_rate() {
+        use flare_selene::{
+            HostStore, InboundTicket, StoreEvent, StoreOutcome,
+            composite::CompositeStore,
+            disk::DiskThread,
+            disk_store::{DiskStore, Staged},
+            geometry::fingerprint,
+            memory::MemoryStore,
+            slab::SlabPool,
+            testing::{Ids, TestHistory, checkpoint, directory_lock, test_directory},
+        };
+
+        let Some(directory) = test_directory("composite", "issue741-gate-wait") else {
+            return;
+        };
+        let rank_geom = geometry(64, &[("kv", 1 << 20)], 1 << 20);
+        let geom = vec![rank_geom.clone(), rank_geom];
+        let layout = Layout::new(&geom).unwrap();
+        let fp = fingerprint(&geom);
+        let gate = Arc::new(crate::offload::CopyEngineGate::new());
+
+        let make_transfers = |gate: Arc<crate::offload::CopyEngineGate>| {
+            spawn_test_transfers(&geom, Some(gate), |_rank, job, gate, pb, rb| {
+                let _lease = gate
+                    .unwrap()
+                    .enter_offload_batch(offload_priority(job.direction))
+                    .unwrap();
+                std::thread::sleep(Duration::from_millis(1));
+                (Ok(()), job_bytes(job, pb, rb))
+            })
+        };
+
+        // Tight pool (9 total, 4 intake -> reserve threshold 8) forces immediate NVMe spills.
+        let pool = SlabPool::new(layout.page_record_bytes, 9, 4).unwrap();
+        let mem_transfers = make_transfers(Arc::clone(&gate));
+        let disk_transfers = make_transfers(Arc::clone(&gate));
+        let memory = MemoryStore::new_flat([0x7b; 32], pool.clone(), mem_transfers).unwrap();
+        let disk = DiskStore::new(
+            directory_lock(&directory).unwrap(),
+            [0x7b; 32],
+            fp,
+            1 << 30,
+            geom.clone(),
+            Vec::new(),
+            Box::new(Staged::new(
+                Some(pool),
+                disk_transfers,
+                DiskThread::start("issue741-disk").unwrap(),
+            )),
+        )
+        .unwrap();
+        let mut store = CompositeStore::new(memory, disk).unwrap();
+
+        let mut hist_a = TestHistory::new([0x7b; 32]);
+        hist_a.append(&(1..=128u32).collect::<Vec<_>>(), &[]).unwrap();
+        let mut ids = Ids::new();
+        let mut cp_a = checkpoint(
+            &mut ids,
+            &hist_a,
+            128,
+            None,
+            (0..2).map(PageId).collect(),
+            2,
+            StateSlotId(1),
+        );
+        cp_a.prefill_saved_ns = 100_000_000;
+        assert_eq!(store.store(&cp_a).unwrap(), StoreOutcome::Queued);
+        let mut events = Vec::new();
+        poll_until_stats(
+            &mut store,
+            &mut events,
+            Instant::now() + Duration::from_secs(15),
+            |s| s.disk_records >= 1,
+        );
+
+        // Hold CopyEngineGate until both rank workers are demonstrably blocked inside
+        // enter_offload_batch, then sustain the peer-graph hold for 160 ms.
+        let hit = store.lookup(&hist_a, 0, u64::MAX).unwrap();
+        assert_eq!(
+            hit.tier,
+            flare_selene::Tier::Dram,
+            "expected cp_a to restore from DRAM tier so MemoryStore rate estimators are trained"
+        );
+        let peer_guard = gate.enter_peer_graph().unwrap();
+        store
+            .fetch(
+                hit,
+                InboundTicket {
+                    key: cp_a.key,
+                    pages: (10..12).map(PageId).collect(),
+                    slot: StateSlotId(2),
+                },
+            )
+            .unwrap();
+        let gate_waiter = Arc::clone(&gate);
+        let releaser = std::thread::spawn(move || {
+            gate_waiter.wait_offload_waiting(2, Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(500));
+            drop(peer_guard);
+        });
+        events.clear();
+        poll_until_stats(
+            &mut store,
+            &mut events,
+            Instant::now() + Duration::from_secs(15),
+            |s| s.fetched >= 1,
+        );
+        releaser.join().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, StoreEvent::Fetched { result: Ok(_), .. }))
+        );
+
+        // Wall-clock observability (`stats().inbound_rate`) preserves CopyEngineGate contention:
+        // 6 MiB over >= 500 ms yields <= 12 MiB/s (wall transfer >= 0.50 s > 0.5 * 0.40 s).
+        // Online restore admission pricing (`HostHit::estimated_seconds`) uses `active_inbound_rate`
+        // so gate wait does not cause false `cost_rejected` refusals against idle prefill estimates.
+        let contended_hit = store.lookup(&hist_a, 0, u64::MAX).unwrap();
+        let wall_stats = store.stats();
+        let wall_transfer_seconds = contended_hit.bytes as f64 / wall_stats.inbound_rate.max(1.0);
+        assert!(
+            !flare_selene::worth_restore(wall_transfer_seconds, 0.400),
+            "StoreStats::inbound_rate lost wall-clock gate wait: wall_transfer={wall_transfer_seconds:.4}s (inbound_rate={} B/s)",
+            wall_stats.inbound_rate
+        );
+        assert!(
+            flare_selene::worth_restore(contended_hit.estimated_seconds, 0.400),
+            "online admission pricing must use active_inbound_rate under gate wait: estimated_seconds={:.4}s (active_rate={} B/s, wall_rate={} B/s)",
+            contended_hit.estimated_seconds,
+            wall_stats.active_inbound_rate,
+            wall_stats.inbound_rate
+        );
+
+        // Write-side NVMe spill profitability (#694) uses active transfer rate so a
+        // second profitable checkpoint still spills to NVMe instead of collapsing to 0 (#741).
+        let mut hist_b = TestHistory::new([0x7b; 32]);
+        hist_b
+            .append(&(1001..=1128u32).collect::<Vec<_>>(), &[])
+            .unwrap();
+        let mut cp_b = checkpoint(
+            &mut ids,
+            &hist_b,
+            128,
+            None,
+            (20..22).map(PageId).collect(),
+            2,
+            StateSlotId(3),
+        );
+        cp_b.prefill_saved_ns = 400_000_000;
+        assert_eq!(store.store(&cp_b).unwrap(), StoreOutcome::Queued);
+        poll_until_stats(
+            &mut store,
+            &mut events,
+            Instant::now() + Duration::from_secs(15),
+            |s| s.disk_records >= 2 || s.spill_skipped_unprofitable[0] > 0,
+        );
+        let stats = store.stats();
+        assert_eq!(
+            stats.spill_skipped_unprofitable[0], 0,
+            "NVMe spill was skipped despite fast active copy (wall inbound_rate={} B/s)",
+            stats.inbound_rate
+        );
+        assert!(
+            stats.disk_records >= 2,
+            "expected 2 NVMe disk records, got {}",
+            stats.disk_records
+        );
+
+        store.close().unwrap();
+        drop(store);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn standalone_disk_admission_and_nvme_spill_survive_gate_contention_while_stats_keep_wall_rate() {
+        use flare_selene::{
+            HostStore, InboundTicket, StoreEvent, StoreOutcome,
+            disk::DiskThread,
+            disk_store::{DiskStore, Staged},
+            geometry::fingerprint,
+            slab::SlabPool,
+            testing::{Ids, TestHistory, checkpoint, directory_lock, test_directory},
+        };
+
+        let Some(directory) = test_directory("disk-store", "issue741-standalone-gate-wait") else {
+            return;
+        };
+        let rank_geom = geometry(64, &[("kv", 16 << 10)], 16 << 10);
+        let geom = vec![rank_geom.clone(), rank_geom];
+        let layout = Layout::new(&geom).unwrap();
+        let fp = fingerprint(&geom);
+        let gate = Arc::new(crate::offload::CopyEngineGate::new());
+
+        let disk_transfers =
+            spawn_test_transfers(&geom, Some(Arc::clone(&gate)), |_rank, job, gate, pb, rb| {
+                let _lease = gate
+                    .unwrap()
+                    .enter_offload_batch(offload_priority(job.direction))
+                    .unwrap();
+                std::thread::sleep(Duration::from_millis(1));
+                (Ok(()), job_bytes(job, pb, rb))
+            });
+        let pool = SlabPool::new(layout.page_record_bytes, 8, 8).unwrap();
+        let mut store = DiskStore::new(
+            directory_lock(&directory).unwrap(),
+            [0x7c; 32],
+            fp,
+            1 << 30,
+            geom,
+            Vec::new(),
+            Box::new(Staged::new(
+                Some(pool),
+                disk_transfers,
+                DiskThread::start("issue741-standalone-disk").unwrap(),
+            )),
+        )
+        .unwrap();
+
+        let mut hist_a = TestHistory::new([0x7c; 32]);
+        hist_a.append(&(1..=128u32).collect::<Vec<_>>(), &[]).unwrap();
+        let mut ids = Ids::new();
+        let mut cp_a = checkpoint(
+            &mut ids,
+            &hist_a,
+            128,
+            None,
+            (0..2).map(PageId).collect(),
+            2,
+            StateSlotId(1),
+        );
+        cp_a.prefill_saved_ns = 100_000_000;
+        assert_eq!(store.store(&cp_a).unwrap(), StoreOutcome::Queued);
+        let mut events = Vec::new();
+        poll_until_stats(
+            &mut store,
+            &mut events,
+            Instant::now() + Duration::from_secs(15),
+            |s| s.disk_records >= 1,
+        );
+
+        let hit = store.lookup(&hist_a, 0, u64::MAX).unwrap();
+        assert_eq!(hit.tier, flare_selene::Tier::Nvme);
+        let peer_guard = gate.enter_peer_graph().unwrap();
+        store
+            .fetch(
+                hit,
+                InboundTicket {
+                    key: cp_a.key,
+                    pages: (10..12).map(PageId).collect(),
+                    slot: StateSlotId(2),
+                },
+            )
+            .unwrap();
+        let (gate_hold_ms, prefill_saved_ms) = if cfg!(windows) {
+            (1500, 1200)
+        } else {
+            (500, 400)
+        };
+        let gate_waiter = Arc::clone(&gate);
+        let releaser = std::thread::spawn(move || {
+            gate_waiter.wait_offload_waiting(2, Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(gate_hold_ms));
+            drop(peer_guard);
+        });
+        events.clear();
+        poll_until_stats(
+            &mut store,
+            &mut events,
+            Instant::now() + Duration::from_secs(15),
+            |s| s.fetched >= 1,
+        );
+        releaser.join().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, StoreEvent::Fetched { result: Ok(_), .. }))
+        );
+
+        let contended_hit = store.lookup(&hist_a, 0, u64::MAX).unwrap();
+        let wall_stats = store.stats();
+        let wall_transfer_seconds = contended_hit.bytes as f64 / wall_stats.inbound_rate.max(1.0);
+        assert!(
+            !flare_selene::worth_restore(
+                wall_transfer_seconds,
+                prefill_saved_ms as f64 / 1000.0,
+            ),
+            "standalone DiskStore stats().inbound_rate lost wall-clock wait: wall_transfer={wall_transfer_seconds:.4}s (inbound_rate={} B/s)",
+            wall_stats.inbound_rate
+        );
+        assert!(
+            flare_selene::worth_restore(
+                contended_hit.estimated_seconds,
+                prefill_saved_ms as f64 / 1000.0,
+            ),
+            "standalone DiskStore online admission must use active_inbound_rate under gate wait: estimated_seconds={:.4}s (active_rate={} B/s, wall_rate={} B/s)",
+            contended_hit.estimated_seconds,
+            wall_stats.active_inbound_rate,
+            wall_stats.inbound_rate
+        );
+
+        let mut hist_b = TestHistory::new([0x7c; 32]);
+        hist_b
+            .append(&(2001..=2128u32).collect::<Vec<_>>(), &[])
+            .unwrap();
+        let mut cp_b = checkpoint(
+            &mut ids,
+            &hist_b,
+            128,
+            None,
+            (20..22).map(PageId).collect(),
+            2,
+            StateSlotId(3),
+        );
+        cp_b.prefill_saved_ns = prefill_saved_ms * 1_000_000;
+        assert_eq!(store.store(&cp_b).unwrap(), StoreOutcome::Queued);
+        poll_until_stats(
+            &mut store,
+            &mut events,
+            Instant::now() + Duration::from_secs(15),
+            |s| s.disk_records >= 2 || s.spill_skipped_unprofitable[0] > 0,
+        );
+        let stats = store.stats();
+        assert_eq!(
+            stats.spill_skipped_unprofitable[0], 0,
+            "standalone DiskStore NVMe spill was skipped despite fast active copy (wall inbound_rate={} B/s)",
+            stats.inbound_rate
+        );
+        assert!(
+            stats.disk_records >= 2,
+            "expected 2 standalone DiskStore records, got {}",
+            stats.disk_records
+        );
+
+        store.close().unwrap();
+        drop(store);
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn disk_store_concurrent_burst_under_copy_engine_gate_avoids_cost_rejection() {
+        use flare_selene::{
+            HostStore, InboundTicket, StoreEvent, StoreOutcome,
+            disk::DiskThread,
+            disk_store::{DiskStore, RECORDS_IN_FLIGHT, Staged},
+            geometry::fingerprint,
+            slab::SlabPool,
+            testing::{Ids, TestHistory, checkpoint, directory_lock, test_directory},
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let Some(directory) = test_directory("disk-store", "issue741-concurrent-burst") else {
+            return;
+        };
+        let rank_geom = geometry(64, &[("kv", 16 << 10)], 16 << 10);
+        let geom = vec![rank_geom.clone(), rank_geom];
+        let layout = Layout::new(&geom).unwrap();
+        let fp = fingerprint(&geom);
+        let gate = Arc::new(crate::offload::CopyEngineGate::new());
+        let slow_active = Arc::new(AtomicBool::new(false));
+        let slow_flag = Arc::clone(&slow_active);
+
+        let disk_transfers =
+            spawn_test_transfers(&geom, Some(Arc::clone(&gate)), move |_rank, job, gate, pb, rb| {
+                let _lease = gate
+                    .unwrap()
+                    .enter_offload_batch(offload_priority(job.direction))
+                    .unwrap();
+                let work_ms = if slow_flag.load(Ordering::Relaxed) {
+                    260
+                } else {
+                    1
+                };
+                std::thread::sleep(Duration::from_millis(work_ms));
+                (Ok(()), job_bytes(job, pb, rb))
+            });
+        let burst = RECORDS_IN_FLIGHT;
+        let pool = SlabPool::new(layout.page_record_bytes, burst * 4, burst * 4).unwrap();
+        let mut store = DiskStore::new(
+            directory_lock(&directory).unwrap(),
+            [0x7d; 32],
+            fp,
+            1 << 30,
+            geom,
+            Vec::new(),
+            Box::new(Staged::new(
+                Some(pool),
+                disk_transfers,
+                DiskThread::start("issue741-burst-disk").unwrap(),
+            )),
+        )
+        .unwrap();
+
+        let mut ids = Ids::new();
+        let mut histories = Vec::with_capacity(burst);
+        let mut events = Vec::new();
+        for idx in 0..burst {
+            let mut h = TestHistory::new([0x7d; 32]);
+            let base = (idx as u32 + 1) * 10_000;
+            h.append(&(base..base + 128).collect::<Vec<_>>(), &[])
+                .unwrap();
+            let cp = checkpoint(
+                &mut ids,
+                &h,
+                128,
+                None,
+                vec![PageId(idx as u32 * 2), PageId(idx as u32 * 2 + 1)],
+                2,
+                StateSlotId(idx as u32 + 1),
+            );
+            assert_eq!(store.store(&cp).unwrap(), StoreOutcome::Queued);
+            histories.push((h, cp.key));
+        }
+        poll_until_stats(
+            &mut store,
+            &mut events,
+            Instant::now() + Duration::from_secs(15),
+            |s| s.disk_records >= burst,
+        );
+
+        // Hold CopyEngineGate across all RECORDS_IN_FLIGHT concurrent restores so wall-clock
+        // throughput collapses under peer-graph contention while active copy work stays fast.
+        let peer_guard = gate.enter_peer_graph().unwrap();
+        for (idx, (h, key)) in histories.iter().enumerate() {
+            let hit = store.lookup(h, 0, u64::MAX).unwrap();
+            store
+                .fetch(
+                    hit,
+                    InboundTicket {
+                        key: *key,
+                        pages: vec![
+                            PageId(100 + idx as u32 * 2),
+                            PageId(100 + idx as u32 * 2 + 1),
+                        ],
+                        slot: StateSlotId(10 + idx as u32),
+                    },
+                )
+                .unwrap();
+        }
+        let gate_hold_ms = if cfg!(windows) { 1500 } else { 400 };
+        let prefill_saved_s = if cfg!(windows) { 1.200 } else { 0.350 };
+        let gate_waiter = Arc::clone(&gate);
+        let releaser = std::thread::spawn(move || {
+            gate_waiter.wait_offload_waiting(2, Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(gate_hold_ms));
+            drop(peer_guard);
+        });
+        events.clear();
+        poll_until_stats(
+            &mut store,
+            &mut events,
+            Instant::now() + Duration::from_secs(20),
+            |s| s.fetched >= burst as u64,
+        );
+        releaser.join().unwrap();
+
+        let burst_stats = store.stats();
+        let probe_hit = store.lookup(&histories[0].0, 0, u64::MAX).unwrap();
+        let wall_seconds = probe_hit.bytes as f64 / burst_stats.inbound_rate.max(1.0);
+        assert!(
+            !flare_selene::worth_restore(wall_seconds, prefill_saved_s),
+            "wall-clock inbound_rate must reflect concurrent gate contention: wall={wall_seconds:.4}s (inbound_rate={})",
+            burst_stats.inbound_rate
+        );
+        // Zero false cost rejections across every record immediately after the burst.
+        let rejected = histories
+            .iter()
+            .filter(|(h, _)| {
+                let hit = store.lookup(h, 0, u64::MAX).unwrap();
+                !flare_selene::worth_restore(hit.estimated_seconds, prefill_saved_s)
+            })
+            .count();
+        assert_eq!(
+            rejected, 0,
+            "concurrent burst under CopyEngineGate contention must not cost-reject active-fast restores (active_rate={}, wall_rate={})",
+            burst_stats.active_inbound_rate, burst_stats.inbound_rate
+        );
+
+        // Genuine slow active transfers (no gate hold) still depress active_inbound_rate and reject.
+        slow_active.store(true, Ordering::Relaxed);
+        for seq in 0..3usize {
+            let (h, key) = &histories[seq];
+            let hit = store.lookup(h, 0, u64::MAX).unwrap();
+            let before = store.stats().fetched;
+            store
+                .fetch(
+                    hit,
+                    InboundTicket {
+                        key: *key,
+                        pages: vec![
+                            PageId(200 + seq as u32 * 2),
+                            PageId(200 + seq as u32 * 2 + 1),
+                        ],
+                        slot: StateSlotId(20 + seq as u32),
+                    },
+                )
+                .unwrap();
+            events.clear();
+            poll_until_stats(
+                &mut store,
+                &mut events,
+                Instant::now() + Duration::from_secs(15),
+                |s| s.fetched > before,
+            );
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, StoreEvent::Fetched { result: Ok(_), .. }))
+            );
+        }
+        let slow_hit = store.lookup(&histories[0].0, 0, u64::MAX).unwrap();
+        assert!(
+            !flare_selene::worth_restore(slow_hit.estimated_seconds, 0.350),
+            "genuine slow active copy must still fail worth_restore: estimated={:.4}s (active_rate={})",
+            slow_hit.estimated_seconds,
+            store.stats().active_inbound_rate
+        );
+
+        store.close().unwrap();
+        drop(store);
+        let _ = std::fs::remove_dir_all(directory);
     }
 
     #[cfg(feature = "runtime-core")]
@@ -1596,12 +2891,19 @@ mod tests {
             "row {target_slot} differs from row {source_slot}"
         );
 
-        for (id, slot) in [(capacity, 0), (0, rank.row_capacity as u32)] {
+        for (index, (id, slot)) in [
+            (capacity, 1),
+            (0, 0),
+            (0, rank.row_capacity as u32),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             transfers
                 .submit(Job {
                     codec: None,
                     replication: Default::default(),
-                    id: JobId(3 + u64::from(slot != 0)),
+                    id: JobId(3 + index as u64),
                     window: 0,
                     direction: Direction::Out,
                     pages: vec![(PageId(id), page_slabs[0])],
@@ -1927,6 +3229,43 @@ mod tests {
         }
         transfers.close().unwrap();
         drop(transfers);
+
+        // Also exercise the gated transfer path: holding a PeerGraphGuard must defer
+        // offload batches until dropped, and the transfer must complete cleanly once released.
+        let gate = std::sync::Arc::new(crate::offload::CopyEngineGate::new());
+        let mut gated = Copiers::with_gate(Vec::new(), Some(std::sync::Arc::clone(&gate)))
+            .start(&contexts, geometry.clone(), Some(&pool))
+            .unwrap();
+        let peer_guard = gate.enter_peer_graph().unwrap();
+        gated
+            .submit(Job {
+                codec: None,
+                replication: Default::default(),
+                id: JobId(3),
+                window: 0,
+                direction: Direction::Out,
+                pages: sources
+                    .iter()
+                    .zip(&slabs)
+                    .map(|(id, slab)| (PageId(*id), *slab))
+                    .collect(),
+                row: Some((StateSlotId(1), vec![row_slab])),
+            })
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        let mut early = Vec::new();
+        gated.poll(&mut early);
+        assert!(
+            early.is_empty(),
+            "gated offload transfer completed while PeerGraphGuard was held"
+        );
+        drop(peer_guard);
+        let reply = wait(&mut gated);
+        assert!(reply.result.is_ok(), "{:?}", reply.result);
+        assert_eq!(reply.bytes, unit_bytes);
+        gated.close().unwrap();
+        drop(gated);
+
         drop(pool);
         let released = free();
         for rank in 0..2 {
@@ -2031,18 +3370,156 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn serve_jobs_with_lease_carries_urgent_outbound_and_drops_on_empty_inbound_or_error() {
+        use std::sync::Mutex;
+
+        let gate = Arc::new(crate::offload::CopyEngineGate::new());
+        gate.set_background_urgent(true);
+        gate.set_urgent_wave_deadline_for_test(Some(Duration::from_secs(5)));
+
+        let (job_tx, job_rx) = mpsc::channel::<Job>();
+        let (reply_tx, reply_rx) = mpsc::channel::<RankReply>();
+        // Records (window, had_carried_lease_on_entry) for each executed job.
+        let observed = Arc::new(Mutex::new(Vec::<(u32, bool)>::new()));
+        let obs = Arc::clone(&observed);
+        let gate_worker = Arc::clone(&gate);
+
+        let worker = std::thread::spawn(move || {
+            serve_jobs_with_lease(0, Some(gate_worker), job_rx, reply_tx, |job, gate, carried| {
+                let had_carried = carried.is_some();
+                obs.lock().unwrap().push((job.window, had_carried));
+                let gate = gate.expect("test attaches CopyEngineGate");
+                if job.window == 4 {
+                    // Simulate error while holding a carried lease: serve_jobs_with_lease
+                    // must drop the lease on Err so waiting peer graphs unblock.
+                    return (Err(invalid("simulated outbound copy failure")), 0);
+                }
+                if job.direction == Direction::Out {
+                    if let Some(lease) = carried.as_ref() {
+                        lease.record_continued_quantum();
+                    } else {
+                        *carried = Some(
+                            gate.enter_offload_batch(crate::offload::OffloadPriority::Background)
+                                .unwrap(),
+                        );
+                        gate.gate()
+                            .set_urgent_wave_deadline_for_test(Some(Duration::from_secs(5)));
+                    }
+                } else {
+                    assert!(
+                        !had_carried,
+                        "inbound job must drop any carried outbound lease before execute"
+                    );
+                    let _urgent = gate
+                        .enter_offload_batch(crate::offload::OffloadPriority::Urgent)
+                        .unwrap();
+                }
+                (Ok(()), 64)
+            });
+        });
+
+        let make_job = |window: u32, direction: Direction| {
+            let mut j = job(direction);
+            j.window = window;
+            j
+        };
+
+        // Case 1: Hold a peer graph while queueing two outbound jobs so job 1 is
+        // guaranteed to be queued before job 0 completes. Job 0 acquires the lease,
+        // job 1 receives it via `try_recv()`, then job 1 sees `Empty` and drops the
+        // lease before blocking on `jobs.recv()`.
+        let hold = gate.enter_peer_graph().unwrap();
+        job_tx.send(make_job(0, Direction::Out)).unwrap();
+        job_tx.send(make_job(1, Direction::Out)).unwrap();
+        gate.wait_offload_waiting(1, Duration::from_secs(5));
+        drop(hold);
+        let r0 = reply_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let r1 = reply_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(r0.result.is_ok() && r1.result.is_ok());
+        assert_eq!((r0.window, r1.window), (0, 1));
+        // Lease MUST have been dropped when `try_recv()` saw Empty, so a peer graph enters
+        // immediately without blocking.
+        let peer_after_empty = gate.enter_peer_graph().unwrap();
+        drop(peer_after_empty);
+        // 1 initial lease acquisition (job 0) + 1 continued quantum (job 1) = 2 quanta.
+        assert_eq!(gate.stats().background_quanta, 2);
+
+        // Case 2: Queue Out -> In while holding a peer graph; job 2 acquires the
+        // lease, and `try_recv()` drops it when dequeuing inbound job 3.
+        let hold = gate.enter_peer_graph().unwrap();
+        job_tx.send(make_job(2, Direction::Out)).unwrap();
+        job_tx.send(make_job(3, Direction::In)).unwrap();
+        gate.wait_offload_waiting(1, Duration::from_secs(5));
+        drop(hold);
+        let r2 = reply_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let r3 = reply_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(r2.result.is_ok() && r3.result.is_ok());
+        assert_eq!((r2.window, r3.window), (2, 3));
+        assert_eq!(gate.stats().background_quanta, 3);
+
+        // Case 3: Queue Out (window 5) -> Out error (window 4) while holding a peer
+        // graph; job 5 carries its lease into job 4, and job 4's Err drops the lease
+        // cleanly so a subsequent peer graph enters immediately.
+        let hold = gate.enter_peer_graph().unwrap();
+        job_tx.send(make_job(5, Direction::Out)).unwrap();
+        job_tx.send(make_job(4, Direction::Out)).unwrap();
+        gate.wait_offload_waiting(1, Duration::from_secs(5));
+        drop(hold);
+        let r5 = reply_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let r4 = reply_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(r5.result.is_ok());
+        assert!(r4.result.is_err());
+        let peer_after_err = gate.enter_peer_graph().unwrap();
+        drop(peer_after_err);
+        assert_eq!(gate.stats().background_quanta, 4);
+
+        drop(job_tx);
+        worker.join().unwrap();
+
+        assert_eq!(
+            *observed.lock().unwrap(),
+            vec![
+                (0, false),
+                (1, true),
+                (2, false),
+                (3, false),
+                (5, false),
+                (4, true),
+            ]
+        );
+    }
 }
 
 pub(crate) struct Copiers {
     gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
     shared_gpu: codec::SharedGpuCodecs,
+    copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
 }
 
 impl Copiers {
+    #[cfg(test)]
     pub(crate) fn new(gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>) -> Self {
+        Self::with_gate(gpu_cubins, None)
+    }
+
+    pub(crate) fn with_gate(
+        gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
+        copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
+    ) -> Self {
+        Self::with_shared_gpu_codecs(gpu_cubins, Default::default(), copy_gate)
+    }
+
+    pub(crate) fn with_shared_gpu_codecs(
+        gpu_cubins: Vec<std::sync::Arc<Vec<u8>>>,
+        shared_gpu: codec::SharedGpuCodecs,
+        copy_gate: Option<std::sync::Arc<super::CopyEngineGate>>,
+    ) -> Self {
         Self {
             gpu_cubins,
-            shared_gpu: Default::default(),
+            shared_gpu,
+            copy_gate,
         }
     }
 
@@ -2064,6 +3541,7 @@ impl Copiers {
             parts,
             &self.gpu_cubins,
             Some(self.shared_gpu.clone()),
+            self.copy_gate.clone(),
         )
     }
 }

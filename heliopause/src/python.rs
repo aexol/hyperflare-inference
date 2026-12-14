@@ -235,6 +235,26 @@ pub(crate) fn execution_manifest(value: &Bound<'_, PyAny>) -> PyResult<Execution
                 .map(|value| value.extract::<usize>()).transpose()?.unwrap_or(0),
             prefill_capacity: field!(graph, "prefill_capacity", usize),
             estimated_duration_ns: field!(graph, "estimated_duration_ns", u64),
+            output_bindings: match graph.get_item("output_bindings") {
+                Ok(bindings) if !bindings.is_none() => {
+                    let mut parsed = Vec::new();
+                    for item in bindings.try_iter()? {
+                        let item = item?;
+                        parsed.push(helios_core::execution::OutputReadback {
+                            buffer_name: field!(item, "buffer_name", String),
+                            rank_zero_only: item
+                                .get_item("rank_zero_only")
+                                .ok()
+                                .filter(|v| !v.is_none())
+                                .map(|v| v.extract::<bool>())
+                                .transpose()?
+                                .unwrap_or(false),
+                        });
+                    }
+                    parsed
+                }
+                _ => Vec::new(),
+            },
             input_bindings,
             tuned_bindings,
         });
@@ -311,8 +331,21 @@ pub(crate) fn execution_manifest(value: &Bound<'_, PyAny>) -> PyResult<Execution
         Err(error) if error.is_instance_of::<pyo3::exceptions::PyKeyError>(value.py()) => {}
         Err(error) => return Err(error),
     }
+    match value.get_item("async_transfers") {
+        Ok(channels) if !channels.is_none() => {
+            if channels.try_iter()?.next().is_some() {
+                return Err(PyValueError::new_err(
+                    "async transfer channels require native core serving (export a core and serve with flare run)",
+                ));
+            }
+        }
+        Ok(_) => {}
+        Err(error) if error.is_instance_of::<pyo3::exceptions::PyKeyError>(value.py()) => {}
+        Err(error) => return Err(error),
+    }
     Ok(ExecutionManifest {
         collectives: None,
+        async_transfers: None,
         engram: crate::embedding_tables::binding(value)?,
         cache: None,
         offload: None,
@@ -328,6 +361,9 @@ pub(crate) fn execution_manifest(value: &Bound<'_, PyAny>) -> PyResult<Execution
         input_frame_bytes: field!(value, "input_frame_bytes", usize),
         buffers,
         graphs,
+        async_transfer_channels: 0,
+        queued_upload_module: None,
+        peer_copy_graphs: Vec::new(),
         tuning_graphs,
         persistent_workers,
     })
@@ -565,7 +601,7 @@ fn serve_tensor_parallel_rank(
 #[cfg(target_os = "linux")]
 #[pyclass(name = "RankSupervisor", module = "flare_heliopause")]
 struct NativeRankSupervisor {
-    supervisor: Mutex<crate::processes::RankSupervisor>,
+    supervisor: crate::processes::RankSupervisor,
 }
 
 #[cfg(target_os = "linux")]
@@ -574,37 +610,24 @@ impl NativeRankSupervisor {
     #[new]
     fn new(pids: Vec<i32>) -> PyResult<Self> {
         Ok(Self {
-            supervisor: Mutex::new(
-                crate::processes::RankSupervisor::new(&pids)
-                    .map_err(|e| PyValueError::new_err(e.to_string()))?,
-            ),
+            supervisor: crate::processes::RankSupervisor::new(&pids)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
         })
     }
 
     #[pyo3(signature = (timeout_ms=30000))]
-    fn begin_shutdown(&self, timeout_ms: u64) -> PyResult<()> {
-        self.supervisor
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .begin_shutdown(Duration::from_millis(timeout_ms))
+    fn begin_shutdown(&self, py: Python<'_>, timeout_ms: u64) -> PyResult<()> {
+        py.detach(|| self.supervisor.begin_shutdown(Duration::from_millis(timeout_ms)))
             .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
     fn finish_shutdown(&self, py: Python<'_>) -> PyResult<()> {
-        py.detach(|| {
-            self.supervisor
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .finish_shutdown()
-        })
-        .map_err(|e| PyRuntimeError::new_err(e.to_string()))
+        py.detach(|| self.supervisor.finish_shutdown())
+            .map_err(|e| PyRuntimeError::new_err(e.to_string()))
     }
 
-    fn abort(&self, reason: &str) {
-        self.supervisor
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .abort(reason)
+    fn abort(&self, py: Python<'_>, reason: &str) {
+        py.detach(|| self.supervisor.abort(reason))
     }
 }
 
@@ -677,7 +700,9 @@ fn flare_heliopause(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<NativeServer>()?;
     module.add_function(wrap_pyfunction!(current_context, module)?)?;
     module.add_function(wrap_pyfunction!(memory_inventory, module)?)?;
+    module.add_function(wrap_pyfunction!(roce_devices, module)?)?;
     module.add_function(wrap_pyfunction!(roce_gid_index, module)?)?;
+    crate::roce::register(module)?;
     module.add_function(wrap_pyfunction!(serve_tensor_parallel_rank, module)?)?;
     #[cfg(target_os = "linux")]
     module.add_function(wrap_pyfunction!(bind_parent_lifetime, module)?)?;
@@ -701,18 +726,55 @@ fn memory_inventory(py: Python<'_>) -> PyResult<Bound<'_, pyo3::types::PyDict>> 
     Ok(result)
 }
 
-/// This host's RoCE GID index by the rule native serving uses: 3 when every active device has a
-/// RoCEv2 IPv4 GID there, otherwise the lowest index at which one does.
+/// The RoCE devices native serving opens on this host: those `devices` names when it names any,
+/// otherwise every eligible device. A named device that cannot serve is an error naming it.
+#[cfg(target_os = "linux")]
+fn discover_roce(
+    devices: Option<Vec<String>>,
+) -> PyResult<crate::execution::roce_fabric::Fabric> {
+    let selection = crate::execution::roce_fabric::Selection {
+        devices: devices.unwrap_or_default(),
+        ..Default::default()
+    };
+    crate::execution::roce_fabric::discover(&selection)
+        .map_err(|error| PyRuntimeError::new_err(error.to_string()))
+}
+
+/// The first selected RoCE device's GID index by the rule native serving uses: each active device
+/// prefers index 3 when it has a RoCEv2 IPv4 GID there, otherwise its own lowest RoCEv2 IPv4 GID
+/// index. Prefer `roce_devices` when HCAs on the host may have distinct GID indices.
 #[pyfunction]
 fn roce_gid_index() -> PyResult<u32> {
     #[cfg(target_os = "linux")]
     {
-        crate::execution::roce_fabric::discover()
-            .map(|fabric| fabric.gid_index)
-            .map_err(|error| PyRuntimeError::new_err(error.to_string()))
+        discover_roce(None).map(|fabric| fabric.gid_index())
     }
     #[cfg(not(target_os = "linux"))]
     Err(PyRuntimeError::new_err("RoCE preparation requires Linux"))
+}
+
+/// This host's discovered RoCE devices and their per-device RoCEv2 IPv4 GID indices, in the same
+/// name-sorted order as native serving discovery. `devices`, the host's `[roce] devices`
+/// configuration, restricts discovery to the devices it names, as native serving does.
+#[pyfunction]
+#[pyo3(signature = (devices=None))]
+fn roce_devices(devices: Option<Vec<String>>) -> PyResult<Vec<(String, u32)>> {
+    #[cfg(target_os = "linux")]
+    {
+        discover_roce(devices).map(|fabric| {
+            fabric
+                .endpoints
+                .into_iter()
+                .zip(fabric.gid_indices)
+                .map(|(endpoint, gid_index)| (endpoint.name, gid_index))
+                .collect()
+        })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = devices;
+        Err(PyRuntimeError::new_err("RoCE preparation requires Linux"))
+    }
 }
 
 #[cfg(test)]

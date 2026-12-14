@@ -11,7 +11,7 @@ PyTorch.
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field, fields, replace
 import math
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 
 from ignition.components.capacity import request_capacity
@@ -87,6 +87,56 @@ def _restore_checkpoint(cls, values: dict[str, object]) -> "Checkpoint":
     return cls(**values)
 
 
+def validate_relative_path(value: object, label: str = "path") -> str:
+    """Validate that `value` is a canonical relative POSIX path and return it."""
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{label} must be a nonempty relative POSIX path")
+    path = PurePosixPath(value)
+    if not path.parts or "\\" in value or path.is_absolute() or ".." in path.parts or path.as_posix() != value:
+        raise ValueError(f"{label} must be a canonical relative POSIX path: {value!r}")
+    return value
+
+
+@dataclass(frozen=True)
+class CheckpointOverlay:
+    """Declarative layout of a checkpoint packaged as an overlay on a carrier directory.
+
+    `manifest` names the JSON file relative to the checkpoint root whose `schema` field
+    identifies this overlay format and whose nonempty `files` list names every
+    overlay sidecar file and its expected byte size (`{"path": ..., "bytes": ...}`).
+    `assets_subdir` names the relative subdirectory holding the carrier
+    safetensors index and frontend assets, or empty string when those files stay
+    at the checkpoint root. `required_files` lists additional relative paths,
+    resolved from the checkpoint root, that must exist for a snapshot to be
+    complete.
+
+    Preparation receives the checkpoint root so recipes can load overlay sidecars
+    beside the carrier. Callers probe unknown roots with
+    `read_overlay_manifest(...)` and resolve carrier and frontend assets for a
+    declared overlay fail-closed through `ResolvedModel.assets(hub_cache)`,
+    `checkpoint_assets_root(...)`, or `prepare_frontend(..., overlay=...)`.
+    Format-specific manifest validation stays in the recipe.
+    """
+
+    manifest: str
+    schema: str
+    assets_subdir: str = ""
+    required_files: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        validate_relative_path(self.manifest, "overlay manifest")
+        if not isinstance(self.schema, str) or not self.schema:
+            raise ValueError("overlay schema must be a nonempty string")
+        if not isinstance(self.assets_subdir, str):
+            raise ValueError("overlay assets_subdir must be a string")
+        if self.assets_subdir:
+            validate_relative_path(self.assets_subdir, "overlay assets_subdir")
+        if not isinstance(self.required_files, tuple):
+            raise ValueError("overlay required_files must be a tuple of relative paths")
+        for path in self.required_files:
+            validate_relative_path(path, "overlay required file")
+
+
 @dataclass(frozen=True)
 class Checkpoint:
     """One qualified checkpoint revision and where its stored tensors reside."""
@@ -120,12 +170,17 @@ class Checkpoint:
     # `context`; None uses the recipe's `context`. Recipes may declare it statically or derive
     # it from checkpoint metadata in `Recipe.inspect_replacement`.
     context: int | None = None
+    # Overlay packaging specification when this checkpoint packages sidecar files under an
+    # overlay manifest beside carrier assets (at the checkpoint root or in `assets_subdir`).
+    overlay: CheckpointOverlay | None = None
 
     def __post_init__(self):
         if self.context is not None and (
             type(self.context) is not int or not 64 <= self.context < 2**31 or self.context % 64
         ):
             raise ValueError("checkpoint context must be a 64-aligned positive int32")
+        if self.overlay is not None and not isinstance(self.overlay, CheckpointOverlay):
+            raise ValueError("checkpoint overlay must be a CheckpointOverlay or None")
 
     def __reduce__(self):
         return (
@@ -139,8 +194,8 @@ class RankCosts:
     """Device bytes one tensor-parallel rank spends per unit of capacity."""
 
     state_row_bytes: int
-    page_bytes: int
-    graph_bytes: int
+    page_bytes: int = 0
+    graph_bytes: int = 0
     # Global positions per page when ranks share each page's context; the recipe's page size otherwise.
     page_tokens: int | None = None
     # Additional costs of a plan with image slots, for a recipe whose language-only
@@ -210,6 +265,11 @@ class Recipe:
     unregistered checkpoint directory or Hugging Face repository so the recipe
     can inspect alternate weight container metadata and return an adjusted
     `Checkpoint` (or `None` to keep the default scaled estimate).
+    `metadata_dir` is the directory holding `config.json` (or `model_index.json`
+    for plain Diffusers checkpoints without a root `config.json`): the
+    checkpoint root for plain checkpoints, `metadata/` for MXFP4-CSF containers,
+    and `overlay.assets_subdir` (not the overlay root holding `overlay.manifest`)
+    for `CheckpointOverlay` checkpoints with a nonempty `assets_subdir`.
     """
 
     name: str
@@ -220,8 +280,9 @@ class Recipe:
     ranks: Mapping[int, RankCosts]
     prepare: Callable
     usage: Callable
-    sampling_defaults: SamplingDefaults
+    sampling_defaults: SamplingDefaults | None = None
     parameters: RecipeParameters = field(default_factory=RecipeParameters)
+    preparation_capabilities: tuple[tuple[int, int], ...] | None = field(default=None, kw_only=True)
     mapped_host_name: str = ""
     max_images: int = 0
     image_bytes: int = 0
@@ -237,12 +298,21 @@ class Recipe:
     # Whether standalone benchmark preparation prepares text-only graphs without a vision encoder.
     benchmark_language_model_only: bool = False
     inspect_replacement: Callable[[Path, Checkpoint], Checkpoint | None] | None = None
+    # Bytes per rank that the recipe parks in device-visible host memory instead of VRAM,
+    # subtracted from the planner's resident-weight estimate. Called with the world size.
+    host_offload_bytes: Callable[[int], int] | None = None
 
     def __post_init__(self):
+        if type(self.page_tokens) is not int or self.page_tokens < 0:
+            raise ValueError("recipe page_tokens must be a nonnegative integer")
+        if self.sampling_defaults is not None and not isinstance(self.sampling_defaults, SamplingDefaults):
+            raise TypeError("recipe sampling_defaults must be a SamplingDefaults instance or None")
         if not isinstance(self.parameters, RecipeParameters):
             raise TypeError("recipe parameters must be a RecipeParameters instance")
         if self.inspect_replacement is not None and not callable(self.inspect_replacement):
             raise TypeError("recipe inspect_replacement must be callable")
+        if self.host_offload_bytes is not None and not callable(self.host_offload_bytes):
+            raise TypeError("recipe host_offload_bytes must be callable")
         if self.export_repository:
             import re
             if (not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*', self.export_repository)
@@ -271,7 +341,7 @@ class Recipe:
             if (checkpoint.ranks is None) != (checkpoint.plain_ranks is None) or (
                     checkpoint.ranks is not None and set(checkpoint.ranks) != set(checkpoint.plain_ranks)):
                 raise ValueError(f"{checkpoint.alias} declares costs with and without speculation for different sizes")
-            if checkpoint.context is not None and checkpoint.context % self.page_tokens:
+            if self.page_tokens > 0 and checkpoint.context is not None and checkpoint.context % self.page_tokens:
                 raise ValueError(f"{checkpoint.alias} context must be a multiple of the recipe page size ({self.page_tokens})")
 
     @property
@@ -342,8 +412,16 @@ class Recipe:
         method = None if speculation is None else self.speculative_methods.get(speculation.method)
         if method is not None and method.draft_bytes is not None:
             draft_bytes = method.draft_bytes
-        return -(-(total_device + checkpoint.expansion_bytes - checkpoint.draft_bytes
-                   + (draft_bytes if learned else 0)) // world_size)
+        per_rank = -(-(total_device + checkpoint.expansion_bytes - checkpoint.draft_bytes
+                       + (draft_bytes if learned else 0)) // world_size)
+        if self.host_offload_bytes is None:
+            return per_rank
+        parked = self.host_offload_bytes(world_size)
+        if type(parked) is not int or parked < 0:
+            raise ValueError(
+                f"recipe host_offload_bytes({world_size}) must return a nonnegative int, got {parked!r}"
+            )
+        return max(0, per_rank - parked)
 
     def weights_bytes(self, checkpoint: Checkpoint, world_size: int,
                       parameters: RecipeParameters | None = None) -> int:

@@ -12,6 +12,40 @@ pub(super) fn invalid(message: impl Into<String>) -> Error {
     Error::execution(ExecutionError::Manifest, message)
 }
 
+/// Resolved external extent table for one `AsyncTransfer` channel in payload-format cores.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ExternalExtentTable {
+    pub channel: String,
+    pub segments: Vec<String>,
+    pub directory: String,
+}
+
+/// One scattered 2D or 3D slice extracted from each record of a `StridedInitializer`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct StridedField {
+    pub allocation: String,
+    pub destination_offset: usize,
+    pub destination_stride: usize,
+    pub source_offset: usize,
+    pub nbytes: usize,
+    /// Inner repeat count per record (`1` for a single contiguous run per record).
+    pub inner_count: usize,
+    /// Source byte stride between consecutive inner runs when `inner_count > 1` (`0` otherwise).
+    pub inner_source_stride: usize,
+    /// Destination byte stride between consecutive inner runs when `inner_count > 1` (`0` otherwise).
+    pub inner_destination_stride: usize,
+}
+
+/// Fixed-stride source records scattered into destination allocations during payload load.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct StridedInitializer {
+    pub resource: String,
+    pub offset: u64,
+    pub record_stride: usize,
+    pub record_count: usize,
+    pub fields: Vec<StridedField>,
+}
+
 #[derive(Debug)]
 pub(super) struct Core {
     pub resources: HashMap<String, super::protobuf::wire::Span>,
@@ -24,6 +58,83 @@ pub(super) struct Core {
     pub execution: Option<super::protobuf::wire::Execution>,
     pub context: Context,
     pub events: Vec<String>,
+    pub external_extents: Vec<ExternalExtentTable>,
+    pub strided_initializers: Vec<StridedInitializer>,
+}
+
+impl Core {
+    /// Total bytes written into `allocation` by `strided_initializers`.
+    pub(super) fn strided_destination_bytes(&self, allocation: &str) -> usize {
+        let mut total = 0usize;
+        for strided in &self.strided_initializers {
+            for field in &strided.fields {
+                if field.allocation == allocation {
+                    let inner = field.inner_count.max(1);
+                    total = total.saturating_add(
+                        strided
+                            .record_count
+                            .saturating_mul(inner)
+                            .saturating_mul(field.nbytes),
+                    );
+                }
+            }
+        }
+        total
+    }
+
+    /// Total source bytes read from storage by `strided_initializers`.
+    #[cfg(test)]
+    pub(super) fn strided_read_bytes(&self) -> u64 {
+        let mut total = 0u64;
+        for strided in &self.strided_initializers {
+            let bytes = (strided.record_count as u64).saturating_mul(strided.record_stride as u64);
+            total = total.saturating_add(bytes);
+        }
+        total
+    }
+
+    /// Preliminary source-byte estimate for `strided_initializers` that populate allocations in
+    /// `memory`, used to size I/O plans and detect non-empty tiers before chunk collection.
+    ///
+    /// Single-tier initializers count their full record span (`record_count * record_stride`);
+    /// mixed-tier initializers count only the bytes of fields targeting `memory` so each tier's
+    /// sizing estimate stays bounded to its own fields. Exact progress totals and summaries come
+    /// from the planned chunks rather than this estimate.
+    pub(super) fn strided_read_bytes_for(&self, memory: Memory) -> u64 {
+        let mut total = 0u64;
+        for strided in &self.strided_initializers {
+            let mut matching_field_bytes = 0u64;
+            let mut has_match = false;
+            let mut has_other = false;
+            for field in &strided.fields {
+                match self
+                    .allocations
+                    .iter()
+                    .find(|a| a.name == field.allocation)
+                    .map(|a| a.memory)
+                {
+                    Some(m) if m == memory => {
+                        has_match = true;
+                        matching_field_bytes = matching_field_bytes.saturating_add(
+                            (field.inner_count.max(1) as u64).saturating_mul(field.nbytes as u64),
+                        );
+                    }
+                    Some(_) => has_other = true,
+                    None => {}
+                }
+            }
+            if !has_match {
+                continue;
+            }
+            let bytes = if has_other {
+                (strided.record_count as u64).saturating_mul(matching_field_bytes)
+            } else {
+                (strided.record_count as u64).saturating_mul(strided.record_stride as u64)
+            };
+            total = total.saturating_add(bytes);
+        }
+        total
+    }
 }
 
 #[derive(Debug, Default)]
@@ -39,7 +150,7 @@ pub(super) struct Reservation {
     pub nbytes: usize,
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Memory {
     #[default]
     Device,
@@ -106,14 +217,14 @@ impl Allocation {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Module {
     pub name: String,
     pub file: String,
     pub globals: Vec<Global>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Global {
     pub symbol: String,
     pub file: String,
@@ -121,7 +232,7 @@ pub(super) struct Global {
     pub relocations: Vec<Relocation>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Function {
     pub id: usize,
     pub module: String,
@@ -130,19 +241,19 @@ pub(super) struct Function {
     pub attributes: Vec<[i32; 2]>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Reference {
     pub allocation: String,
     pub offset: usize,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RelocationKind {
     Pointer,
     TensorMap,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Relocation {
     pub offset: usize,
     pub target: Reference,
@@ -170,6 +281,206 @@ pub(super) struct Attribute {
     pub value: Blob,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum CooperativeGridPolicy {
+    #[default]
+    Unspecified,
+    ClampLargestAxis,
+    Fixed,
+}
+
+/// `CU_STREAM_MEM_OP_WAIT_VALUE_32` (`cuda.h`).
+pub const CU_STREAM_MEM_OP_WAIT_VALUE_32: u32 = 1;
+/// `CU_STREAM_MEM_OP_WRITE_VALUE_32` (`cuda.h`).
+pub const CU_STREAM_MEM_OP_WRITE_VALUE_32: u32 = 2;
+/// `CU_STREAM_MEM_OP_FLUSH_REMOTE_WRITES` (`cuda.h`).
+pub const CU_STREAM_MEM_OP_FLUSH_REMOTE_WRITES: u32 = 3;
+/// `CU_STREAM_MEM_OP_WAIT_VALUE_64` (`cuda.h`).
+pub const CU_STREAM_MEM_OP_WAIT_VALUE_64: u32 = 4;
+/// `CU_STREAM_MEM_OP_WRITE_VALUE_64` (`cuda.h`).
+pub const CU_STREAM_MEM_OP_WRITE_VALUE_64: u32 = 5;
+/// `CU_STREAM_MEM_OP_BARRIER` (`cuda.h`).
+pub const CU_STREAM_MEM_OP_BARRIER: u32 = 6;
+/// `CU_STREAM_WAIT_VALUE_FLUSH` (`cuda.h`): flush outstanding remote writes after wait.
+pub const CU_STREAM_WAIT_VALUE_FLUSH: u32 = 1 << 30;
+
+/// Validated representation of a CUDA `CUstreamBatchMemOpParams` entry,
+/// parameterized by address type (`Reference` in Helios, `u64` during
+/// Heliopause recording, `&wire::Reference` during reachability).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ValidatedBatchMemOp<A> {
+    Wait32 {
+        address: A,
+        value: u32,
+        flags: u32,
+    },
+    Write32 {
+        address: A,
+        value: u32,
+        flags: u32,
+    },
+    FlushRemoteWrites {
+        flags: u32,
+    },
+    Wait64 {
+        address: A,
+        value: u64,
+        flags: u32,
+    },
+    Write64 {
+        address: A,
+        value: u64,
+        flags: u32,
+    },
+    Barrier {
+        flags: u32,
+    },
+}
+
+impl<A> ValidatedBatchMemOp<A> {
+    pub fn address(&self) -> Option<&A> {
+        match self {
+            Self::Wait32 { address, .. }
+            | Self::Write32 { address, .. }
+            | Self::Wait64 { address, .. }
+            | Self::Write64 { address, .. } => Some(address),
+            Self::FlushRemoteWrites { .. } | Self::Barrier { .. } => None,
+        }
+    }
+
+    pub fn access_width(&self) -> Option<usize> {
+        match self {
+            Self::Wait32 { .. } | Self::Write32 { .. } => Some(4),
+            Self::Wait64 { .. } | Self::Write64 { .. } => Some(8),
+            Self::FlushRemoteWrites { .. } | Self::Barrier { .. } => None,
+        }
+    }
+
+    pub fn validate_flags(&self) -> Result<()> {
+        match *self {
+            Self::Wait32 { flags, .. } | Self::Wait64 { flags, .. } => {
+                if (flags & !CU_STREAM_WAIT_VALUE_FLUSH) > 3 {
+                    return Err(invalid(format!(
+                        "unsupported wait batch mem op flags {flags:#x}"
+                    )));
+                }
+            }
+            Self::Write32 { flags, .. } | Self::Write64 { flags, .. } => {
+                if flags > 1 {
+                    return Err(invalid(format!(
+                        "unsupported write batch mem op flags {flags:#x}"
+                    )));
+                }
+            }
+            Self::FlushRemoteWrites { flags } => {
+                if flags != 0 {
+                    return Err(invalid(format!(
+                        "unsupported flush remote writes batch mem op flags {flags:#x}"
+                    )));
+                }
+            }
+            Self::Barrier { flags } => {
+                if flags > 1 {
+                    return Err(invalid(format!(
+                        "unsupported barrier batch mem op flags {flags:#x}"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Validate node-level `BatchMemOp` invariants shared by export, reachability, and replay.
+pub fn validate_batch_mem_op_header(op_count: usize, node_flags: u32) -> Result<()> {
+    if node_flags != 0 {
+        return Err(invalid(format!(
+            "unsupported batch mem op node flags {node_flags}"
+        )));
+    }
+    if op_count == 0 {
+        return Err(invalid("batch mem op node has no operations"));
+    }
+    Ok(())
+}
+
+/// Validate target alignment shared by export (`aligned_reference`) and load (`validate_aligned_reference`).
+pub fn validate_batch_mem_op_alignment(
+    allocation: &str,
+    alignment: u64,
+    base_address: Option<u64>,
+    offset: u64,
+    width: u64,
+) -> Result<()> {
+    if alignment < width
+        || offset % width != 0
+        || base_address.is_some_and(|addr| addr % width != 0)
+    {
+        return Err(invalid(format!(
+            "batch mem op target {allocation:?}+{offset} is not {width}-byte aligned"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate and classify a single `BatchMemOp` entry against the permanent wire contract.
+pub fn validate_batch_mem_op_entry<A>(
+    operation: u32,
+    address: Option<A>,
+    value: u64,
+    flags: u32,
+) -> Result<ValidatedBatchMemOp<A>> {
+    let op = match operation {
+        CU_STREAM_MEM_OP_WAIT_VALUE_32 => ValidatedBatchMemOp::Wait32 {
+            address: address.ok_or_else(|| invalid("32-bit wait batch mem op lacks address"))?,
+            value: u32::try_from(value)
+                .map_err(|_| invalid("32-bit wait batch mem op value exceeds u32::MAX"))?,
+            flags,
+        },
+        CU_STREAM_MEM_OP_WRITE_VALUE_32 => ValidatedBatchMemOp::Write32 {
+            address: address.ok_or_else(|| invalid("32-bit write batch mem op lacks address"))?,
+            value: u32::try_from(value)
+                .map_err(|_| invalid("32-bit write batch mem op value exceeds u32::MAX"))?,
+            flags,
+        },
+        CU_STREAM_MEM_OP_FLUSH_REMOTE_WRITES => {
+            if address.is_some() || value != 0 {
+                return Err(invalid(
+                    "flush remote writes batch mem op must not carry an address or value",
+                ));
+            }
+            ValidatedBatchMemOp::FlushRemoteWrites { flags }
+        }
+        CU_STREAM_MEM_OP_WAIT_VALUE_64 => ValidatedBatchMemOp::Wait64 {
+            address: address.ok_or_else(|| invalid("64-bit wait batch mem op lacks address"))?,
+            value,
+            flags,
+        },
+        CU_STREAM_MEM_OP_WRITE_VALUE_64 => ValidatedBatchMemOp::Write64 {
+            address: address.ok_or_else(|| invalid("64-bit write batch mem op lacks address"))?,
+            value,
+            flags,
+        },
+        CU_STREAM_MEM_OP_BARRIER => {
+            if address.is_some() || value != 0 {
+                return Err(invalid(
+                    "barrier batch mem op must not carry an address or value",
+                ));
+            }
+            ValidatedBatchMemOp::Barrier { flags }
+        }
+        other => {
+            return Err(invalid(format!(
+                "unsupported batch mem op operation {other}"
+            )));
+        }
+    };
+    op.validate_flags()?;
+    Ok(op)
+}
+
+pub(super) type BatchMemOpKind = ValidatedBatchMemOp<Reference>;
+
 #[derive(Debug)]
 pub(super) enum Node {
     Kernel {
@@ -179,6 +490,7 @@ pub(super) enum Node {
         shared: u32,
         arguments: Vec<Blob>,
         attributes: Vec<Attribute>,
+        cooperative_grid_policy: CooperativeGridPolicy,
     },
     Memset {
         destination: Reference,
@@ -197,6 +509,10 @@ pub(super) enum Node {
     EventWait {
         event: String,
     },
+    BatchMemOp {
+        ops: Vec<BatchMemOpKind>,
+        flags: u32,
+    },
 }
 
 #[derive(Debug)]
@@ -206,7 +522,7 @@ pub(super) struct Edge {
     pub data: [u8; 8],
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Graph {
     pub name: String,
     pub flags: u64,
@@ -214,6 +530,34 @@ pub(super) struct Graph {
     pub node_count: usize,
     pub edge_count: usize,
     pub functions: Vec<usize>,
+    pub min_compute_sms: u32,
+    pub max_cluster_size: u32,
+}
+
+/// `CU_LAUNCH_ATTRIBUTE_COOPERATIVE`: nonzero `u32` enables cooperative grid launch.
+pub(super) const CU_LAUNCH_ATTRIBUTE_COOPERATIVE: i32 = 2;
+
+/// `CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION`: 3D CTA cluster dimensions `(x, y, z)` in `u32` words.
+pub const CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION: i32 = 4;
+
+/// Decode raw `CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION` bytes into total CTAs per cluster.
+///
+/// Returns `Ok(0)` when all three dimensions are zero (unspecified cluster dimension), and an
+/// error if fewer than 12 bytes are provided or the 3D product overflows `u32`.
+pub fn kernel_cluster_size_from_bytes(bytes: &[u8]) -> Result<u32> {
+    if bytes.len() < 12 {
+        return Err(invalid("kernel cluster dimension attribute is truncated"));
+    }
+    let x = u32::from_ne_bytes(bytes[0..4].try_into().unwrap());
+    let y = u32::from_ne_bytes(bytes[4..8].try_into().unwrap());
+    let z = u32::from_ne_bytes(bytes[8..12].try_into().unwrap());
+    if x == 0 && y == 0 && z == 0 {
+        return Ok(0);
+    }
+    x.max(1)
+        .checked_mul(y.max(1))
+        .and_then(|xy| xy.checked_mul(z.max(1)))
+        .ok_or_else(|| invalid("kernel cluster dimension overflows u32"))
 }
 
 pub(super) struct Dependencies {
@@ -304,9 +648,11 @@ impl Core {
                     || a.file.is_some()
                     || !a.data_spans.is_empty()
                     || !a.relocations.is_empty()
-                    || ![0, 1].contains(&s.capacity)
+                    || ![0, 1, 2].contains(&s.capacity)
+                    || (s.pin_in_device && s.capacity != 1)
                     || s.unit_bytes == 0
                     || s.maximum == 0
+                    || s.minimum > s.maximum
                     || s.maximum > i32::MAX as u64
                     || !a.alignment.is_power_of_two()
                     || s.unit_bytes
@@ -457,6 +803,83 @@ impl Core {
         for a in &self.allocations {
             self.validate_relocations(a.nbytes, &a.relocations)?;
         }
+        if !self.strided_initializers.is_empty() {
+            let mut plain_ranges: HashMap<&str, Vec<(u64, u64)>> = HashMap::new();
+            let mut strided_ranges: HashMap<&str, Vec<crate::core::schema::StridedDestination>> =
+                HashMap::new();
+            for a in &self.allocations {
+                if !a.data_spans.is_empty() {
+                    let entry = plain_ranges.entry(a.name.as_str()).or_default();
+                    for [offset, size] in a.spans() {
+                        entry.push((offset as u64, (offset + size) as u64));
+                    }
+                }
+            }
+            for strided in &self.strided_initializers {
+                if strided.resource.is_empty()
+                    || strided.fields.is_empty()
+                    || strided.fields.len() > crate::core::schema::MAX_STRIDED_FIELDS
+                {
+                    return Err(invalid("invalid strided initializer"));
+                }
+                let span = self
+                    .resources
+                    .get(&strided.resource)
+                    .ok_or_else(|| invalid("strided initializer names an absent resource"))?;
+                let slice_avail = span
+                    .nbytes
+                    .checked_sub(strided.offset)
+                    .ok_or_else(|| invalid("strided initializer offset exceeds resource"))?;
+                crate::core::schema::validate_strided_source(
+                    strided.record_stride as u64,
+                    strided.record_count as u64,
+                    slice_avail,
+                )
+                .ok_or_else(|| invalid("strided initializer exceeds its source resource"))?;
+                for field in &strided.fields {
+                    let alloc = self
+                        .allocations
+                        .iter()
+                        .find(|a| a.name == field.allocation)
+                        .ok_or_else(|| invalid("strided initializer names an absent allocation"))?;
+                    if alloc.sizing.is_some() || matches!(alloc.memory, Memory::Peer) {
+                        return Err(invalid(
+                            "strided initializer cannot target runtime-sized or peer allocations",
+                        ));
+                    }
+                    let validated = crate::core::schema::validate_strided_field_3d(
+                        strided.record_stride as u64,
+                        strided.record_count as u64,
+                        field.destination_offset as u64,
+                        field.destination_stride as u64,
+                        field.source_offset as u64,
+                        field.nbytes as u64,
+                        field.inner_count as u64,
+                        field.inner_source_stride as u64,
+                        field.inner_destination_stride as u64,
+                        alloc.nbytes as u64,
+                    )
+                    .ok_or_else(|| invalid("invalid strided initializer field geometry"))?;
+                    strided_ranges
+                        .entry(field.allocation.as_str())
+                        .or_default()
+                        .push(crate::core::schema::StridedDestination {
+                            destination_offset: field.destination_offset as u64,
+                            outer_count: strided.record_count as u64,
+                            outer_stride: field.destination_stride as u64,
+                            inner_count: validated.inner_count,
+                            inner_stride: validated.inner_destination_stride,
+                            nbytes: field.nbytes as u64,
+                        });
+                }
+            }
+            for (name, strided) in &strided_ranges {
+                let plain = plain_ranges.get(name).map_or(&[][..], Vec::as_slice);
+                if !crate::core::schema::validate_allocation_disjointness(plain, strided) {
+                    return Err(invalid("strided initializer destination ranges overlap"));
+                }
+            }
+        }
         let mut modules = HashSet::new();
         for module in &self.modules {
             if module.name.is_empty() || !modules.insert(&module.name) {
@@ -507,6 +930,11 @@ impl Core {
         }
         if let Some(execution) = self.execution.as_ref() {
             super::protobuf::validate_persistent_workers(self, execution)?;
+            super::protobuf::validate_async_transfers(self, execution)?;
+        } else if !self.external_extents.is_empty() {
+            return Err(invalid(
+                "external extent tables require an execution manifest",
+            ));
         }
         Ok(())
     }
@@ -527,6 +955,21 @@ impl Core {
             )));
         }
         Ok(())
+    }
+    fn validate_aligned_reference(&self, r: &Reference, width: usize) -> Result<()> {
+        self.validate_reference(r, width)?;
+        let alloc = self
+            .allocations
+            .iter()
+            .find(|a| a.name == r.allocation)
+            .unwrap();
+        validate_batch_mem_op_alignment(
+            &r.allocation,
+            alloc.alignment as u64,
+            alloc.address,
+            r.offset as u64,
+            width as u64,
+        )
     }
     pub fn validate_relocations(&self, size: usize, values: &[Relocation]) -> Result<()> {
         let mut fields: Vec<_> = values.iter().collect();
@@ -549,6 +992,7 @@ impl Core {
                 block,
                 arguments,
                 attributes,
+                cooperative_grid_policy,
                 ..
             } => {
                 let f = self
@@ -571,6 +1015,7 @@ impl Core {
                     self.validate_relocations(a.data.len(), &a.relocations)?;
                 }
                 let mut ids = HashSet::new();
+                let mut is_cooperative = false;
                 for a in attributes {
                     if ![1, 2, 4, 5, 8, 9, 10, 11, 14].contains(&a.id)
                         || a.value.data.len() != 64
@@ -579,6 +1024,18 @@ impl Core {
                         return Err(invalid("unsupported or duplicate kernel-node attribute"));
                     }
                     self.validate_relocations(64, &a.value.relocations)?;
+                    if a.id == CU_LAUNCH_ATTRIBUTE_COOPERATIVE
+                        && u32::from_ne_bytes(a.value.data[0..4].try_into().unwrap()) != 0
+                    {
+                        is_cooperative = true;
+                    }
+                }
+                if *cooperative_grid_policy != CooperativeGridPolicy::Unspecified
+                    && !is_cooperative
+                {
+                    return Err(invalid(
+                        "cooperative_grid_policy requires a cooperative kernel launch attribute",
+                    ));
                 }
             }
             Node::Memset {
@@ -622,6 +1079,15 @@ impl Core {
                     return Err(invalid("graph waits on an undeclared external event"));
                 }
             }
+            Node::BatchMemOp { ops, flags } => {
+                validate_batch_mem_op_header(ops.len(), *flags)?;
+                for op in ops {
+                    op.validate_flags()?;
+                    if let (Some(address), Some(width)) = (op.address(), op.access_width()) {
+                        self.validate_aligned_reference(address, width)?;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -653,6 +1119,8 @@ mod tests {
             reservations: vec![],
             execution: None,
             context: Context::default(),
+            external_extents: vec![],
+            strided_initializers: vec![],
             graphs: vec![Graph {
                 name: "copy".into(),
                 flags: 0,
@@ -660,6 +1128,8 @@ mod tests {
                 node_count: 2,
                 edge_count: 0,
                 functions: vec![],
+                min_compute_sms: 0,
+                max_cluster_size: 0,
             }],
         }
     }
@@ -736,6 +1206,8 @@ mod tests {
             capacity: 0,
             unit_bytes: 300,
             maximum: 100,
+            minimum: 0,
+            pin_in_device: false,
         });
         assert_eq!(a.extent(), 30208);
         value.reservations.push(Reservation {
@@ -863,5 +1335,634 @@ mod tests {
         value.allocations[0].nbytes = 4000;
         value.allocations[0].data_spans = vec![[0, 4000]];
         assert!(value.validate().is_err());
+    }
+
+    #[test]
+    fn graph_instantiation_flags_accept_auto_free_and_node_priority_only() {
+        let mut value = core();
+        for flags in [0, 1, 8, 9] {
+            value.graphs[0].flags = flags;
+            assert!(value.validate().is_ok(), "flags={flags}");
+        }
+        for flags in [2, 4, 16, u64::MAX] {
+            value.graphs[0].flags = flags;
+            assert!(value.validate().is_err(), "flags={flags}");
+        }
+    }
+
+    #[test]
+    fn sizing_minimum_and_strided_initializers_validate_bounds_and_overlap() {
+        use super::super::protobuf::wire::Sizing;
+
+        let mut value = core();
+        value.allocations[0].address = Some(0x2000_0000_0000);
+        value.allocations[0].nbytes = 0;
+        value.allocations[0].file = None;
+        value.allocations[0].data_spans.clear();
+        value.allocations[0].sizing = Some(Sizing {
+            capacity: 2,
+            unit_bytes: 4096,
+            minimum: 4,
+            maximum: 8,
+            pin_in_device: false,
+        });
+        value.reservations.push(Reservation {
+            address: 0x2000_0000_0000,
+            nbytes: 32768,
+        });
+        value.validate().unwrap();
+        value.allocations[0].sizing.as_mut().unwrap().pin_in_device = true;
+        assert!(value.validate().is_err());
+        value.allocations[0].sizing.as_mut().unwrap().capacity = 0;
+        assert!(value.validate().is_err());
+        value.allocations[0].sizing.as_mut().unwrap().capacity = 1;
+        value.validate().unwrap();
+        value.allocations[0].sizing.as_mut().unwrap().capacity = 2;
+        value.allocations[0].sizing.as_mut().unwrap().pin_in_device = false;
+        value.allocations[0].sizing.as_mut().unwrap().minimum = 9;
+        assert!(value.validate().is_err());
+
+        let mut strided_core = core();
+        strided_core.resources.insert(
+            "strided/0".into(),
+            super::super::protobuf::wire::Span {
+                filename: String::new(),
+                offset: 0,
+                nbytes: 256,
+            },
+        );
+        strided_core.allocations = vec![
+            Allocation {
+                name: "w1".into(),
+                nbytes: 128,
+                alignment: 64,
+                file: None,
+                data_spans: vec![],
+                sources: vec![],
+                relocations: vec![],
+                address: None,
+                memory: Memory::Device,
+                sizing: None,
+            },
+            Allocation {
+                name: "w2".into(),
+                nbytes: 64,
+                alignment: 64,
+                file: None,
+                data_spans: vec![],
+                sources: vec![],
+                relocations: vec![],
+                address: None,
+                memory: Memory::Device,
+                sizing: None,
+            },
+        ];
+        strided_core.strided_initializers.push(StridedInitializer {
+            resource: "strided/0".into(),
+            offset: 0,
+            record_stride: 64,
+            record_count: 4,
+            fields: vec![
+                StridedField {
+                    allocation: "w1".into(),
+                    destination_offset: 0,
+                    destination_stride: 32,
+                    source_offset: 0,
+                    nbytes: 32,
+                    inner_count: 1,
+                    inner_source_stride: 0,
+                    inner_destination_stride: 0,
+                },
+                StridedField {
+                    allocation: "w2".into(),
+                    destination_offset: 0,
+                    destination_stride: 16,
+                    source_offset: 32,
+                    nbytes: 16,
+                    inner_count: 1,
+                    inner_source_stride: 0,
+                    inner_destination_stride: 0,
+                },
+            ],
+        });
+        strided_core.validate().unwrap();
+        assert_eq!(strided_core.strided_destination_bytes("w1"), 128);
+        assert_eq!(strided_core.strided_destination_bytes("w2"), 64);
+        assert_eq!(strided_core.strided_read_bytes(), 256);
+
+        // Overlapping destination span with a contiguous data_span fails.
+        strided_core.allocations[0].file = Some("w1.bin".into());
+        strided_core.allocations[0].data_spans = vec![[32, 16]];
+        assert!(strided_core.validate().is_err());
+    }
+
+    #[test]
+    fn strided_3d_interleaved_column_shards_validate_disjointness_and_byte_totals() {
+        let mut value = core();
+        value.allocations = vec![Allocation {
+            name: "experts".into(),
+            nbytes: 2048,
+            alignment: 64,
+            file: None,
+            data_spans: vec![],
+            sources: vec![],
+            relocations: vec![],
+            address: None,
+            memory: Memory::Device,
+            sizing: None,
+        }];
+        for key in ["strided/0", "strided/1"] {
+            value.resources.insert(
+                key.into(),
+                super::super::protobuf::wire::Span {
+                    filename: String::new(),
+                    offset: 0,
+                    nbytes: 1024,
+                },
+            );
+        }
+        // Two column shards populate 4 experts of [8 rows, 64 bytes/row] = 2048 bytes.
+        let shard = |resource: &str, destination_offset: usize| StridedInitializer {
+            resource: resource.into(),
+            offset: 0,
+            record_stride: 256,
+            record_count: 4,
+            fields: vec![StridedField {
+                allocation: "experts".into(),
+                destination_offset,
+                destination_stride: 512,
+                source_offset: 0,
+                nbytes: 32,
+                inner_count: 8,
+                inner_source_stride: 32,
+                inner_destination_stride: 64,
+            }],
+        };
+        value.strided_initializers.push(shard("strided/0", 0));
+        value.strided_initializers.push(shard("strided/1", 32));
+        value.validate().unwrap();
+        assert_eq!(value.strided_destination_bytes("experts"), 2048);
+        assert_eq!(value.strided_read_bytes(), 2048);
+
+        // One-byte phase overlap between the two interleaved column shards is rejected.
+        value.strided_initializers[1].fields[0].destination_offset = 31;
+        assert!(value.validate().is_err());
+
+        // Restoring disjoint offset succeeds; overlapping with a plain data span is rejected.
+        value.strided_initializers[1].fields[0].destination_offset = 32;
+        value.validate().unwrap();
+        value.allocations[0].file = Some("plain.bin".into());
+        value.allocations[0].data_spans = vec![[512, 32]];
+        assert!(value.validate().is_err());
+
+        // Inner stride smaller than nbytes is rejected.
+        value.allocations[0].file = None;
+        value.allocations[0].data_spans.clear();
+        value.strided_initializers[0].fields[0].inner_destination_stride = 16;
+        assert!(value.validate().is_err());
+
+        // Nonzero inner stride with inner_count <= 1 is rejected.
+        value.strided_initializers[0].fields[0].inner_destination_stride = 64;
+        value.strided_initializers[0].fields[0].inner_count = 1;
+        assert!(value.validate().is_err());
+    }
+
+    #[test]
+    fn batch_mem_op_validation_and_wire_decode() {
+        let value = core();
+        // Cover all 6 CUDA stream mem op kinds (1..=6) and boundary flag values
+        // (wait mode 3 | FLUSH, write NO_MEMORY_BARRIER = 1, barrier SYS = 0 and GPU = 1).
+        let valid = Node::BatchMemOp {
+            ops: vec![
+                BatchMemOpKind::Wait32 {
+                    address: Reference {
+                        allocation: "state".into(),
+                        offset: 0,
+                    },
+                    value: 1,
+                    flags: 3 | (1 << 30), // NOR | FLUSH
+                },
+                BatchMemOpKind::Write32 {
+                    address: Reference {
+                        allocation: "state".into(),
+                        offset: 4,
+                    },
+                    value: u32::MAX,
+                    flags: 1, // NO_MEMORY_BARRIER
+                },
+                BatchMemOpKind::FlushRemoteWrites { flags: 0 },
+                BatchMemOpKind::Wait64 {
+                    address: Reference {
+                        allocation: "state".into(),
+                        offset: 8,
+                    },
+                    value: u64::MAX,
+                    flags: 3 | (1 << 30), // NOR | FLUSH
+                },
+                BatchMemOpKind::Write64 {
+                    address: Reference {
+                        allocation: "state".into(),
+                        offset: 16,
+                    },
+                    value: 0x0123_4567_89AB_CDEF,
+                    flags: 1, // NO_MEMORY_BARRIER
+                },
+                BatchMemOpKind::Barrier { flags: 0 }, // SYS
+                BatchMemOpKind::Barrier { flags: 1 }, // GPU_ONLY
+            ],
+            flags: 0,
+        };
+        assert!(value.validate_node(&valid).is_ok());
+
+        // Reject empty ops and nonzero node flags.
+        assert!(value
+            .validate_node(&Node::BatchMemOp {
+                ops: vec![],
+                flags: 0,
+            })
+            .is_err());
+        assert!(value
+            .validate_node(&Node::BatchMemOp {
+                ops: vec![BatchMemOpKind::Barrier { flags: 0 }],
+                flags: 1,
+            })
+            .is_err());
+
+        // Reject unaligned 4-byte / 8-byte offsets and out-of-bounds references.
+        assert!(value
+            .validate_node(&Node::BatchMemOp {
+                ops: vec![BatchMemOpKind::Wait32 {
+                    address: Reference {
+                        allocation: "state".into(),
+                        offset: 2,
+                    },
+                    value: 1,
+                    flags: 0,
+                }],
+                flags: 0,
+            })
+            .is_err());
+        assert!(value
+            .validate_node(&Node::BatchMemOp {
+                ops: vec![BatchMemOpKind::Write64 {
+                    address: Reference {
+                        allocation: "state".into(),
+                        offset: 4,
+                    },
+                    value: 1,
+                    flags: 0,
+                }],
+                flags: 0,
+            })
+            .is_err());
+        assert!(value
+            .validate_node(&Node::BatchMemOp {
+                ops: vec![BatchMemOpKind::Wait64 {
+                    address: Reference {
+                        allocation: "state".into(),
+                        offset: 4096,
+                    },
+                    value: 1,
+                    flags: 0,
+                }],
+                flags: 0,
+            })
+            .is_err());
+
+        // Exact alignment boundaries (4 for 32-bit, 8 for 64-bit) and recorded base-address alignment.
+        let mut align4 = core();
+        align4.allocations[0].alignment = 4;
+        assert!(align4
+            .validate_node(&Node::BatchMemOp {
+                ops: vec![BatchMemOpKind::Wait32 {
+                    address: Reference {
+                        allocation: "state".into(),
+                        offset: 0,
+                    },
+                    value: 1,
+                    flags: 0,
+                }],
+                flags: 0,
+            })
+            .is_ok());
+        assert!(align4
+            .validate_node(&Node::BatchMemOp {
+                ops: vec![BatchMemOpKind::Wait64 {
+                    address: Reference {
+                        allocation: "state".into(),
+                        offset: 0,
+                    },
+                    value: 1,
+                    flags: 0,
+                }],
+                flags: 0,
+            })
+            .is_err());
+        let mut align8 = core();
+        align8.allocations[0].alignment = 8;
+        assert!(align8
+            .validate_node(&Node::BatchMemOp {
+                ops: vec![BatchMemOpKind::Write64 {
+                    address: Reference {
+                        allocation: "state".into(),
+                        offset: 0,
+                    },
+                    value: 1,
+                    flags: 0,
+                }],
+                flags: 0,
+            })
+            .is_ok());
+        let mut unaligned_alloc = core();
+        unaligned_alloc.allocations[0].alignment = 2;
+        assert!(unaligned_alloc
+            .validate_node(&Node::BatchMemOp {
+                ops: vec![BatchMemOpKind::Wait32 {
+                    address: Reference {
+                        allocation: "state".into(),
+                        offset: 0,
+                    },
+                    value: 1,
+                    flags: 0,
+                }],
+                flags: 0,
+            })
+            .is_err());
+        let mut bad_addr_4 = core();
+        bad_addr_4.allocations[0].address = Some(0x1002);
+        assert!(bad_addr_4
+            .validate_node(&Node::BatchMemOp {
+                ops: vec![BatchMemOpKind::Wait32 {
+                    address: Reference {
+                        allocation: "state".into(),
+                        offset: 0,
+                    },
+                    value: 1,
+                    flags: 0,
+                }],
+                flags: 0,
+            })
+            .is_err());
+        let mut bad_addr_8 = core();
+        bad_addr_8.allocations[0].address = Some(0x1004);
+        assert!(bad_addr_8
+            .validate_node(&Node::BatchMemOp {
+                ops: vec![BatchMemOpKind::Wait32 {
+                    address: Reference {
+                        allocation: "state".into(),
+                        offset: 0,
+                    },
+                    value: 1,
+                    flags: 0,
+                }],
+                flags: 0,
+            })
+            .is_ok());
+        assert!(bad_addr_8
+            .validate_node(&Node::BatchMemOp {
+                ops: vec![BatchMemOpKind::Wait64 {
+                    address: Reference {
+                        allocation: "state".into(),
+                        offset: 0,
+                    },
+                    value: 1,
+                    flags: 0,
+                }],
+                flags: 0,
+            })
+            .is_err());
+
+        // Reject invalid per-op flags for each operation class.
+        for bad_op in [
+            BatchMemOpKind::Wait32 {
+                address: Reference {
+                    allocation: "state".into(),
+                    offset: 0,
+                },
+                value: 0,
+                flags: 4,
+            },
+            BatchMemOpKind::Write32 {
+                address: Reference {
+                    allocation: "state".into(),
+                    offset: 0,
+                },
+                value: 0,
+                flags: 2,
+            },
+            BatchMemOpKind::Wait64 {
+                address: Reference {
+                    allocation: "state".into(),
+                    offset: 0,
+                },
+                value: 0,
+                flags: 1 << 29,
+            },
+            BatchMemOpKind::Write64 {
+                address: Reference {
+                    allocation: "state".into(),
+                    offset: 0,
+                },
+                value: 0,
+                flags: 2,
+            },
+            BatchMemOpKind::FlushRemoteWrites { flags: 1 },
+            BatchMemOpKind::Barrier { flags: 2 },
+        ] {
+            assert!(
+                value
+                    .validate_node(&Node::BatchMemOp {
+                        ops: vec![bad_op],
+                        flags: 0,
+                    })
+                    .is_err()
+            );
+        }
+
+        // Protobuf decode positive coverage across all 6 opcodes (1..=6) and
+        // negative rejections across every opcode and guard branch.
+        use super::super::protobuf::{node as decode_node, wire};
+        let valid_wire_all = wire::Node {
+            operation: Some(wire::node::Operation::BatchMemOp(wire::BatchMemOp {
+                ops: vec![
+                    wire::BatchMemOpEntry {
+                        operation: CU_STREAM_MEM_OP_WAIT_VALUE_32,
+                        address: Some(wire::Reference {
+                            allocation: "state".into(),
+                            offset: 0,
+                        }),
+                        value: 7,
+                        flags: 3 | CU_STREAM_WAIT_VALUE_FLUSH,
+                    },
+                    wire::BatchMemOpEntry {
+                        operation: CU_STREAM_MEM_OP_WRITE_VALUE_32,
+                        address: Some(wire::Reference {
+                            allocation: "state".into(),
+                            offset: 4,
+                        }),
+                        value: u64::from(u32::MAX),
+                        flags: 1,
+                    },
+                    wire::BatchMemOpEntry {
+                        operation: CU_STREAM_MEM_OP_FLUSH_REMOTE_WRITES,
+                        address: None,
+                        value: 0,
+                        flags: 0,
+                    },
+                    wire::BatchMemOpEntry {
+                        operation: CU_STREAM_MEM_OP_WAIT_VALUE_64,
+                        address: Some(wire::Reference {
+                            allocation: "state".into(),
+                            offset: 8,
+                        }),
+                        value: u64::MAX,
+                        flags: 3 | CU_STREAM_WAIT_VALUE_FLUSH,
+                    },
+                    wire::BatchMemOpEntry {
+                        operation: CU_STREAM_MEM_OP_WRITE_VALUE_64,
+                        address: Some(wire::Reference {
+                            allocation: "state".into(),
+                            offset: 16,
+                        }),
+                        value: 0x0123_4567_89AB_CDEF,
+                        flags: 1,
+                    },
+                    wire::BatchMemOpEntry {
+                        operation: CU_STREAM_MEM_OP_BARRIER,
+                        address: None,
+                        value: 0,
+                        flags: 1,
+                    },
+                ],
+                flags: 0,
+            })),
+        };
+        let decoded_all = decode_node(valid_wire_all).unwrap();
+        assert!(value.validate_node(&decoded_all).is_ok());
+        match &decoded_all {
+            Node::BatchMemOp { ops, flags } => {
+                assert_eq!(*flags, 0);
+                assert_eq!(
+                    ops.as_slice(),
+                    &[
+                        BatchMemOpKind::Wait32 {
+                            address: Reference {
+                                allocation: "state".into(),
+                                offset: 0,
+                            },
+                            value: 7,
+                            flags: 3 | CU_STREAM_WAIT_VALUE_FLUSH,
+                        },
+                        BatchMemOpKind::Write32 {
+                            address: Reference {
+                                allocation: "state".into(),
+                                offset: 4,
+                            },
+                            value: u32::MAX,
+                            flags: 1,
+                        },
+                        BatchMemOpKind::FlushRemoteWrites { flags: 0 },
+                        BatchMemOpKind::Wait64 {
+                            address: Reference {
+                                allocation: "state".into(),
+                                offset: 8,
+                            },
+                            value: u64::MAX,
+                            flags: 3 | CU_STREAM_WAIT_VALUE_FLUSH,
+                        },
+                        BatchMemOpKind::Write64 {
+                            address: Reference {
+                                allocation: "state".into(),
+                                offset: 16,
+                            },
+                            value: 0x0123_4567_89AB_CDEF,
+                            flags: 1,
+                        },
+                        BatchMemOpKind::Barrier { flags: 1 },
+                    ]
+                );
+            }
+            other => panic!("expected BatchMemOp, got {other:?}"),
+        }
+
+        let wrap = |entry: wire::BatchMemOpEntry| wire::Node {
+            operation: Some(wire::node::Operation::BatchMemOp(wire::BatchMemOp {
+                ops: vec![entry],
+                flags: 0,
+            })),
+        };
+        let dev_ref = || {
+            Some(wire::Reference {
+                allocation: "state".into(),
+                offset: 0,
+            })
+        };
+        for bad_entry in [
+            // Unknown opcodes
+            wire::BatchMemOpEntry { operation: 0, address: None, value: 0, flags: 0 },
+            wire::BatchMemOpEntry { operation: 99, address: None, value: 0, flags: 0 },
+            // Missing address on all four value ops (1, 2, 4, 5)
+            wire::BatchMemOpEntry { operation: 1, address: None, value: 1, flags: 0 },
+            wire::BatchMemOpEntry { operation: 2, address: None, value: 1, flags: 0 },
+            wire::BatchMemOpEntry { operation: 4, address: None, value: 1, flags: 0 },
+            wire::BatchMemOpEntry { operation: 5, address: None, value: 1, flags: 0 },
+            // 32-bit value overflow on both 32-bit ops (1, 2)
+            wire::BatchMemOpEntry { operation: 1, address: dev_ref(), value: u64::from(u32::MAX) + 1, flags: 0 },
+            wire::BatchMemOpEntry { operation: 2, address: dev_ref(), value: u64::from(u32::MAX) + 1, flags: 0 },
+            // Address present or nonzero value on both flush (3) and barrier (6)
+            wire::BatchMemOpEntry { operation: 3, address: dev_ref(), value: 0, flags: 0 },
+            wire::BatchMemOpEntry { operation: 3, address: None, value: 1, flags: 0 },
+            wire::BatchMemOpEntry { operation: 6, address: dev_ref(), value: 0, flags: 0 },
+            wire::BatchMemOpEntry { operation: 6, address: None, value: 1, flags: 0 },
+            // Invalid per-op flags on all six opcodes (1..=6)
+            wire::BatchMemOpEntry { operation: 1, address: dev_ref(), value: 0, flags: 4 },
+            wire::BatchMemOpEntry { operation: 2, address: dev_ref(), value: 0, flags: 2 },
+            wire::BatchMemOpEntry { operation: 3, address: None, value: 0, flags: 1 },
+            wire::BatchMemOpEntry { operation: 4, address: dev_ref(), value: 0, flags: 4 },
+            wire::BatchMemOpEntry { operation: 5, address: dev_ref(), value: 0, flags: 2 },
+            wire::BatchMemOpEntry { operation: 6, address: None, value: 0, flags: 2 },
+        ] {
+            assert!(
+                decode_node(wrap(bad_entry)).is_err(),
+                "expected decode_node rejection"
+            );
+        }
+
+        // Wire-bytes decoding round-trip (WAIT_VALUE_32 + BARRIER + WRITE_VALUE_32).
+        use prost::Message as _;
+        let wire_bytes: &[u8] = b"\x32\x2c\x0a\x14\x08\x01\x12\x0c\x0a\x0adevice-107\x18\x01\x20\x01\x0a\x02\x08\x06\x0a\x10\x08\x02\x12\x0c\x0a\x0adevice-107";
+        let decoded_wire = wire::Node::decode(wire_bytes).unwrap();
+        let decoded = decode_node(decoded_wire).unwrap();
+        match &decoded {
+            Node::BatchMemOp { ops, flags } => {
+                assert_eq!(*flags, 0);
+                assert_eq!(
+                    ops.as_slice(),
+                    &[
+                        BatchMemOpKind::Wait32 {
+                            address: Reference {
+                                allocation: "device-107".into(),
+                                offset: 0,
+                            },
+                            value: 1,
+                            flags: 1,
+                        },
+                        BatchMemOpKind::Barrier { flags: 0 },
+                        BatchMemOpKind::Write32 {
+                            address: Reference {
+                                allocation: "device-107".into(),
+                                offset: 0,
+                            },
+                            value: 0,
+                            flags: 0,
+                        },
+                    ]
+                );
+            }
+            other => panic!("expected BatchMemOp, got {other:?}"),
+        }
+        let mut with_dev107 = core();
+        with_dev107.allocations[0].name = "device-107".into();
+        assert!(with_dev107.validate_node(&decoded).is_ok());
     }
 }

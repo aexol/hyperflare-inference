@@ -11,21 +11,22 @@ const INCOME_RATE: f64 = 0.002 / 0.998;
 const ACCEPTANCE_INCOME_RATE: f64 = 0.01 / 0.99;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum PlanOrigin {
+pub(super) enum PlanOrigin<K = cost::Key> {
     #[default]
     Ordinary,
     Discovery,
-    RefreshStart(cost::Key),
-    AcceptanceStart,
+    RefreshStart(K),
+    /// Funded acceptance probe carrying the displaced ordinary candidate's measured duration (ns).
+    AcceptanceStart(u64),
 }
 
-impl PlanOrigin {
+impl<K: Copy> PlanOrigin<K> {
     pub fn is_probe(self) -> bool {
         !matches!(self, Self::Ordinary | Self::Discovery)
     }
 
     pub fn is_acceptance(self) -> bool {
-        matches!(self, Self::AcceptanceStart)
+        matches!(self, Self::AcceptanceStart(_))
     }
 }
 
@@ -48,19 +49,23 @@ impl RefreshState {
         !self.active && self.acceptance_credit_ns >= CREDIT_CAP_NS
     }
 
-    pub fn validate(&self, origin: PlanOrigin) -> Result<()> {
+    pub fn validate<K: Copy>(&self, origin: PlanOrigin<K>) -> Result<()> {
         match origin {
             PlanOrigin::RefreshStart(_) if !self.ready() => Err("refresh requires full credit and no active episode".into()),
-            PlanOrigin::AcceptanceStart if !self.acceptance_ready() => Err("acceptance learning requires full credit and no active episode".into()),
+            PlanOrigin::AcceptanceStart(_) if !self.acceptance_ready() => Err("acceptance learning requires full credit and no active episode".into()),
             _ => Ok(()),
         }
     }
 
-    pub fn commit(&mut self, origin: PlanOrigin, _fence: Fence, _step: &ScheduledStep) {
+    pub fn commit_origin<K: Copy>(&mut self, origin: PlanOrigin<K>) {
         if origin.is_probe() { self.active = true; }
     }
 
-    pub fn validate_completion(&self, origin: PlanOrigin, timing: ExecutionTiming) -> Result<()> {
+    pub fn commit(&mut self, origin: PlanOrigin, _fence: Fence, _step: &ScheduledStep) {
+        self.commit_origin(origin);
+    }
+
+    pub fn validate_completion<K: Copy>(&self, origin: PlanOrigin<K>, timing: ExecutionTiming) -> Result<()> {
         if origin.is_probe()
             && (timing.queued || (cost::observed_duration_ns(timing).is_none() && timing.wall_ns == 0)) {
             return Err("probe completion requires an isolated measured interval".into());
@@ -68,7 +73,7 @@ impl RefreshState {
         Ok(())
     }
 
-    pub fn complete(&mut self, origin: PlanOrigin, timing: ExecutionTiming) {
+    pub fn complete<K: Copy>(&mut self, origin: PlanOrigin<K>, timing: ExecutionTiming) {
         match origin {
             PlanOrigin::Ordinary => {
                 if let Some(duration) = cost::observed_duration_ns(timing) {
@@ -77,22 +82,26 @@ impl RefreshState {
                 }
             }
             PlanOrigin::Discovery => {}
-            _ => {
+            PlanOrigin::AcceptanceStart(baseline_ns) => {
                 let duration = cost::observed_duration_ns(timing).unwrap_or(timing.wall_ns);
-                if origin.is_acceptance() { self.acceptance_credit_ns -= duration as f64; }
-                else { self.credit_ns -= duration as f64; }
+                // Charge incremental probe overhead beyond the displaced ordinary choice,
+                // floored at min(duration, CREDIT_CAP_NS) so a noisy baseline never makes probes free.
+                let floor = duration.min(CREDIT_CAP_NS as u64);
+                let charge = duration.saturating_sub(baseline_ns).max(floor);
+                self.acceptance_credit_ns -= charge as f64;
+                self.active = false;
+            }
+            PlanOrigin::RefreshStart(_) => {
+                let duration = cost::observed_duration_ns(timing).unwrap_or(timing.wall_ns);
+                self.credit_ns -= duration as f64;
                 self.active = false;
             }
         }
     }
 
-    pub fn idle(&mut self) {
-        self.credit_ns = self.credit_ns.min(0.0);
-        self.acceptance_credit_ns = self.acceptance_credit_ns.min(0.0);
-    }
-
     pub fn abort(&mut self) {
         self.active = false;
-        self.idle();
+        self.credit_ns = self.credit_ns.min(0.0);
+        self.acceptance_credit_ns = self.acceptance_credit_ns.min(0.0);
     }
 }

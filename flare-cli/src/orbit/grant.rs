@@ -15,6 +15,9 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use super::identity::{Key, PublicKey};
 use super::{Failure, hex, unhex};
 
+/// Error returned by an agent when a signed grant's expiry has passed.
+pub const GRANT_EXPIRED: &str = "the grant has expired";
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Signed {
@@ -64,6 +67,9 @@ pub struct Member {
     /// UUIDs of the GPUs the rank uses on its node; empty leaves the choice to the rank.
     #[serde(default)]
     pub gpus: Vec<String>,
+    /// Total attributable device bytes for this rank across its assigned GPU(s), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rank_bytes: Option<u64>,
 }
 
 /// Where a node-held core lives: the node's public key and the primary file's absolute path.
@@ -83,6 +89,23 @@ pub struct Core {
     pub files: Vec<String>,
     /// Set when a node holds the core; absent when the controller sends it.
     pub source: Option<Source>,
+    /// SHA-256 of the signed core envelope (`AuthorizedCore::envelope_digest`).
+    /// All zeros only on legacy grants signed before envelope binding existed.
+    #[serde(default)]
+    pub envelope_digest: [u8; 32],
+    /// Selected tensor-parallel deployment size for multi-deployment payload cores.
+    #[serde(default)]
+    pub tensor_parallel: Option<u32>,
+    /// Selected authenticated deployment ID for multi-deployment payload cores.
+    #[serde(default)]
+    pub deployment_id: Option<String>,
+}
+
+impl Core {
+    /// Expected signed envelope digest when the grant binds one.
+    pub fn expected_envelope(&self) -> Option<[u8; 32]> {
+        (self.envelope_digest != [0u8; 32]).then_some(self.envelope_digest)
+    }
 }
 
 /// The controller's signed statement of one launch.
@@ -113,6 +136,14 @@ pub struct Grant {
     /// Serve over a chain in rank order; a grant without the field is not a chain.
     #[serde(default)]
     pub roce_chain: bool,
+    /// Use NIC hardware hairpinning for `roce_ring` or `roce_chain` instead of host CPU proxy
+    /// relaying; a grant without the field preserves legacy CPU-proxy relaying.
+    #[serde(default)]
+    pub roce_hairpin: bool,
+    /// Canonical digest of the saved `[[group]]` definition that originated this launch, used
+    /// by `flare orbit apply` to detect configuration drift.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_digest: Option<String>,
     pub issued: u64,
     pub expires: u64,
 }
@@ -221,6 +252,9 @@ mod tests {
                 length: 10,
                 files: vec!["model.safetensors".into()],
                 source: None,
+                envelope_digest: [7u8; 32],
+                tensor_parallel: Some(2),
+                deployment_id: None,
             },
             members: vec![Member {
                 rank: 0,
@@ -228,6 +262,7 @@ mod tests {
                 public_key: Key::from_seed(&[3; 32]).unwrap().public().to_hex(),
                 address: "n:29900".into(),
                 gpus: vec![],
+                rank_bytes: None,
             }],
             rendezvous: "10.0.0.1:29800".into(),
             serving: vec![],
@@ -236,6 +271,8 @@ mod tests {
             transfer_fabric: None,
             single_host: false,
             roce_chain: false,
+            roce_hairpin: false,
+            spec_digest: None,
             issued: 100,
             expires: 700,
         }
@@ -248,6 +285,20 @@ mod tests {
         assert!(body.get("package").is_some());
         assert!(body.get("core").is_none());
         assert_eq!(serde_json::from_value::<Grant>(body).unwrap(), expected);
+
+        // Legacy grants lacking envelope_digest, tensor_parallel, and roce_hairpin still
+        // deserialize cleanly and preserve CPU-proxy relaying for ring/chain grants.
+        let mut legacy = serde_json::to_value(&expected).unwrap();
+        legacy["roce_ring"] = serde_json::Value::Bool(true);
+        legacy.as_object_mut().unwrap().remove("roce_hairpin");
+        let package = legacy["package"].as_object_mut().unwrap();
+        package.remove("envelope_digest");
+        package.remove("tensor_parallel");
+        let decoded: Grant = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.core.envelope_digest, [0u8; 32]);
+        assert_eq!(decoded.core.expected_envelope(), None);
+        assert_eq!(decoded.core.tensor_parallel, None);
+        assert!(decoded.roce_ring && !decoded.roce_hairpin);
     }
 
     #[test]

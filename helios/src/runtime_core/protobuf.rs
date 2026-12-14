@@ -51,7 +51,7 @@ pub(super) fn size(value: u64) -> Result<usize> {
     usize::try_from(value).map_err(|_| invalid("resource size exceeds host address space"))
 }
 
-pub(super) fn validate_core_parameters(contract: &wire::ModelContract) -> Result<()> {
+pub(super) fn validate_core_parameter_declarations(contract: &wire::ModelContract) -> Result<()> {
     let mut parsed = Vec::with_capacity(contract.core_parameters.len());
     for parameter in &contract.core_parameters {
         let default_value = required(parameter.default_value, "core parameter default_value")?;
@@ -82,7 +82,26 @@ pub(super) fn serving_contract(
     if !(1..=3).contains(&contract.version) {
         return Err(invalid("unsupported prepared model contract version; re-export the model core"));
     }
-    validate_core_parameters(contract)?;
+    validate_core_parameter_declarations(contract)?;
+    if let Some(bounds) = contract.iteration_bounds.as_ref() {
+        let parsed = crate::model::contract::IterationBounds {
+            default_steps: bounds.default_steps,
+            min_steps: bounds.min_steps,
+            max_steps: bounds.max_steps,
+        };
+        parsed
+            .validate()
+            .map_err(|error| invalid(error.to_string()))?;
+    }
+    for graph in &contract.graphs {
+        for output in &graph.outputs {
+            if output.buffer.is_empty() {
+                return Err(invalid("graph output binding requires a nonempty buffer name"));
+            }
+            crate::model::contract::OutputKind::try_from(output.kind)
+                .map_err(|error| invalid(error.to_string()))?;
+        }
+    }
     let mut value = serde_json::to_value(value).map_err(|e| invalid(e.to_string()))?;
     value.as_object_mut().unwrap().retain(|_, v| !v.is_null());
     Ok(value)
@@ -148,11 +167,24 @@ fn sampling_ranges(value: wire::SamplingRanges) -> Result<crate::model::Sampling
     })
 }
 
+#[cfg(test)]
 pub(super) fn frontend_settings(value: wire::FrontendSettings) -> Result<serde_json::Value> {
-    wire::PromptEncoder::try_from(value.prompt_encoder)
+    frontend_settings_for(value, false)
+}
+
+pub(super) fn frontend_settings_for(
+    value: wire::FrontendSettings,
+    diffusion: bool,
+) -> Result<serde_json::Value> {
+    let encoder = wire::PromptEncoder::try_from(value.prompt_encoder)
         .map_err(|_| invalid("unsupported prompt encoder"))?;
+    if !diffusion && encoder == wire::PromptEncoder::PromptRawText {
+        return Err(invalid(
+            "raw text prompt encoding is only supported for diffusion models",
+        ));
+    }
     let tokens = required(value.tokenizer, "tokenizer settings")?;
-    if value.eos_token_ids.is_empty()
+    if (!diffusion && value.eos_token_ids.is_empty())
         || value.eos_token_ids.len() > 8
         || value
             .eos_token_ids
@@ -161,9 +193,11 @@ pub(super) fn frontend_settings(value: wire::FrontendSettings) -> Result<serde_j
             .len()
             != value.eos_token_ids.len()
     {
-        return Err(invalid(
-            "EOS token IDs must be one through eight distinct values",
-        ));
+        return Err(invalid(if diffusion {
+            "EOS token IDs must be at most eight distinct values"
+        } else {
+            "EOS token IDs must be one through eight distinct values"
+        }));
     }
     let tokenizer = serde_json::json!({
         "bos_token": tokens.bos_token, "eos_token": tokens.eos_token, "unk_token": tokens.unk_token,
@@ -189,6 +223,10 @@ pub(super) fn frontend_settings(value: wire::FrontendSettings) -> Result<serde_j
                     "patch_size": config.patch_size, "min_pixels": config.min_pixels, "max_pixels": config.max_pixels,
                     "image_mean": config.image_mean, "image_std": config.image_std,
                     "image_token": config.image_token, "start_token": config.start_token, "end_token": config.end_token,
+                }}),
+                Profile::AreaBudget(config) => serde_json::json!({"area_budget": {
+                    "patch_size": config.patch_size, "pooling_kernel_size": config.pooling_kernel_size,
+                    "max_soft_tokens": config.max_soft_tokens,
                 }}),
                 Profile::DeepseekRowMajor(config) => serde_json::json!({"deepseek_row_major": {
                     "min_pixels": config.min_pixels, "max_tokens": config.max_tokens,
@@ -247,19 +285,32 @@ fn blob(value: wire::Blob) -> Result<Blob> {
 pub(super) fn node(value: wire::Node) -> Result<Node> {
     use wire::node::Operation;
     Ok(match required(value.operation, "node operation")? {
-        Operation::Kernel(value) => Node::Kernel {
-            function: size(value.function)?,
-            grid: array(value.grid, "kernel grid")?,
-            block: array(value.block, "kernel block")?,
-            shared: value.shared,
-            arguments: convert(value.arguments, blob)?,
-            attributes: convert(value.attributes, |value| {
-                Ok(Attribute {
-                    id: value.id,
-                    value: blob(required(value.value, "node attribute")?)?,
-                })
-            })?,
-        },
+        Operation::Kernel(value) => {
+            let cooperative_grid_policy = match wire::CooperativeGridPolicy::try_from(
+                value.cooperative_grid_policy,
+            ) {
+                Ok(wire::CooperativeGridPolicy::Unspecified) => CooperativeGridPolicy::Unspecified,
+                Ok(wire::CooperativeGridPolicy::ClampLargestAxis) => {
+                    CooperativeGridPolicy::ClampLargestAxis
+                }
+                Ok(wire::CooperativeGridPolicy::Fixed) => CooperativeGridPolicy::Fixed,
+                Err(_) => return Err(invalid("unsupported cooperative grid policy")),
+            };
+            Node::Kernel {
+                function: size(value.function)?,
+                grid: array(value.grid, "kernel grid")?,
+                block: array(value.block, "kernel block")?,
+                shared: value.shared,
+                arguments: convert(value.arguments, blob)?,
+                attributes: convert(value.attributes, |value| {
+                    Ok(Attribute {
+                        id: value.id,
+                        value: blob(required(value.value, "node attribute")?)?,
+                    })
+                })?,
+                cooperative_grid_policy,
+            }
+        }
         Operation::Memset(value) => Node::Memset {
             destination: reference(required(value.destination, "memset destination")?)?,
             pitch: size(value.pitch)?,
@@ -275,6 +326,18 @@ pub(super) fn node(value: wire::Node) -> Result<Node> {
         },
         Operation::Empty(_) => Node::Empty,
         Operation::EventWait(value) => Node::EventWait { event: value.event },
+        Operation::BatchMemOp(value) => Node::BatchMemOp {
+            ops: convert(value.ops, |entry| {
+                let address = entry.address.map(reference).transpose()?;
+                super::format::validate_batch_mem_op_entry(
+                    entry.operation,
+                    address,
+                    entry.value,
+                    entry.flags,
+                )
+            })?,
+            flags: value.flags,
+        },
     })
 }
 
@@ -388,6 +451,130 @@ pub(super) fn validate_persistent_workers(core: &Core, execution: &wire::Executi
     Ok(())
 }
 
+pub(super) fn validate_async_transfers(core: &Core, execution: &wire::Execution) -> Result<()> {
+    let mut names = std::collections::HashSet::with_capacity(execution.async_transfers.len());
+    for channel in &execution.async_transfers {
+        if channel.name.is_empty() || !names.insert(channel.name.as_str()) {
+            return Err(invalid(
+                "async transfer channel names must be nonempty and unique",
+            ));
+        }
+        if !crate::async_transfer::validate_control_layout(
+            channel.control_bytes,
+            channel.ring_capacity,
+            channel.completion_slots,
+            channel.alignment,
+        ) {
+            return Err(invalid(format!(
+                "async transfer channel {:?} has invalid ring, completion, or alignment layout",
+                channel.name
+            )));
+        }
+        let device_pool = core
+            .allocations
+            .iter()
+            .find(|a| a.name == channel.device_pool && matches!(a.memory, Memory::Device))
+            .ok_or_else(|| {
+                invalid(format!(
+                    "async transfer channel {:?} references unknown or non-device pool {:?}",
+                    channel.name, channel.device_pool
+                ))
+            })?;
+        if device_pool
+            .sizing
+            .as_ref()
+            .is_some_and(|s| s.capacity != wire::Capacity::DevicePool as i32)
+        {
+            return Err(invalid(format!(
+                "async transfer channel {:?} device pool cannot use KV or state-row sizing",
+                channel.name
+            )));
+        }
+        let control = channel.control.as_ref().ok_or_else(|| {
+            invalid(format!(
+                "async transfer channel {:?} requires a mapped-host control reference",
+                channel.name
+            ))
+        })?;
+        let control_alloc = core
+            .allocations
+            .iter()
+            .find(|a| {
+                a.name == control.allocation
+                    && matches!(a.memory, Memory::MappedHost)
+                    && a.sizing.is_none()
+            })
+            .ok_or_else(|| {
+                invalid(format!(
+                    "async transfer channel {:?} control must reside in a mapped host allocation",
+                    channel.name
+                ))
+            })?;
+        let control_offset = size(control.offset)?;
+        let control_bytes = size(channel.control_bytes)?;
+        if control_offset % 64 != 0
+            || control_offset
+                .checked_add(control_bytes)
+                .is_none_or(|end| end > control_alloc.nbytes)
+        {
+            return Err(invalid(format!(
+                "async transfer channel {:?} control range must be 64-byte aligned and in bounds",
+                channel.name
+            )));
+        }
+        if let Some(dev_comp) = channel.device_completions.as_ref() {
+            let comp_alloc = core
+                .allocations
+                .iter()
+                .find(|a| {
+                    a.name == dev_comp.allocation
+                        && matches!(a.memory, Memory::Device)
+                        && a.sizing.is_none()
+                })
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "async transfer channel {:?} device completions must reside in a fixed device allocation",
+                        channel.name
+                    ))
+                })?;
+            let comp_offset = size(dev_comp.offset)?;
+            let comp_bytes = (channel.completion_slots as usize)
+                .checked_mul(std::mem::size_of::<u64>())
+                .ok_or_else(|| invalid("async transfer completion table size overflow"))?;
+            if comp_offset % 8 != 0
+                || comp_offset
+                    .checked_add(comp_bytes)
+                    .is_none_or(|end| end > comp_alloc.nbytes)
+            {
+                return Err(invalid(format!(
+                    "async transfer channel {:?} device completions must be 8-byte aligned and in bounds",
+                    channel.name
+                )));
+            }
+        }
+        if !channel.extents.is_empty()
+            && core
+                .external_extents
+                .iter()
+                .any(|t| t.channel == channel.name)
+        {
+            return Err(invalid(format!(
+                "async transfer channel {:?} cannot declare both inline extents and an external extent table",
+                channel.name
+            )));
+        }
+    }
+    for table in &core.external_extents {
+        if !names.contains(table.channel.as_str()) {
+            return Err(invalid(format!(
+                "external extent table references unknown async transfer channel {:?}",
+                table.channel
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn decode(mut value: wire::BundleIndex) -> Result<Core> {
     normalize_execution(&mut value.execution)?;
     let context = required(value.context, "CUDA context")?;
@@ -459,9 +646,13 @@ pub(super) fn decode(mut value: wire::BundleIndex) -> Result<Core> {
                 node_count: size(v.node_count)?,
                 edge_count: size(v.edge_count)?,
                 functions: convert(v.functions, size)?,
+                min_compute_sms: v.min_compute_sms,
+                max_cluster_size: v.max_cluster_size,
             })
         })?,
         execution: value.execution,
+        external_extents: vec![],
+        strided_initializers: vec![],
     };
     Ok(core)
 }
@@ -830,6 +1021,55 @@ mod tests {
     }
 
     #[test]
+    fn serialized_area_budget_profile_selects_only_image_preparation() {
+        // Field 11 adds the area-budget profile without changing any preceding profile tag.
+        let encoded = wire::FrontendSettings {
+            tokenizer: Some(wire::TokenizerSettings::default()),
+            image: Some(wire::ImageSettings {
+                profile: Some(wire::image_settings::Profile::AreaBudget(
+                    wire::AreaBudgetImageSettings {
+                        patch_size: 16,
+                        pooling_kernel_size: 3,
+                        max_soft_tokens: 280,
+                    },
+                )),
+            }),
+            eos_token_ids: vec![1],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let decoded = wire::FrontendSettings::decode(encoded.as_slice()).unwrap();
+        let json = frontend_settings(decoded).unwrap();
+        assert_eq!(
+            json["image"],
+            serde_json::json!({"area_budget": {
+                "patch_size": 16,
+                "pooling_kernel_size": 3,
+                "max_soft_tokens": 280,
+            }})
+        );
+        assert_eq!(json["prompt_encoder"], 0);
+        #[cfg(feature = "server")]
+        {
+            let frontend: crate::frontend::FrontendSettings = serde_json::from_value(json).unwrap();
+            let settings = frontend.image.unwrap();
+            assert_eq!(
+                settings.preparation_kind(),
+                crate::model::contract::ImagePreparationKind::AreaBudget
+            );
+            let processor = crate::frontend::images::ImageProcessor::load(
+                settings,
+                crate::frontend::images::ImageLimits {
+                    patches_per_feature: 9,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(processor.geometry(672, 672).unwrap().tokens, 256);
+        }
+    }
+
+    #[test]
     fn prompt_encoder_round_trip_preserves_explicit_image_token_and_rejects_unknown_encoder() {
         for encoder in [1, 2, 3] {
             let value = wire::FrontendSettings {
@@ -949,7 +1189,7 @@ mod tests {
         };
         let restored = wire::ModelContract::decode(contract.encode_to_vec().as_slice()).unwrap();
         assert_eq!(restored, contract);
-        validate_core_parameters(&restored).unwrap();
+        validate_core_parameter_declarations(&restored).unwrap();
         let binding: crate::model::contract::ValueBinding = serde_json::from_value(
             serde_json::to_value(&restored.graphs[0].inputs[0]).unwrap(),
         )
@@ -963,7 +1203,7 @@ mod tests {
         let previous = wire::ModelContract::decode(b"\x08\x03".as_slice()).unwrap();
         assert_eq!(previous.version, 3);
         assert!(previous.core_parameters.is_empty());
-        validate_core_parameters(&previous).unwrap();
+        validate_core_parameter_declarations(&previous).unwrap();
 
         for invalid_contract in [
             wire::ModelContract {
@@ -1009,7 +1249,7 @@ mod tests {
                 ..Default::default()
             },
         ] {
-            assert!(validate_core_parameters(&invalid_contract).is_err());
+            assert!(validate_core_parameter_declarations(&invalid_contract).is_err());
         }
     }
 
@@ -1188,6 +1428,17 @@ mod tests {
             .unwrap(),
             ReasoningParserKind::ChannelThought
         );
+        assert_eq!(
+            ToolParserKind::try_from(wire::ToolParser::decode(&[0x08, 9][..]).unwrap().kind)
+                .unwrap(),
+            ToolParserKind::TaggedJson
+        );
+        let tagged = wire::ToolParser::decode(
+            &b"\x08\x09\x22\x07<ctrl3>\x2a\x07<ctrl4>"[..],
+        )
+        .unwrap();
+        assert_eq!(tagged.open, "<ctrl3>");
+        assert_eq!(tagged.close, "<ctrl4>");
         assert!(ToolParserKind::try_from(wire::ToolParser::decode(&[][..]).unwrap().kind).is_err());
         let syntax: FrontendContract = serde_json::from_value(
             serde_json::to_value(wire::FrontendContract {
@@ -1369,9 +1620,74 @@ pub(super) fn payload_rank(
                 node_count: size(graph.node_count)?,
                 edge_count: size(graph.edge_count)?,
                 functions: convert(graph.functions.clone(), size)?,
+                min_compute_sms: graph.min_compute_sms,
+                max_cluster_size: graph.max_cluster_size,
             })
         })
         .collect::<Result<Vec<_>>>()?;
+
+    let mut external_extents = Vec::with_capacity(rank.external_extents.len());
+    for (table_index, table) in rank.external_extents.iter().enumerate() {
+        let dir_use = table
+            .directory
+            .as_ref()
+            .ok_or_else(|| invalid("external extent table lacks a directory payload"))?;
+        let directory = span_for(format!("extents/{table_index}/directory"), dir_use)?;
+        let mut segments = Vec::with_capacity(table.segments.len());
+        for (seg_index, seg_use) in table.segments.iter().enumerate() {
+            segments.push(span_for(
+                format!("extents/{table_index}/segment/{seg_index}"),
+                seg_use,
+            )?);
+        }
+        external_extents.push(ExternalExtentTable {
+            channel: table.channel.clone(),
+            segments,
+            directory,
+        });
+    }
+
+    let mut strided_initializers = Vec::with_capacity(rank.strided_initializers.len());
+    for (strided_index, strided) in rank.strided_initializers.iter().enumerate() {
+        let source_use = strided
+            .source
+            .as_ref()
+            .ok_or_else(|| invalid("strided initializer has no source"))?;
+        let resource = span_for(format!("strided/{strided_index}"), source_use)?;
+        let mut fields = Vec::with_capacity(strided.fields.len());
+        for field in &strided.fields {
+            let (inner_count, inner_src_stride, inner_dst_stride) =
+                crate::core::schema::normalize_strided_inner(
+                    field.nbytes,
+                    field.inner_count,
+                    field.inner_source_stride,
+                    field.inner_destination_stride,
+                )
+                .ok_or_else(|| invalid("strided initializer field inner geometry is invalid"))?;
+            let (inner_source_stride, inner_destination_stride) = if inner_count == 1 {
+                (0, 0)
+            } else {
+                (size(inner_src_stride)?, size(inner_dst_stride)?)
+            };
+            fields.push(StridedField {
+                allocation: field.allocation.clone(),
+                destination_offset: size(field.destination_offset)?,
+                destination_stride: size(field.destination_stride)?,
+                source_offset: size(field.source_offset)?,
+                nbytes: size(field.nbytes)?,
+                inner_count: size(inner_count)?,
+                inner_source_stride,
+                inner_destination_stride,
+            });
+        }
+        strided_initializers.push(StridedInitializer {
+            resource,
+            offset: 0,
+            record_stride: size(strided.record_stride)?,
+            record_count: size(strided.record_count)?,
+            fields,
+        });
+    }
 
     let context = rank
         .context
@@ -1401,6 +1717,8 @@ pub(super) fn payload_rank(
             })?,
         },
         events: rank.events.clone(),
+        external_extents,
+        strided_initializers,
     };
     Ok(core)
 }
@@ -1502,6 +1820,8 @@ mod payload_tests {
                 node_count: 1,
                 edge_count: 0,
                 functions: vec![0],
+                min_compute_sms: 0,
+                max_cluster_size: 0,
             }],
             events: vec!["ready".into()],
             peers: vec![],
@@ -1509,6 +1829,8 @@ mod payload_tests {
             roce: None,
             prepared_weights: None,
             compressed_prepared_weights: None,
+            external_extents: vec![],
+            strided_initializers: vec![],
         }
     }
 
@@ -1702,6 +2024,8 @@ mod payload_tests {
                 resources: HashMap::new(),
                 events: vec![],
                 architecture: [10, 3],
+                external_extents: vec![],
+                strided_initializers: vec![],
                 allocations: vec![
                     Allocation {
                         name: "device_buf".into(),
@@ -1738,6 +2062,8 @@ mod payload_tests {
                         node_count: 1,
                         edge_count: 0,
                         functions: vec![],
+                        min_compute_sms: 0,
+                        max_cluster_size: 0,
                     },
                     Graph {
                         name: "tune".into(),
@@ -1746,6 +2072,8 @@ mod payload_tests {
                         node_count: 1,
                         edge_count: 0,
                         functions: vec![],
+                        min_compute_sms: 0,
+                        max_cluster_size: 0,
                     },
                     Graph {
                         name: "worker_launch".into(),
@@ -1754,6 +2082,8 @@ mod payload_tests {
                         node_count: 1,
                         edge_count: 0,
                         functions: vec![],
+                        min_compute_sms: 0,
+                        max_cluster_size: 0,
                     },
                     Graph {
                         name: "worker_launch_2".into(),
@@ -1762,6 +2092,8 @@ mod payload_tests {
                         node_count: 1,
                         edge_count: 0,
                         functions: vec![],
+                        min_compute_sms: 0,
+                        max_cluster_size: 0,
                     },
                 ],
                 reservations: vec![],
@@ -1834,5 +2166,435 @@ mod payload_tests {
                 "expected mutation {mutation} to fail validation"
             );
         }
+    }
+
+    #[test]
+    fn legacy_graph_wire_bytes_omitting_sm_bounds_decode_to_zero() {
+        use prost::Message;
+
+        // Legacy GraphIndex / payload::Graph wire bytes carrying only tags 1..=6 (omitting
+        // additive tags 7 `min_compute_sms` and 8 `max_cluster_size`).
+        let legacy_index = wire::GraphIndex {
+            name: "decode_b1".into(),
+            flags: 8,
+            resource: "graphs/decode_b1.bin".into(),
+            node_count: 3,
+            edge_count: 2,
+            functions: vec![0],
+            min_compute_sms: 0,
+            max_cluster_size: 0,
+        };
+        let encoded_index = legacy_index.encode_to_vec();
+        let decoded_index = wire::GraphIndex::decode(encoded_index.as_slice()).unwrap();
+        assert_eq!(decoded_index.min_compute_sms, 0);
+        assert_eq!(decoded_index.max_cluster_size, 0);
+
+        let legacy_payload_graph = payload::Graph {
+            name: "decode_b1".into(),
+            flags: 8,
+            resource: 0,
+            node_count: 3,
+            edge_count: 2,
+            functions: vec![0],
+            min_compute_sms: 0,
+            max_cluster_size: 0,
+        };
+        let encoded_payload = legacy_payload_graph.encode_to_vec();
+        let decoded_payload = payload::Graph::decode(encoded_payload.as_slice()).unwrap();
+        assert_eq!(decoded_payload.min_compute_sms, 0);
+        assert_eq!(decoded_payload.max_cluster_size, 0);
+
+        let placements = Placements::from([
+            (vec![1u8; 32], placement("weights-a", 100, 4096)),
+            (vec![2u8; 32], placement("weights-b", 200, 8192)),
+            (vec![3u8; 32], placement("graphs", 4096, 64)),
+            (vec![4u8; 32], placement("globals", 0, 32)),
+        ]);
+        let mut body = rank();
+        body.graphs = vec![decoded_payload];
+        let core = payload_rank(&body, [12, 0], &placements).unwrap();
+        assert_eq!(core.graphs.len(), 1);
+        assert_eq!(core.graphs[0].min_compute_sms, 0);
+        assert_eq!(core.graphs[0].max_cluster_size, 0);
+
+        // Non-zero SM bounds round-trip through payload::Graph into Core.
+        let bounded = payload::Graph {
+            min_compute_sms: 64,
+            max_cluster_size: 16,
+            ..legacy_payload_graph
+        };
+        let encoded_bounded = bounded.encode_to_vec();
+        let decoded_bounded = payload::Graph::decode(encoded_bounded.as_slice()).unwrap();
+        body.graphs = vec![decoded_bounded];
+        let core_bounded = payload_rank(&body, [12, 0], &placements).unwrap();
+        assert_eq!(core_bounded.graphs[0].min_compute_sms, 64);
+        assert_eq!(core_bounded.graphs[0].max_cluster_size, 16);
+    }
+
+    #[test]
+    fn payload_rank_decodes_and_validates_2d_and_3d_strided_initializers() {
+        let mut body = rank();
+        body.initializers.clear();
+        body.strided_initializers = vec![
+            payload::StridedInitializer {
+                source: Some(use_of(1, 0, 2048)),
+                record_stride: 512,
+                record_count: 4,
+                fields: vec![
+                    payload::StridedField {
+                        allocation: "weights".into(),
+                        destination_offset: 0,
+                        destination_stride: 512,
+                        source_offset: 0,
+                        nbytes: 256,
+                        inner_count: 0,
+                        inner_source_stride: 0,
+                        inner_destination_stride: 0,
+                    },
+                    payload::StridedField {
+                        allocation: "weights".into(),
+                        destination_offset: 256,
+                        destination_stride: 512,
+                        source_offset: 256,
+                        nbytes: 256,
+                        inner_count: 1,
+                        inner_source_stride: 0,
+                        inner_destination_stride: 0,
+                    },
+                ],
+            },
+            payload::StridedInitializer {
+                source: Some(use_of(2, 0, 1024)),
+                record_stride: 256,
+                record_count: 4,
+                fields: vec![payload::StridedField {
+                    allocation: "weights".into(),
+                    destination_offset: 2048,
+                    destination_stride: 512,
+                    source_offset: 0,
+                    nbytes: 32,
+                    inner_count: 8,
+                    inner_source_stride: 32,
+                    inner_destination_stride: 64,
+                }],
+            },
+        ];
+        let placements = Placements::from([
+            (vec![1u8; 32], placement("weights-a", 0, 4096)),
+            (vec![2u8; 32], placement("weights-b", 0, 4096)),
+            (vec![3u8; 32], placement("graphs", 0, 64)),
+            (vec![4u8; 32], placement("globals", 0, 32)),
+        ]);
+        let core = payload_rank(&body, [12, 0], &placements).unwrap();
+        core.validate().unwrap();
+        assert_eq!(core.strided_initializers.len(), 2);
+        for field in &core.strided_initializers[0].fields {
+            assert_eq!(field.inner_count, 1);
+            assert_eq!(field.inner_source_stride, 0);
+            assert_eq!(field.inner_destination_stride, 0);
+        }
+        let field_3d = &core.strided_initializers[1].fields[0];
+        assert_eq!(field_3d.inner_count, 8);
+        assert_eq!(field_3d.inner_source_stride, 32);
+        assert_eq!(field_3d.inner_destination_stride, 64);
+
+        // Nonzero inner stride with inner_count <= 1 is rejected during decode.
+        for bad_inner_count in [0u64, 1] {
+            let mut bad = body.clone();
+            bad.strided_initializers[0].fields[0].inner_count = bad_inner_count;
+            bad.strided_initializers[0].fields[0].inner_source_stride = 256;
+            assert!(payload_rank(&bad, [12, 0], &placements).is_err());
+        }
+
+        // Inner stride smaller than nbytes for inner_count > 1 is rejected during decode.
+        let mut bad_stride = body;
+        bad_stride.strided_initializers[1].fields[0].inner_destination_stride = 16;
+        assert!(payload_rank(&bad_stride, [12, 0], &placements).is_err());
+    }
+
+    #[test]
+    fn kernel_cooperative_grid_policy_decodes_validates_and_preserves_legacy_default() {
+        use prost::Message;
+
+        let coop_attr = wire::Attribute {
+            id: CU_LAUNCH_ATTRIBUTE_COOPERATIVE,
+            value: Some(wire::Blob {
+                data: {
+                    let mut bytes = vec![0u8; 64];
+                    bytes[0..4].copy_from_slice(&1u32.to_ne_bytes());
+                    bytes
+                },
+                relocations: vec![],
+            }),
+        };
+
+        let make_wire_node = |policy: i32, with_coop: bool| wire::Node {
+            operation: Some(wire::node::Operation::Kernel(wire::Kernel {
+                function: 0,
+                grid: vec![64, 2, 1],
+                block: vec![128, 1, 1],
+                shared: 0,
+                arguments: vec![],
+                attributes: if with_coop { vec![coop_attr.clone()] } else { vec![] },
+                cooperative_grid_policy: policy,
+            })),
+        };
+
+        // Legacy wire bytes omitting tag 7 decode to Unspecified.
+        let legacy_bytes = make_wire_node(0, true).encode_to_vec();
+        let decoded_legacy = node(wire::Node::decode(legacy_bytes.as_slice()).unwrap()).unwrap();
+        assert!(matches!(
+            decoded_legacy,
+            Node::Kernel {
+                cooperative_grid_policy: CooperativeGridPolicy::Unspecified,
+                ..
+            }
+        ));
+
+        // Explicit Fixed and ClampLargestAxis round-trip cleanly.
+        for (wire_val, expected) in [
+            (
+                wire::CooperativeGridPolicy::ClampLargestAxis as i32,
+                CooperativeGridPolicy::ClampLargestAxis,
+            ),
+            (
+                wire::CooperativeGridPolicy::Fixed as i32,
+                CooperativeGridPolicy::Fixed,
+            ),
+        ] {
+            let bytes = make_wire_node(wire_val, true).encode_to_vec();
+            let decoded = node(wire::Node::decode(bytes.as_slice()).unwrap()).unwrap();
+            assert!(matches!(
+                decoded,
+                Node::Kernel {
+                    cooperative_grid_policy,
+                    ..
+                } if cooperative_grid_policy == expected
+            ));
+        }
+
+        // Unknown enum tag fails closed on decode.
+        let bad_policy = node(make_wire_node(99, true)).unwrap_err().to_string();
+        assert!(bad_policy.contains("unsupported cooperative grid policy"));
+
+        // Non-cooperative kernel declaring a nonzero policy fails Core::validate_node.
+        let core = Core {
+            architecture: [12, 0],
+            allocations: vec![],
+            modules: vec![Module {
+                name: "m".into(),
+                file: "m.cubin".into(),
+                globals: vec![],
+            }],
+            functions: vec![Function {
+                id: 0,
+                module: "m".into(),
+                symbol: "k".into(),
+                parameter_sizes: vec![],
+                attributes: vec![],
+            }],
+            events: vec![],
+            graphs: vec![],
+            reservations: vec![],
+            resources: HashMap::new(),
+            context: Context {
+                flags: 0,
+                cache: 0,
+                limits: vec![],
+            },
+            execution: None,
+            external_extents: vec![],
+            strided_initializers: vec![],
+        };
+        let valid_fixed = node(make_wire_node(wire::CooperativeGridPolicy::Fixed as i32, true)).unwrap();
+        core.validate_node(&valid_fixed).unwrap();
+
+        let invalid_fixed = node(make_wire_node(wire::CooperativeGridPolicy::Fixed as i32, false)).unwrap();
+        let err = core.validate_node(&invalid_fixed).unwrap_err().to_string();
+        assert!(err.contains("cooperative_grid_policy requires a cooperative kernel launch attribute"));
+
+        let invalid_clamp = node(make_wire_node(
+            wire::CooperativeGridPolicy::ClampLargestAxis as i32,
+            false,
+        ))
+        .unwrap();
+        assert!(core.validate_node(&invalid_clamp).is_err());
+    }
+
+    #[test]
+    fn diffusion_frontend_and_optional_sampling_preserve_text_core_strictness() {
+        let raw_frontend = wire::FrontendSettings {
+            tokenizer: Some(wire::TokenizerSettings::default()),
+            eos_token_ids: vec![],
+            prompt_encoder: wire::PromptEncoder::PromptRawText as i32,
+            ..Default::default()
+        };
+        // Text cores still reject PromptRawText and empty eos_token_ids.
+        assert!(frontend_settings(raw_frontend.clone()).is_err());
+        assert!(frontend_settings_for(
+            wire::FrontendSettings {
+                tokenizer: Some(wire::TokenizerSettings::default()),
+                eos_token_ids: vec![],
+                prompt_encoder: wire::PromptEncoder::PromptJinja as i32,
+                ..Default::default()
+            },
+            false,
+        ).is_err());
+        // Diffusion cores accept PromptRawText and empty eos_token_ids.
+        let decoded = frontend_settings_for(raw_frontend, true).unwrap();
+        assert_eq!(decoded["prompt_encoder"], wire::PromptEncoder::PromptRawText as i32);
+        assert_eq!(decoded["eos_token_ids"], serde_json::json!([]));
+
+        // Schema deployment validation allows absent sampling_defaults only for diffusion-only deployments.
+        let core_body = payload::CoreBody {
+            sampling_defaults: None,
+            ..Default::default()
+        };
+        let rank_commitment = payload::RankCommitment {
+            rank: 0,
+            body_digest: vec![0x11; 32],
+        };
+        let text_dep = payload::DeploymentBody {
+            deployment_id: "dep-sm120".into(),
+            architecture: vec![12, 0],
+            ranks: vec![rank_commitment],
+            contract: Some(wire::ServingContract {
+                model_contract: Some(wire::ModelContract {
+                    version: 3,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut catalog = crate::core::schema::Catalog::default();
+        assert!(crate::core::schema::validate_deployment(&core_body, &text_dep, &mut catalog).is_err());
+
+        // Stray iteration_bounds without diffusion graphs still classifies as Text and requires sampling_defaults.
+        let mut stray_bounds_dep = text_dep.clone();
+        stray_bounds_dep
+            .contract
+            .as_mut()
+            .unwrap()
+            .model_contract
+            .as_mut()
+            .unwrap()
+            .iteration_bounds = Some(wire::IterationBounds {
+            default_steps: 20,
+            min_steps: 4,
+            max_steps: 50,
+        });
+        assert_eq!(
+            crate::core::schema::deployment_contract_mode(&stray_bounds_dep),
+            crate::core::schema::ContractMode::Text
+        );
+        let mut catalog = crate::core::schema::Catalog::default();
+        assert!(
+            crate::core::schema::validate_deployment(&core_body, &stray_bounds_dep, &mut catalog)
+                .is_err()
+        );
+
+        let mut diffusion_dep = stray_bounds_dep.clone();
+        diffusion_dep
+            .contract
+            .as_mut()
+            .unwrap()
+            .model_contract
+            .as_mut()
+            .unwrap()
+            .graphs = vec![wire::GraphContract {
+            graph: "encode_b1".into(),
+            kind: wire::GraphOperation::DiffusionEncode as i32,
+            ..Default::default()
+        }];
+        assert_eq!(
+            crate::core::schema::deployment_contract_mode(&diffusion_dep),
+            crate::core::schema::ContractMode::DiffusionOnly
+        );
+        let mut catalog = crate::core::schema::Catalog::default();
+        crate::core::schema::validate_deployment(&core_body, &diffusion_dep, &mut catalog).unwrap();
+
+        // Omni deployments (both diffusion and text graphs) still require sampling_defaults.
+        let mut omni_dep = diffusion_dep;
+        omni_dep
+            .contract
+            .as_mut()
+            .unwrap()
+            .model_contract
+            .as_mut()
+            .unwrap()
+            .graphs
+            .push(wire::GraphContract {
+                graph: "decode_b1".into(),
+                kind: wire::GraphOperation::Decode as i32,
+                ..Default::default()
+            });
+        assert_eq!(
+            crate::core::schema::deployment_contract_mode(&omni_dep),
+            crate::core::schema::ContractMode::Omni
+        );
+        let mut catalog = crate::core::schema::Catalog::default();
+        assert!(crate::core::schema::validate_deployment(&core_body, &omni_dep, &mut catalog).is_err());
+    }
+
+    #[test]
+    fn diffusion_vision_value_sources_round_trip_through_protobuf() {
+        use prost::Message as _;
+
+        let graph = wire::GraphContract {
+            graph: "encode_b1".into(),
+            kind: wire::GraphOperation::DiffusionEncode as i32,
+            inputs: vec![
+                wire::ValueBinding {
+                    buffer: "prefill_positions".into(),
+                    source: wire::ValueSource::PromptPosition as i32,
+                    indexing: wire::InputIndexing::PackedToken as i32,
+                    ..Default::default()
+                },
+                wire::ValueBinding {
+                    buffer: "vision_token_indices".into(),
+                    source: wire::ValueSource::ImageFeatureIndex as i32,
+                    indexing: wire::InputIndexing::PackedToken as i32,
+                    padding: -1,
+                    ..Default::default()
+                },
+                wire::ValueBinding {
+                    buffer: "vision_feature_slot".into(),
+                    source: wire::ValueSource::ImageFeatureSlot as i32,
+                    indexing: wire::InputIndexing::Scalar as i32,
+                    padding: -1,
+                    ..Default::default()
+                },
+            ],
+            state_rows_per_request: 1,
+            ..Default::default()
+        };
+        let restored = wire::GraphContract::decode(graph.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(restored, graph);
+        assert_eq!(restored.inputs[0].source, 10);
+        assert_eq!(restored.inputs[1].source, 11);
+        assert_eq!(restored.inputs[2].source, 38);
+        assert_eq!(wire::ValueSource::DiffusionStepIndex as i32, 44);
+        assert_eq!(wire::ValueSource::DiffusionStepCount as i32, 45);
+        assert_eq!(wire::ValueSource::ImageWidth as i32, 46);
+        assert_eq!(wire::ValueSource::ImageHeight as i32, 47);
+        assert_eq!(crate::model::contract::ValueSource::DiffusionStepIndex as i32, 44);
+        assert_eq!(crate::model::contract::ValueSource::DiffusionStepCount as i32, 45);
+        assert_eq!(crate::model::contract::ValueSource::ImageWidth as i32, 46);
+        assert_eq!(crate::model::contract::ValueSource::ImageHeight as i32, 47);
+        let contract: crate::model::contract::GraphContract =
+            serde_json::from_value(serde_json::to_value(restored).unwrap()).unwrap();
+        assert_eq!(
+            contract.inputs[0].source,
+            crate::model::contract::ValueSource::PromptPosition
+        );
+        assert_eq!(
+            contract.inputs[1].source,
+            crate::model::contract::ValueSource::ImageFeatureIndex
+        );
+        assert_eq!(
+            contract.inputs[2].source,
+            crate::model::contract::ValueSource::ImageFeatureSlot
+        );
     }
 }

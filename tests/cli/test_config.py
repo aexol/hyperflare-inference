@@ -27,6 +27,7 @@ def test_absent_default_file_yields_built_in_values(tmp_path, monkeypatch):
     assert configuration.get("server.host") == Setting("127.0.0.1", "default")
     assert configuration.get("server.port") == Setting(8000, "default")
     assert configuration.get("server.thinking_token_budget") == Setting(None, "default")
+    assert configuration.get("server.advertise") == Setting(True, "default")
     assert configuration.reserve_bytes == 0 and configuration.model is None
     assert configuration.directory("hub_cache") == tmp_path / ".cache/huggingface/hub"
     assert configuration.directory("kernel_cache") == tmp_path / ".cache/flare/kernels"
@@ -70,6 +71,7 @@ def test_flags_override_the_file_which_overrides_the_recipe(tmp_path):
 [server]
 host = "0.0.0.0"
 port = 9000
+advertise = false
 thinking_token_budget = 1536
 
 [defaults]
@@ -86,6 +88,7 @@ max_concurrency = 2
     assert configuration.get("server.port") == Setting(9000, "[server]")
     assert configuration.get("server.port", 7000) == Setting(7000, "flag")
     assert configuration.get("server.thinking_token_budget") == Setting(1536, "[server]")
+    assert configuration.get("server.advertise") == Setting(False, "[server]")
     assert configuration.model == "qwen3.8-flash" and configuration.reserve_bytes == 16 << 30
 
     assert configuration.max_concurrency("qwen3.8-flash", 4) == Setting(2, '[models."qwen3.8-flash"]')
@@ -109,6 +112,18 @@ def test_prefix_cache_settings_validate(tmp_path):
     for value in ("on", "0", "-1s", "NaN", "2d"):
         with pytest.raises(UsageError, match="max_age"):
             load(tmp_path, f'[prefix_cache]\nmax_age="{value}"\n')
+
+    assert configuration.get("prefix_cache.background_batch_bytes") == Setting("", "default")
+    for value in ("", "1M", "4M", "12MiB", "16M"):
+        assert (
+            load(tmp_path, f'[prefix_cache]\nbackground_batch_bytes="{value}"\n')
+            .get("prefix_cache.background_batch_bytes")
+            .value
+            == value
+        )
+    for value in ("lots", "0", "512K", "32M", "16.5M"):
+        with pytest.raises(UsageError, match="background_batch_bytes"):
+            load(tmp_path, f'[prefix_cache]\nbackground_batch_bytes="{value}"\n')
 
 
 def test_recipe_supplies_concurrency_when_the_file_is_silent(tmp_path):
@@ -153,6 +168,8 @@ def test_export_recipe_parameter_keys_are_rejected_in_config_toml(tmp_path, text
     ("[engine]\npages = 4\n", "unknown section"),
     ("[server]\nport = \"8000\"\n", "port in .* must be int"),
     ("[server]\nport = 70000\n", "1 through 65535"),
+    ("[server]\nadvertise = \"off\"\n", "advertise in .* must be bool"),
+    ("[server]\nadvertise = 0\n", "advertise in .* must be bool"),
     ("[server]\nthinking_token_budget = 0\n", "positive 32-bit integer"),
     ("[server]\nthinking_token_budget = -1\n", "positive 32-bit integer"),
     ("[server]\nthinking_token_budget = 4294967296\n", "positive 32-bit integer"),
@@ -167,6 +184,16 @@ def test_export_recipe_parameter_keys_are_rejected_in_config_toml(tmp_path, text
     ("[models.\"qwen3.8-flash\"]\ncontext = 4096\n", "unknown key context"),
     ("server = 3\n", "must be a table"),
     ("[server\n", "config.toml"),
+    ("[roce]\ntraffic_class = 256\n", "0 through 255"),
+    ("[roce]\ntraffic_class = -1\n", "0 through 255"),
+    ("[roce]\ntraffic_class = \"106\"\n", "traffic_class in .* must be int"),
+    ("[roce]\ndevices = \"rocep1s0f1\"\n", "devices in .* must be list"),
+    ("[roce]\ndevices = [\"\"]\n", "not an RDMA device name"),
+    ("[roce]\ndevices = [\"../rocep1s0f1\"]\n", "not an RDMA device name"),
+    ("[roce]\ndevices = [3]\n", "not an RDMA device name"),
+    ("[roce]\ndevices = [\"rocep1s0f1\", \"rocep1s0f1\"]\n", "names rocep1s0f1 twice"),
+    ("[roce]\ndevices = [\"a\", \"b\", \"c\", \"d\", \"e\"]\n", "at most 4"),
+    ("[roce]\ndevice = [\"rocep1s0f1\"]\n", "unknown key device"),
 ])
 def test_invalid_files_are_usage_errors(tmp_path, text, message):
     with pytest.raises(UsageError, match=message):
@@ -231,3 +258,151 @@ def test_checkpoint_extra_work_fraction_configuration(tmp_path, value):
 def test_checkpoint_extra_work_fraction_rejects_invalid_configuration(tmp_path, value):
     with pytest.raises(UsageError, match="scheduler_checkpoint_extra_work_fraction"):
         load(tmp_path, f"[server]\nscheduler_checkpoint_extra_work_fraction = {value}\n")
+
+
+@pytest.mark.parametrize("key", ["pool_vram", "pool_ram"])
+@pytest.mark.parametrize("value", ["", "  ", "0", "0G", "0.0", "12G", "-8G", "-0KiB", "0.25", "1", "1.0", "1.5GiB", "0.001K"])
+def test_pool_memory_limits_accept_valid_values(tmp_path, key, value):
+    config = load(tmp_path, f'[memory]\n{key} = "{value}"\n')
+    assert config.get(f"memory.{key}") == Setting(value, "[memory]")
+
+
+@pytest.mark.parametrize("key", ["pool_vram", "pool_ram"])
+@pytest.mark.parametrize("value", ["-0.5", "-0", "1.1", "30", "NaN", "inf", "1e-1", "--2G", "2P", "18446744073709551616T", "lots"])
+def test_pool_memory_limits_reject_invalid_values(tmp_path, key, value):
+    with pytest.raises(UsageError, match=f"memory {key}"):
+        load(tmp_path, f'[memory]\n{key} = "{value}"\n')
+
+
+@pytest.mark.parametrize("key", ["pool_vram", "pool_ram"])
+@pytest.mark.parametrize("literal", ["12", "0.5", "true"])
+def test_pool_memory_limits_require_string_values(tmp_path, key, literal):
+    with pytest.raises(UsageError, match=f"{key} in .* must be str"):
+        load(tmp_path, f"[memory]\n{key} = {literal}\n")
+
+
+@pytest.mark.parametrize("value", ["", "  ", "off", "OFF", "auto", "ram", "512k", "2M", "250000"])
+def test_kv_cache_extend_accepts_valid_values(tmp_path, value):
+    config = load(tmp_path, f'[memory]\nkv_cache_extend = "{value}"\n')
+    assert config.get("memory.kv_cache_extend") == Setting(value, "[memory]")
+
+
+@pytest.mark.parametrize("value", ["0", "0M", "-1M", "1.5M", "2G", "disk", "k", "M", "99999999999999999999M"])
+def test_kv_cache_extend_rejects_invalid_values(tmp_path, value):
+    with pytest.raises(UsageError, match="memory kv_cache_extend"):
+        load(tmp_path, f'[memory]\nkv_cache_extend = "{value}"\n')
+
+
+def _parse_rust_configuration_schema(rust_source: str) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    """Extract section fields and serde aliases declared by `flare::configuration::Configuration`."""
+    import re
+
+    structs: dict[str, list[tuple[str, str, list[str]]]] = {}
+    for match in re.finditer(r"pub struct (\w+)\s*\{([^}]*)\}", rust_source, re.DOTALL):
+        name, body = match.group(1), match.group(2)
+        fields: list[tuple[str, str, list[str]]] = []
+        pending_aliases: list[str] = []
+        for raw_line in body.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("//"):
+                continue
+            alias_matches = re.findall(r'alias\s*=\s*"([^"]+)"', line)
+            if alias_matches:
+                pending_aliases.extend(alias_matches)
+                continue
+            field_match = re.match(r"pub\s+(\w+)\s*:\s*(.+?)\s*,?$", line)
+            if field_match:
+                fields.append((field_match.group(1), field_match.group(2).strip(), pending_aliases))
+                pending_aliases = []
+        structs[name] = fields
+
+    sections: dict[str, set[str]] = {}
+    aliases: dict[str, set[str]] = {}
+    for section, ty, _ in structs["Configuration"]:
+        struct_name = ty.split(",")[-1].strip().rstrip(">") if "<" in ty else ty
+        sections[section] = {field for field, _, _ in structs[struct_name]}
+        section_aliases = {alias for _, _, field_aliases in structs[struct_name] for alias in field_aliases}
+        if section_aliases:
+            aliases[section] = section_aliases
+    return sections, aliases
+
+
+def test_python_config_schema_matches_rust_configuration(tmp_path):
+    from pathlib import Path
+    from ignition.cli import config as py_config
+
+    rust_path = Path(__file__).resolve().parents[2] / "flare" / "src" / "configuration.rs"
+    assert rust_path.is_file()
+    rust_sections, rust_aliases = _parse_rust_configuration_schema(rust_path.read_text())
+    assert rust_sections, "expected non-empty Rust Configuration schema"
+
+    for section, fields in rust_sections.items():
+        if section == "models":
+            assert fields <= set(py_config._MODEL_KEYS), f"missing [models.*] keys: {fields - set(py_config._MODEL_KEYS)}"
+        else:
+            assert section in py_config._SECTIONS, f"missing Rust section [{section}] in ignition/cli/config.py"
+            missing = fields - set(py_config._SECTIONS[section])
+            assert not missing, f"missing keys in [{section}]: {sorted(missing)}"
+
+    # Exercise `Configuration.load` against a TOML file populating every Rust field.
+    sample_values: dict[tuple[str, str], str] = {
+        ("server", "host"): '"127.0.0.1"',
+        ("server", "port"): "9001",
+        ("server", "api_key"): '"secret"',
+        ("server", "advertise"): "false",
+        ("server", "thinking_token_budget"): "1024",
+        ("server", "scheduler_checkpoint_extra_work_fraction"): "0.1",
+        ("server", "sleep_on_idle"): '"5m"',
+        ("server", "sleep_on_idle_level"): '"auto"',
+        ("server", "wake_on_request"): "true",
+        ("defaults", "max_concurrency"): "4",
+        ("models", "max_concurrency"): "2",
+        ("memory", "reserve"): '"4G"',
+        ("memory", "pool_vram"): '"12G"',
+        ("memory", "pool_ram"): '"-16G"',
+        ("memory", "kv_cache_extend"): '"auto"',
+        ("prefix_cache", "memory"): '"2G"',
+        ("prefix_cache", "background_batch_bytes"): '"8M"',
+        ("prefix_cache", "disk_limit"): '"10G"',
+        ("prefix_cache", "drain_on_shutdown"): '"30s"',
+        ("prefix_cache", "max_age"): '"2h"',
+        ("prefix_cache", "compression"): '"cpu"',
+        ("paths", "core_cache"): '"/tmp/cores"',
+        ("paths", "prefix_cache"): '"/tmp/prefix"',
+        ("paths", "hub_cache"): '"/tmp/hub"',
+        ("roce", "devices"): '["rocep1s0f1", "roceP2p1s0f1"]',
+        ("roce", "traffic_class"): "106",
+        ("preparation", "checkout"): '"/tmp/recipes"',
+    }
+    rust_pairs = {(section, field) for section, fields in rust_sections.items() for field in fields}
+    assert set(sample_values) == rust_pairs, (
+        f"update parity test sample_values to match flare/src/configuration.rs: "
+        f"missing={sorted(rust_pairs - set(sample_values))}, extra={sorted(set(sample_values) - rust_pairs)}"
+    )
+
+    lines: list[str] = []
+    for section, fields in rust_sections.items():
+        header = '[models."demo"]' if section == "models" else f"[{section}]"
+        lines.append(header)
+        for field in sorted(fields):
+            lines.append(f"{field} = {sample_values[(section, field)]}")
+        lines.append("")
+    loaded = load(tmp_path, "\n".join(lines))
+    assert loaded.get("memory.pool_vram") == Setting("12G", "[memory]")
+    assert loaded.get("memory.pool_ram") == Setting("-16G", "[memory]")
+    assert loaded.get("memory.kv_cache_extend") == Setting("auto", "[memory]")
+
+    for section, section_aliases in rust_aliases.items():
+        for alias in section_aliases:
+            assert section == "paths" and alias == "package_cache"
+            aliased = load(tmp_path, f'[{section}]\n{alias} = "/tmp/legacy-cores"\n')
+            assert aliased.get("paths.core_cache") == Setting("/tmp/legacy-cores", "[paths]")
+
+
+def test_roce_selection_defaults_to_every_device_and_best_effort_traffic(tmp_path):
+    configuration = load(tmp_path, "")
+    assert configuration.get("roce.devices") == Setting((), "default")
+    assert configuration.get("roce.traffic_class") == Setting(0, "default")
+    configuration = load(tmp_path, '[roce]\ndevices = ["rocep1s0f1", "roceP2p1s0f1"]\ntraffic_class = 106\n')
+    assert configuration.get("roce.devices") == Setting(["rocep1s0f1", "roceP2p1s0f1"], "[roce]")
+    assert configuration.get("roce.traffic_class") == Setting(106, "[roce]")

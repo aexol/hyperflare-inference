@@ -369,3 +369,147 @@ def test_native_round_metadata_retains_full_proposal_depth(width, depth):
     assert (graph.token_capacity, graph.draft_tokens, graph.confidence_width) == (width, depth, depth)
     with pytest.raises(ValueError, match="draft depth"):
         GraphSignature("speculative", 4, width, draft_tokens=(1 << 31) - 1)
+
+
+def test_async_transfer_channel_rejects_external_extents_alignment_above_container_alignment():
+    from ignition.preparation.execution import AsyncTransferChannel
+
+    # 4 KiB matches core container alignment.
+    channel = AsyncTransferChannel(
+        name="experts",
+        device_pool="dev_pool",
+        control_buffer="ctrl",
+        alignment=4096,
+        extent_directory="/tmp/ext.dir",
+        extent_segments=("/tmp/ext.seg",),
+    )
+    assert channel.alignment == 4096
+
+    # Alignment > 4 KiB is allowed when no external_extents files are attached.
+    no_extents = AsyncTransferChannel(
+        name="experts",
+        device_pool="dev_pool",
+        control_buffer="ctrl",
+        alignment=8192,
+    )
+    assert no_extents.alignment == 8192
+
+    # Alignment > 4 KiB with external_extents exceeds core container alignment.
+    with pytest.raises(ValueError, match="exceeds core container alignment 4096"):
+        AsyncTransferChannel(
+            name="experts",
+            device_pool="dev_pool",
+            control_buffer="ctrl",
+            alignment=8192,
+            extent_directory="/tmp/ext.dir",
+            extent_segments=("/tmp/ext.seg",),
+        )
+
+
+def test_strided_initializer_spec_validates_geometry_and_serializes():
+    from ignition.preparation.execution import StridedFieldSpec, StridedInitializerSpec
+
+    f0 = StridedFieldSpec(address=0x10000, destination_stride=128, source_offset=0, nbytes=128)
+    f1 = StridedFieldSpec(address=0x20000, destination_stride=64, source_offset=128, nbytes=64)
+    spec = StridedInitializerSpec(
+        source_path="/tmp/seg_000.bin",
+        record_stride=256,
+        record_count=4,
+        fields=(f0, f1),
+        source_offset=4096,
+        payload_name="extents-tiered_moe-seg-0",
+    )
+    assert spec.to_native_dict() == {
+        "source_path": "/tmp/seg_000.bin",
+        "source_offset": 4096,
+        "record_stride": 256,
+        "record_count": 4,
+        "fields": [
+            {"address": 0x10000, "destination_stride": 128, "source_offset": 0, "nbytes": 128},
+            {"address": 0x20000, "destination_stride": 64, "source_offset": 128, "nbytes": 64},
+        ],
+        "payload_name": "extents-tiered_moe-seg-0",
+    }
+
+    with pytest.raises(ValueError, match="destination_stride"):
+        StridedFieldSpec(address=0x10000, destination_stride=64, source_offset=0, nbytes=128)
+    with pytest.raises(ValueError, match="exceeds record_stride"):
+        StridedInitializerSpec(
+            source_path="/tmp/seg_000.bin",
+            record_stride=160,
+            record_count=4,
+            fields=(f0, f1),
+        )
+    with pytest.raises(ValueError, match="record_count"):
+        StridedInitializerSpec(source_path="/tmp/seg_000.bin", record_stride=256, record_count=0, fields=(f0,))
+
+    execution = _execution(strided_initializers=(spec,), deployment_id="gb202-tp1-fixed")
+    assert execution.strided_initializers == (spec,)
+    assert execution.deployment_id == "gb202-tp1-fixed"
+
+
+def test_packed_prefill_signature_validates_geometry_and_rejects_vision(monkeypatch):
+    for kind in ("prefill", "terminal_prefill"):
+        sig = GraphSignature(kind, 4, 128, ("tokens",), packed_token_capacity=512)
+        assert (sig.batch_capacity, sig.token_capacity, sig.packed_token_capacity) == (4, 128, 512)
+        partial = GraphSignature(kind, 8, 256, ("tokens",), packed_token_capacity=1024)
+        assert partial.packed_token_capacity == 1024
+        execution = _execution(graphs={f"{kind}_b4": object()}, signatures={f"{kind}_b4": sig})
+        spans = [(4096, 4), (8192, 8), (12288, 2048), (16384, 128), (20480, 1)]
+        monkeypatch.setattr(execution, "_validate_resources", lambda: (9, [11], spans))
+        graph = execution.manifest()["graphs"][0]
+        assert (graph["batch_capacity"], graph["token_capacity"], graph["packed_token_capacity"]) == (4, 128, 512)
+
+    for bad in (
+        dict(kind="prefill", batch_capacity=1, token_capacity=128, packed_token_capacity=128),
+        dict(kind="terminal_prefill", batch_capacity=4, token_capacity=128, packed_token_capacity=0),
+        dict(kind="terminal_prefill", batch_capacity=4, token_capacity=128, packed_token_capacity=96),
+        dict(kind="terminal_prefill", batch_capacity=4, token_capacity=256, packed_token_capacity=128),
+        dict(kind="terminal_prefill", batch_capacity=4, token_capacity=64, packed_token_capacity=320),
+        dict(kind="terminal_prefill", batch_capacity=4, token_capacity=128, packed_token_capacity=512,
+             draft_tokens=1),
+        dict(kind="terminal_prefill", batch_capacity=4, token_capacity=128, packed_token_capacity=512,
+             inputs=("token_ids", "vision_feature_slot")),
+        dict(kind="prefill", batch_capacity=4, token_capacity=128, packed_token_capacity=512,
+             inputs=("token_ids", "vision_token_indices")),
+        dict(kind="scored_prefill", batch_capacity=4, token_capacity=128, packed_token_capacity=512,
+             inputs=("prompt_target_tokens",)),
+    ):
+        with pytest.raises((ValueError, TypeError)):
+            GraphSignature(**bad)
+
+
+def test_prepared_model_rejects_packed_prefill_exceeding_prefill_chunk_size():
+    from ignition.preparation.model import PreparedModel
+
+    sig = GraphSignature("terminal_prefill", 4, 256, ("tokens",), packed_token_capacity=1024)
+    ok = _execution(
+        model_class=PreparedModel,
+        graphs={"tp_b4": object()},
+        signatures={"tp_b4": sig},
+        max_active=4,
+        server_config={"prefill_chunk_size": 1024},
+        memory_report={},
+        session=None,
+    )
+    assert ok.server_config["prefill_chunk_size"] == 1024
+    with pytest.raises(ValueError, match="exceeds prefill_chunk_size"):
+        _execution(
+            model_class=PreparedModel,
+            graphs={"tp_b4": object()},
+            signatures={"tp_b4": sig},
+            max_active=4,
+            server_config={"prefill_chunk_size": 512},
+            memory_report={},
+            session=None,
+        )
+    with pytest.raises(ValueError, match="exceeds prefill_chunk_size"):
+        _execution(
+            model_class=PreparedModel,
+            graphs={"tp_b4": object()},
+            signatures={"tp_b4": sig},
+            max_active=4,
+            server_config={},
+            memory_report={},
+            session=None,
+        )

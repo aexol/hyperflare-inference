@@ -13,8 +13,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use helios_core::runtime_core::{
+    CU_STREAM_MEM_OP_BARRIER, CU_STREAM_MEM_OP_FLUSH_REMOTE_WRITES,
+    CU_STREAM_MEM_OP_WAIT_VALUE_32, CU_STREAM_MEM_OP_WAIT_VALUE_64,
+    CU_STREAM_MEM_OP_WRITE_VALUE_32, CU_STREAM_MEM_OP_WRITE_VALUE_64, ValidatedBatchMemOp,
+    driver::{BatchMemOpNodeParams, BatchMemOpParam},
+    validate_batch_mem_op_alignment, validate_batch_mem_op_entry, validate_batch_mem_op_header,
+};
 use libloading::Library;
 use prost::Message;
+use sha2::{Digest, Sha256};
 
 use super::{
     Allocation, Argument, CaptureRequest, DeviceIdentity, ExportResult, FilePart, FileSource,
@@ -461,6 +469,34 @@ fn function_layout(cuda: &Cuda, function: usize) -> ExportResult<Vec<(usize, usi
 
 const KERNEL_ATTRIBUTES: [c_int; 10] = [1, 2, 4, 5, 8, 9, 10, 11, 13, 14];
 
+fn kernel_cluster_size(kernel: &wire::Kernel) -> ExportResult<u32> {
+    let Some(attribute) = kernel
+        .attributes
+        .iter()
+        .find(|attr| attr.id == helios_core::runtime_core::CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION)
+    else {
+        return Ok(0);
+    };
+    let Some(blob) = attribute.value.as_ref() else {
+        return Ok(0);
+    };
+    helios_core::runtime_core::kernel_cluster_size_from_bytes(&blob.data)
+        .map_err(|error| invalid(error.to_string()))
+}
+
+fn graph_sm_requirements(
+    nodes: &[wire::Node],
+    declared_min_compute_sms: u32,
+) -> ExportResult<(u32, u32)> {
+    let mut max_cluster_size = 0u32;
+    for node in nodes {
+        if let Some(wire::node::Operation::Kernel(kernel)) = &node.operation {
+            max_cluster_size = max_cluster_size.max(kernel_cluster_size(kernel)?);
+        }
+    }
+    Ok((declared_min_compute_sms, max_cluster_size))
+}
+
 #[derive(Debug)]
 struct RecordedKernel {
     function: usize,
@@ -471,6 +507,8 @@ struct RecordedKernel {
     attributes: Vec<(c_int, [u64; 8])>,
     attribute_11: bool,
 }
+
+type RecordedBatchMemOp = ValidatedBatchMemOp<u64>;
 
 #[derive(Debug)]
 enum RecordedNode {
@@ -490,6 +528,144 @@ enum RecordedNode {
     },
     Empty,
     EventWait(usize),
+    BatchMemOp {
+        ops: Vec<RecordedBatchMemOp>,
+        flags: u32,
+    },
+}
+
+fn aligned_reference(
+    allocations: &[Allocation],
+    address: u64,
+    width: u64,
+) -> ExportResult<wire::Reference> {
+    let target = reference(allocations, address, width)?;
+    let allocation = allocations
+        .iter()
+        .find(|a| a.name == target.allocation)
+        .unwrap();
+    validate_batch_mem_op_alignment(
+        &target.allocation,
+        allocation.alignment,
+        Some(allocation.address),
+        target.offset,
+        width,
+    )
+    .map_err(|error| invalid(error.to_string()))?;
+    Ok(target)
+}
+
+fn decode_recorded_batch_mem_ops(
+    params: &[BatchMemOpParam],
+    node_flags: u32,
+) -> ExportResult<(Vec<RecordedBatchMemOp>, u32)> {
+    validate_batch_mem_op_header(params.len(), node_flags)
+        .map_err(|error| invalid(error.to_string()))?;
+    let mut ops = Vec::with_capacity(params.len());
+    for param in params {
+        let operation = u32::try_from(unsafe { param.barrier.operation })
+            .map_err(|_| invalid("unsupported negative batch mem op operation"))?;
+        let (address, value, flags) = match operation {
+            CU_STREAM_MEM_OP_WAIT_VALUE_32 | CU_STREAM_MEM_OP_WRITE_VALUE_32 => {
+                let op = unsafe { param.value_op };
+                (Some(op.address), u64::from(op.value as u32), op.flags)
+            }
+            CU_STREAM_MEM_OP_WAIT_VALUE_64 | CU_STREAM_MEM_OP_WRITE_VALUE_64 => {
+                let op = unsafe { param.value_op };
+                (Some(op.address), op.value, op.flags)
+            }
+            CU_STREAM_MEM_OP_FLUSH_REMOTE_WRITES | CU_STREAM_MEM_OP_BARRIER => {
+                let op = unsafe { param.barrier };
+                (None, 0, op.flags)
+            }
+            _ => (None, 0, 0),
+        };
+        let decoded = validate_batch_mem_op_entry(operation, address, value, flags)
+            .map_err(|error| invalid(error.to_string()))?;
+        if let (Some(&addr), Some(width)) = (decoded.address(), decoded.access_width())
+            && (addr == 0 || addr % (width as u64) != 0)
+        {
+            return Err(invalid(format!(
+                "batch mem op target {addr:#x} is not {width}-byte aligned"
+            )));
+        }
+        ops.push(decoded);
+    }
+    Ok((ops, node_flags))
+}
+
+fn encode_batch_mem_op(
+    ops: &[RecordedBatchMemOp],
+    flags: u32,
+    allocations: &[Allocation],
+) -> ExportResult<wire::BatchMemOp> {
+    validate_batch_mem_op_header(ops.len(), flags)
+        .map_err(|error| invalid(error.to_string()))?;
+    let encoded = ops
+        .iter()
+        .map(|op| {
+            op.validate_flags()
+                .map_err(|error| invalid(error.to_string()))?;
+            Ok(match *op {
+                ValidatedBatchMemOp::Wait32 {
+                    address,
+                    value,
+                    flags,
+                } => wire::BatchMemOpEntry {
+                    operation: CU_STREAM_MEM_OP_WAIT_VALUE_32,
+                    address: Some(aligned_reference(allocations, address, 4)?),
+                    value: u64::from(value),
+                    flags,
+                },
+                ValidatedBatchMemOp::Write32 {
+                    address,
+                    value,
+                    flags,
+                } => wire::BatchMemOpEntry {
+                    operation: CU_STREAM_MEM_OP_WRITE_VALUE_32,
+                    address: Some(aligned_reference(allocations, address, 4)?),
+                    value: u64::from(value),
+                    flags,
+                },
+                ValidatedBatchMemOp::FlushRemoteWrites { flags } => wire::BatchMemOpEntry {
+                    operation: CU_STREAM_MEM_OP_FLUSH_REMOTE_WRITES,
+                    address: None,
+                    value: 0,
+                    flags,
+                },
+                ValidatedBatchMemOp::Wait64 {
+                    address,
+                    value,
+                    flags,
+                } => wire::BatchMemOpEntry {
+                    operation: CU_STREAM_MEM_OP_WAIT_VALUE_64,
+                    address: Some(aligned_reference(allocations, address, 8)?),
+                    value,
+                    flags,
+                },
+                ValidatedBatchMemOp::Write64 {
+                    address,
+                    value,
+                    flags,
+                } => wire::BatchMemOpEntry {
+                    operation: CU_STREAM_MEM_OP_WRITE_VALUE_64,
+                    address: Some(aligned_reference(allocations, address, 8)?),
+                    value,
+                    flags,
+                },
+                ValidatedBatchMemOp::Barrier { flags } => wire::BatchMemOpEntry {
+                    operation: CU_STREAM_MEM_OP_BARRIER,
+                    address: None,
+                    value: 0,
+                    flags,
+                },
+            })
+        })
+        .collect::<ExportResult<Vec<_>>>()?;
+    Ok(wire::BatchMemOp {
+        ops: encoded,
+        flags,
+    })
 }
 
 #[derive(Debug)]
@@ -676,6 +852,29 @@ fn record_graph(
                 )?;
                 RecordedNode::EventWait(event as usize)
             }
+            12 => {
+                let mut params = BatchMemOpNodeParams {
+                    ctx: std::ptr::null_mut(),
+                    count: 0,
+                    param_array: std::ptr::null_mut(),
+                    flags: 0,
+                };
+                cu!(
+                    cuda,
+                    "cuGraphBatchMemOpNodeGetParams",
+                    (Handle, *mut BatchMemOpNodeParams),
+                    node,
+                    &mut params
+                )?;
+                if params.count == 0 || params.param_array.is_null() {
+                    return Err(invalid("batch mem op node has no operations"));
+                }
+                let slice = unsafe {
+                    std::slice::from_raw_parts(params.param_array, params.count as usize)
+                };
+                let (ops, flags) = decode_recorded_batch_mem_ops(slice, params.flags)?;
+                RecordedNode::BatchMemOp { ops, flags }
+            }
             kind => return Err(invalid(format!("unsupported CUDA graph node type {kind}"))),
         };
         result.push(operation);
@@ -813,6 +1012,34 @@ fn graph_metadata(
     )?))
 }
 
+fn resolve_cooperative_grid_policies(
+    bindings: &[super::CooperativeGridPolicyBinding],
+) -> ExportResult<HashMap<usize, wire::CooperativeGridPolicy>> {
+    let mut policies = HashMap::with_capacity(bindings.len());
+    for binding in bindings {
+        if binding.function == 0 {
+            return Err(invalid(
+                "cooperative_grid_policies requires a nonzero CUDA function handle",
+            ));
+        }
+        let policy = match binding.policy {
+            super::CooperativeGridPolicyInput::ClampLargestAxis => {
+                wire::CooperativeGridPolicy::ClampLargestAxis
+            }
+            super::CooperativeGridPolicyInput::Fixed => wire::CooperativeGridPolicy::Fixed,
+        };
+        if let Some(previous) = policies.insert(binding.function, policy)
+            && previous != policy
+        {
+            return Err(invalid(format!(
+                "conflicting cooperative_grid_policy declarations for function {:#x}",
+                binding.function
+            )));
+        }
+    }
+    Ok(policies)
+}
+
 fn encode_kernel(
     cuda: &Cuda,
     recorded: &RecordedKernel,
@@ -820,6 +1047,7 @@ fn encode_kernel(
     kernels: &[Kernel],
     layouts: &[Vec<(usize, usize)>],
     indices: &HashMap<usize, usize>,
+    cooperative_policies: &HashMap<usize, wire::CooperativeGridPolicy>,
 ) -> ExportResult<wire::Kernel> {
     let index = *indices
         .get(&recorded.function)
@@ -885,6 +1113,20 @@ fn encode_kernel(
             }),
         });
     }
+    let is_cooperative = recorded
+        .attributes
+        .iter()
+        .any(|&(id, value)| id == 2 && (value[0] as u32) != 0);
+    let cooperative_grid_policy = match cooperative_policies.get(&recorded.function).copied() {
+        Some(policy) if is_cooperative => policy as i32,
+        Some(_) => {
+            return Err(invalid(format!(
+                "cooperative_grid_policy declared for non-cooperative kernel {:#x}",
+                recorded.function
+            )));
+        }
+        None => wire::CooperativeGridPolicy::Unspecified as i32,
+    };
     Ok(wire::Kernel {
         function: index as u64,
         grid: recorded.grid.to_vec(),
@@ -892,6 +1134,7 @@ fn encode_kernel(
         shared: recorded.shared,
         arguments,
         attributes,
+        cooperative_grid_policy,
     })
 }
 
@@ -904,6 +1147,7 @@ fn capture_graph(
     layouts: &[Vec<(usize, usize)>],
     indices: &HashMap<usize, usize>,
     events: &BTreeMap<String, usize>,
+    cooperative_policies: &HashMap<usize, wire::CooperativeGridPolicy>,
 ) -> ExportResult<(Vec<wire::Node>, Vec<wire::Edge>, u64)> {
     for (function, layout) in &recorded.layouts {
         let index = indices
@@ -915,20 +1159,28 @@ fn capture_graph(
             ));
         }
     }
+    let mut matched_policies = HashSet::with_capacity(cooperative_policies.len());
     let nodes = recorded
         .nodes
         .iter()
         .map(|node| {
             use wire::node::Operation;
             let operation = match node {
-                RecordedNode::Kernel(kernel) => Operation::Kernel(encode_kernel(
-                    cuda,
-                    kernel,
-                    allocations,
-                    kernels,
-                    layouts,
-                    indices,
-                )?),
+                RecordedNode::Kernel(kernel) => {
+                    let encoded = encode_kernel(
+                        cuda,
+                        kernel,
+                        allocations,
+                        kernels,
+                        layouts,
+                        indices,
+                        cooperative_policies,
+                    )?;
+                    if cooperative_policies.contains_key(&kernel.function) {
+                        matched_policies.insert(kernel.function);
+                    }
+                    Operation::Kernel(encoded)
+                }
                 RecordedNode::Copy {
                     source,
                     destination,
@@ -975,12 +1227,27 @@ fn capture_graph(
                         })?;
                     Operation::EventWait(wire::EventWait { event: name })
                 }
+                RecordedNode::BatchMemOp { ops, flags } => {
+                    Operation::BatchMemOp(encode_batch_mem_op(ops, *flags, allocations)?)
+                }
             };
             Ok(wire::Node {
                 operation: Some(operation),
             })
         })
         .collect::<ExportResult<Vec<_>>>()?;
+    if matched_policies.len() != cooperative_policies.len() {
+        let mut unmatched: Vec<usize> = cooperative_policies
+            .keys()
+            .copied()
+            .filter(|function| !matched_policies.contains(function))
+            .collect();
+        unmatched.sort_unstable();
+        return Err(invalid(format!(
+            "graph {name}: cooperative_grid_policy handle {:#x} matched no cooperative kernel node",
+            unmatched[0]
+        )));
+    }
     Ok((nodes, recorded.edges.clone(), recorded.flags))
 }
 
@@ -1328,12 +1595,20 @@ fn without_zero_ranges(allocation: &mut Allocation, zero: &[(u64, u64)]) {
     }
 }
 
-fn external_allocations(mut spans: Vec<(u64, u64)>, granule: u64) -> ExportResult<Vec<Allocation>> {
+/// Groups recorded external allocations into granule-aligned export allocations. A span lying wholly inside one of
+/// `isolated` (sorted, merged ranges: the request's inactive ranges, e.g. cuBLAS's own pool)
+/// never joins a neighbour that is merely adjacent at a granule boundary, and no neighbour joins its group: otherwise a
+/// reached neighbour retains the whole group, scratch included. Spans sharing a granule still merge (one mapping per granule).
+fn external_allocations_isolating(
+    mut spans: Vec<(u64, u64)>,
+    granule: u64,
+    isolated: &[(u64, u64)],
+) -> ExportResult<Vec<Allocation>> {
     if !granule.is_power_of_two() {
         return Err(invalid("allocation granularity must be a power of two"));
     }
     spans.sort_unstable();
-    let mut groups: Vec<(u64, u64, Vec<(u64, u64)>)> = Vec::new();
+    let mut groups: Vec<(u64, u64, Vec<(u64, u64)>, bool)> = Vec::new();
     for (address, nbytes) in spans {
         if address == 0 || nbytes == 0 {
             return Err(invalid(
@@ -1341,22 +1616,32 @@ fn external_allocations(mut spans: Vec<(u64, u64)>, granule: u64) -> ExportResul
             ));
         }
         let start = address & !(granule - 1);
-        let end = address
+        let span_end = address
             .checked_add(nbytes)
-            .and_then(|n| n.checked_add(granule - 1))
+            .ok_or_else(|| invalid("external allocation address overflow"))?;
+        let end = span_end
+            .checked_add(granule - 1)
             .map(|n| n & !(granule - 1))
             .ok_or_else(|| invalid("external allocation address overflow"))?;
-        if let Some(group) = groups.last_mut().filter(|group| start <= group.1) {
+        let alone = {
+            let index = isolated.partition_point(|&(begin, _)| begin <= address);
+            index > 0 && span_end <= isolated[index - 1].1
+        };
+        if let Some(group) = groups
+            .last_mut()
+            .filter(|group| start < group.1 || start == group.1 && !alone && !group.3)
+        {
             group.1 = group.1.max(end);
             group.2.push((address, nbytes));
+            group.3 |= alone;
         } else {
-            groups.push((start, end, vec![(address, nbytes)]));
+            groups.push((start, end, vec![(address, nbytes)], alone));
         }
     }
     groups
         .into_iter()
         .enumerate()
-        .map(|(index, (start, end, spans))| {
+        .map(|(index, (start, end, spans, _))| {
             Ok(Allocation {
                 name: format!("external-{index}"),
                 address: start,
@@ -1395,6 +1680,36 @@ fn storage_ranges(ranges: &[(u64, u64)]) -> ExportResult<Vec<(u64, u64)>> {
         })
         .collect::<ExportResult<_>>()?;
     Ok(merge_ranges(intervals))
+}
+
+fn strided_initializer_destination_ranges(
+    strided_initializers: &[super::StridedInitializerInput],
+) -> ExportResult<Vec<(u64, u64)>> {
+    let mut ranges = Vec::new();
+    for init in strided_initializers {
+        if init.record_count == 0 {
+            return Err(invalid("strided_initializers record_count must be positive"));
+        }
+        for field in &init.fields {
+            let (ic, _, inner_dst_stride) = helios_core::core::schema::normalize_strided_inner(
+                field.nbytes,
+                field.inner_count,
+                field.inner_source_stride,
+                field.inner_destination_stride,
+            )
+            .ok_or_else(|| invalid("strided_initializers field inner geometry is invalid"))?;
+            let inner_dst_span = (ic - 1)
+                .checked_mul(inner_dst_stride)
+                .and_then(|n| n.checked_add(field.nbytes))
+                .ok_or_else(|| invalid("strided_initializers field inner span overflow"))?;
+            let span = (init.record_count - 1)
+                .checked_mul(field.destination_stride)
+                .and_then(|n| n.checked_add(inner_dst_span))
+                .ok_or_else(|| invalid("strided_initializers field span overflow"))?;
+            ranges.push((field.address, span));
+        }
+    }
+    Ok(ranges)
 }
 
 fn prepare_allocations(
@@ -1467,8 +1782,12 @@ fn prepare_allocations(
             external.push((recorded.address, recorded.nbytes));
         }
     }
-    allocations.extend(external_allocations(external.clone(), request.granularity)?);
     let inactive = merge_ranges(request.inactive.clone());
+    allocations.extend(external_allocations_isolating(
+        external.clone(),
+        request.granularity,
+        &inactive,
+    )?);
     let peer: HashSet<_> = request.peer_addresses.iter().copied().collect();
     allocations = allocations
         .into_iter()
@@ -1484,7 +1803,11 @@ fn prepare_allocations(
             }
         })
         .collect();
-    let zero = storage_ranges(&request.zero_ranges)?;
+    let mut zero_inputs = request.zero_ranges.clone();
+    zero_inputs.extend(strided_initializer_destination_ranges(
+        &request.strided_initializers,
+    )?);
+    let zero = storage_ranges(&zero_inputs)?;
     for allocation in &mut allocations {
         without_zero_ranges(allocation, &zero);
     }
@@ -1883,6 +2206,23 @@ fn with_allocation_commits<T>(
     })
 }
 
+fn pass_one_skip_numeric(
+    request: &CaptureRequest,
+    allocations: &[Allocation],
+) -> ExportResult<(bool, Vec<(u64, u64)>)> {
+    // Declared captures with a cache persist only semantic objects; the scan
+    // validates reachability outside numeric ranges and records sparse spans,
+    // while owner bytes are downloaded once through the live downloader later.
+    let cache_scan = request.weight_payload.is_some()
+        && (request.options.cache.is_some() || request.options.lcm_atom_dir.is_some());
+    let skip_numeric = if cache_scan {
+        merge_ranges(request.numeric.clone())
+    } else {
+        super::weight_reuse::numeric_ranges(request, allocations)?
+    };
+    Ok((cache_scan, skip_numeric))
+}
+
 fn allocation_scan_ranges(
     allocation: &Allocation,
     reused_numeric: &[(u64, u64)],
@@ -2136,53 +2476,20 @@ fn current_platform(cuda: &Cuda) -> ExportResult<Option<String>> {
     let slot = attribute("cuDeviceGetAttribute", 34, b"cuDeviceGetAttribute\0")?;
     let domain = attribute("cuDeviceGetAttribute", 50, b"cuDeviceGetAttribute\0")?;
     let bus_id = std::ffi::CString::new(format!("{domain:04x}:{bus:02x}:{slot:02x}.0"))?;
-    let soname = if cfg!(windows) {
-        "nvml.dll"
-    } else {
-        "libnvidia-ml.so.1"
-    };
-    let library = unsafe { Library::new(soname) }
+    let nvml = helios_core::nvml::Nvml::load()
         .map_err(|error| invalid(format!("NVML is required to name an export: {error}")))?;
-    #[repr(C)]
-    struct PciInfo {
-        _bus_id_legacy: [c_char; 16],
-        _domain: c_uint,
-        _bus: c_uint,
-        _device: c_uint,
-        device_id: c_uint,
-        _subsystem_id: c_uint,
-        _bus_id: [c_char; 32],
-    }
-    unsafe {
-        let init = library.get::<unsafe extern "C" fn() -> c_int>(b"nvmlInit_v2\0")?;
-        let shutdown = library.get::<unsafe extern "C" fn() -> c_int>(b"nvmlShutdown\0")?;
-        cuda.check("nvmlInit_v2", init())?;
-        let result = (|| -> ExportResult<Option<String>> {
-            let mut handle: *mut c_void = std::ptr::null_mut();
-            let get = library
-                .get::<unsafe extern "C" fn(*const c_char, *mut *mut c_void) -> c_int>(
-                    b"nvmlDeviceGetHandleByPciBusId_v2\0",
-                )?;
-            cuda.check(
-                "nvmlDeviceGetHandleByPciBusId_v2",
-                get(bus_id.as_ptr(), &mut handle),
-            )?;
-            let mut pci = std::mem::zeroed::<PciInfo>();
-            let get_pci = library
-                .get::<unsafe extern "C" fn(*mut c_void, *mut PciInfo) -> c_int>(
-                    b"nvmlDeviceGetPciInfo_v3\0",
-                )?;
-            cuda.check("nvmlDeviceGetPciInfo_v3", get_pci(handle, &mut pci))?;
-            match helios_core::core::naming::platform_from_pci(pci.device_id) {
-                Some(platform) => Ok(Some(platform.to_string())),
-                None => Err(invalid(format!(
-                    "NVML reports unsupported GPU PCI id {:#010x}",
-                    pci.device_id
-                ))),
-            }
-        })();
-        let _ = shutdown();
-        result
+    let handle = nvml
+        .device_by_pci_bus_id(&bus_id)
+        .map_err(|code| invalid(format!("nvmlDeviceGetHandleByPciBusId_v2: NVML error {code}")))?;
+    let pci = nvml
+        .device_pci_info(handle)
+        .map_err(|code| invalid(format!("nvmlDeviceGetPciInfo_v3: NVML error {code}")))?;
+    match helios_core::core::naming::platform_from_pci(pci.device_id) {
+        Some(platform) => Ok(Some(platform.to_string())),
+        None => Err(invalid(format!(
+            "NVML reports unsupported GPU PCI id {:#010x}",
+            pci.device_id
+        ))),
     }
 }
 
@@ -2202,7 +2509,9 @@ fn resolve_weight_payload(
     let Some(declaration) = request.weight_payload.clone() else {
         return Ok(None);
     };
-    let declaration: weight_payload::WeightPayloadDeclaration = serde_json::from_value(declaration)?;
+    let mut declaration: weight_payload::WeightPayloadDeclaration = serde_json::from_value(declaration)?;
+    let strided_ranges = strided_initializer_destination_ranges(&request.strided_initializers)?;
+    weight_payload::exclude_covered_views(&mut declaration.views, &strided_ranges)?;
     let allocations = weight_allocations(all_allocations);
     if allocations.is_empty() {
         return Err(invalid(
@@ -2223,8 +2532,12 @@ fn resolve_weight_payload(
         })
         .collect();
     let retained_allocations = weight_allocations(&output.allocations);
-    let retained = retained_allocations.iter().map(|a| a.name.as_str()).collect();
+    let retained_names: BTreeSet<&str> = retained_allocations
+        .iter()
+        .map(|a| a.name.as_str())
+        .collect();
     let mut zero_ranges = request.zero_ranges.clone();
+    zero_ranges.extend_from_slice(&strided_ranges);
     for allocation in &output.allocations {
         if allocation.initialize == "zero"
             && allocation.memory != "peer"
@@ -2235,10 +2548,12 @@ fn resolve_weight_payload(
             zero_ranges.push((allocation.address, allocation.nbytes));
         }
     }
-    let catalog = weight_payload::extract_retained(
-        &declaration.into_request(allocations, zero_ranges),
-        &retained,
-    )?;
+    let weight_request = declaration.into_request(allocations, zero_ranges);
+    let catalog = weight_payload::extract_retained(&weight_request, &retained_names)?;
+    if request.options.lcm_atom_dir.is_some() && request.options.reuse_weights.is_some() {
+        return Err(invalid("lcm_atom_dir cannot be combined with reuse_weights"));
+    }
+    let lcm_atom_dir = request.options.lcm_atom_dir.clone();
     let root = match request.options.cache.as_ref() {
         Some(cache) => Some(helios_core::core::cache::Root::open(cache)?),
         None => None,
@@ -2260,11 +2575,12 @@ fn resolve_weight_payload(
     let reused = request.options.reuse_weights.as_ref().map(|source| source.groups(
         request, output, &catalog, &WeightPayloadSources { views: views.clone(), ..Default::default() },
     )).transpose()?;
+    let skip_groups = reused.is_some() || lcm_atom_dir.is_some();
     let mut payloads: Vec<(bool, String, weight_payload::StorageClass, &[weight_payload::PayloadSpan])> =
         catalog
             .groups
             .iter()
-            .filter(|_| reused.is_none())
+            .filter(|_| !skip_groups)
             .map(|group| (true, group.name.clone(), group.storage, group.spans.as_slice()))
             .chain(std::iter::once((
                 false,
@@ -2281,81 +2597,57 @@ fn resolve_weight_payload(
         Vec<u8>,
         u64,
     )> = Vec::with_capacity(payloads.len());
+    let mut remote_cached: Vec<helios_core::core::schema::wire::PayloadDescriptor> = Vec::new();
     for (is_weight, name, storage, spans) in payloads.drain(..) {
         if let Some(root) = &root {
-            let (payload_id, length, blocks) = {
-                let mut download = device_reader.as_deref_mut()
-                    .map(|downloader| WeightDownload::new(downloader, device_allocations, spans))
-                    .transpose()?;
-                let mut cache_reader = RetainedReader::new(&retained, &parts);
-                scan_group_blocks(&mut |allocation, destination, buffer| {
-                    match download.as_mut() {
-                        Some(download) => download.read_into(allocation, destination, buffer),
-                        None => cache_reader.read_into(allocation, destination, buffer),
-                    }
-                }, spans)?
-            };
-            if length == 0 {
-                // A group with no stored bytes produces no payload object and no
-                // catalog entry; `no_weights` must not look for an empty object.
+            let mut download = device_reader
+                .as_deref_mut()
+                .map(|downloader| WeightDownload::new(downloader, device_allocations, spans))
+                .transpose()?;
+            let mut cache_reader = RetainedReader::new(&retained, &parts);
+            let Some((captured, mapped, length)) = capture_group_into_cache(
+                root,
+                request.options.no_weights,
+                request.options.remote_cache,
+                is_weight,
+                &name,
+                spans,
+                &mut |allocation, destination, buffer| match download.as_mut() {
+                    Some(download) => download.read_into(allocation, destination, buffer),
+                    None => cache_reader.read_into(allocation, destination, buffer),
+                },
+            )?
+            else {
                 continue;
-            }
-            // `--no-weights` requires cached stable/tuned weight payloads. An
-            // initial-state group is not a weight: graph or capacity changes may
-            // legitimately produce new state bytes, which are written here.
-            let existing = if request.options.no_weights && is_weight {
-                let existing = root.payload(payload_id)?.ok_or_else(|| {
-                    invalid(format!(
-                        "no-weights export is missing cached payload {payload_id} (group {name})"
-                    ))
-                })?;
-                if existing.length() != length {
-                    return Err(invalid(format!(
-                        "cached payload {payload_id} length differs from the captured group {name}"
-                    )));
+            };
+            let payload_id = match captured {
+                CapturedGroupPayload::Local(object) => {
+                    let id = object.id();
+                    output.payload_leases.0.push(object);
+                    id
                 }
-                // Held across the insert below so collection cannot remove the
-                // object between validation and the validating hit.
-                Some(existing)
-            } else {
-                None
+                CapturedGroupPayload::Remote(id) => {
+                    remote_cached.push(helios_core::core::schema::wire::PayloadDescriptor {
+                        id: id.as_bytes().to_vec(),
+                        nbytes: length,
+                    });
+                    id
+                }
             };
-            let object = {
-                let mut download = device_reader.as_deref_mut()
-                    .map(|downloader| WeightDownload::new(downloader, device_allocations, spans))
-                    .transpose()?;
-                let mut insert_reader = RetainedReader::new(&retained, &parts);
-                root.insert_payload(payload_id, length, ElidedBlocks::new(
-                    |allocation: &str, destination: u64, buffer: &mut [u8]| {
-                        match download.as_mut() {
-                            Some(download) => download.read_into(allocation, destination, buffer),
-                            None => insert_reader.read_into(allocation, destination, buffer),
-                        }
-                    }, spans,
-                ))?
-            };
-            drop(existing);
-            output.payload_leases.0.push(object);
             resolved.push((
                 is_weight,
                 name,
                 storage,
-                blocks
-                    .into_iter()
-                    .map(|(allocation, destination_offset, source_offset, nbytes)| {
-                        WeightPayloadSourceSpan {
-                            allocation,
-                            destination_offset,
-                            source_offset,
-                            nbytes,
-                        }
-                    })
-                    .collect(),
+                mapped,
                 payload_id.as_bytes().to_vec(),
                 length,
             ));
             continue;
         }
+        let mut download = device_reader
+            .as_deref_mut()
+            .map(|downloader| WeightDownload::new(downloader, device_allocations, spans))
+            .transpose()?;
         let file = format!("weight-{}.bin", resolved.len());
         let path = stage.join(&file);
         let mut writer = BufWriter::new(File::create(&path)?);
@@ -2363,8 +2655,9 @@ fn resolve_weight_payload(
         let mut mapped = Vec::new();
         weight_payload::for_each_owner_block(
             spans,
-            &mut |allocation, destination, buffer| {
-                reader.read_into(allocation, destination, buffer)
+            &mut |allocation, destination, buffer| match download.as_mut() {
+                Some(download) => download.read_into(allocation, destination, buffer),
+                None => reader.read_into(allocation, destination, buffer),
             },
             &mut |span, offset, block| {
                 writer.write_all(block)?;
@@ -2425,6 +2718,45 @@ fn resolve_weight_payload(
         ));
     }
 
+    let lcm_atoms = if let Some(atom_dir) = lcm_atom_dir.as_deref() {
+        super::lcm_atoms::extract_atoms(
+            atom_dir,
+            &weight_request.views,
+            &weight_request.allocations,
+            &retained_names,
+            &mut |allocation_name, destination, buffer| match device_reader.as_deref_mut() {
+                Some(downloader) => {
+                    let allocation = device_allocations
+                        .iter()
+                        .find(|a| a.name == allocation_name)
+                        .ok_or_else(|| invalid("LCM atom read requires a retained allocation"))?;
+                    let whole = [(0, allocation.nbytes)];
+                    let ranges = if allocation.initialize == "zero" {
+                        &[][..]
+                    } else {
+                        allocation.snapshot_spans.as_deref().unwrap_or(&whole)
+                    };
+                    copy_recorded_ranges(
+                        ranges,
+                        allocation.nbytes,
+                        destination,
+                        buffer,
+                        |offset, output| {
+                            downloader.read(
+                                allocation.address + offset,
+                                &allocation.memory,
+                                output,
+                            )
+                        },
+                    )
+                }
+                None => reader.read_into(allocation_name, destination, buffer),
+            },
+        )?
+    } else {
+        Vec::new()
+    };
+
     let mut groups = Vec::new();
     let mut initial_state = None;
     for (is_weight, name, storage, spans, payload_id, nbytes) in resolved {
@@ -2448,13 +2780,29 @@ fn resolve_weight_payload(
         spans: Vec::new(),
         payload_id: Vec::new(),
     });
-    let cached = reused.as_ref().map(|groups| groups.iter().map(|group|
-        helios_core::core::schema::wire::PayloadDescriptor { id: group.payload_id.clone(), nbytes: group.nbytes }).collect()).unwrap_or_default();
+    let cached = reused
+        .as_ref()
+        .map(|groups| {
+            groups
+                .iter()
+                .map(|group| helios_core::core::schema::wire::PayloadDescriptor {
+                    id: group.payload_id.clone(),
+                    nbytes: group.nbytes,
+                })
+                .collect()
+        })
+        .unwrap_or(remote_cached);
     let sources = WeightPayloadSources {
-        cached, engram: output.weight_payload.as_ref().and_then(|sources| sources.engram.clone()),
+        cached,
+        engram: output
+            .weight_payload
+            .as_ref()
+            .and_then(|sources| sources.engram.clone()),
         groups: reused.unwrap_or(groups),
         initial_state,
         views,
+        lcm_atom_dir,
+        lcm_atoms,
     };
     Ok(Some(sources))
 }
@@ -2558,7 +2906,126 @@ where
     Ok(())
 }
 
-/// Sequential reader over the same blocks, for `Root::insert_payload`.
+enum CapturedGroupPayload {
+    Local(helios_core::core::cache::PayloadObject),
+    Remote(helios_core::core::PayloadId),
+}
+
+/// Capture one weight or state group directly into the core cache in a single
+/// source read pass.
+///
+/// For `--no-weights` weight groups, hashes the source stream once and verifies
+/// the installed cached blob on disk without writing a staging file (or returns
+/// only the computed identity when `remote_cache` defers cache verification to
+/// the multi-host coordinator). For all other groups, streams non-zero blocks
+/// once into the cache's deterministic companion wrapper, discarding the
+/// temporary file on a cache hit and publishing it directly on a miss.
+#[allow(clippy::type_complexity)]
+fn capture_group_into_cache<R>(
+    root: &helios_core::core::cache::Root,
+    no_weights: bool,
+    remote_cache: bool,
+    is_weight: bool,
+    name: &str,
+    spans: &[weight_payload::PayloadSpan],
+    read_into: &mut R,
+) -> ExportResult<
+    Option<(
+        CapturedGroupPayload,
+        Vec<WeightPayloadSourceSpan>,
+        u64,
+    )>,
+>
+where
+    R: FnMut(&str, u64, &mut [u8]) -> ExportResult<()>,
+{
+    // `--no-weights` requires cached stable/tuned weight payloads. An
+    // initial-state group is not a weight: graph or capacity changes may
+    // legitimately produce new state bytes, which are written below.
+    if no_weights && is_weight {
+        let (payload_id, length, blocks) = scan_group_blocks(read_into, spans)?;
+        if length == 0 {
+            // A group with no stored bytes produces no payload object and no
+            // catalog entry; `no_weights` must not look for an empty object.
+            return Ok(None);
+        }
+        let mapped = blocks
+            .into_iter()
+            .map(|(allocation, destination_offset, source_offset, nbytes)| {
+                WeightPayloadSourceSpan {
+                    allocation,
+                    destination_offset,
+                    source_offset,
+                    nbytes,
+                }
+            })
+            .collect();
+        if remote_cache {
+            return Ok(Some((
+                CapturedGroupPayload::Remote(payload_id),
+                mapped,
+                length,
+            )));
+        }
+        let object = root.verified_payload(payload_id, length)?.ok_or_else(|| {
+            invalid(format!(
+                "no-weights export is missing cached payload {payload_id} (group {name})"
+            ))
+        })?;
+        return Ok(Some((
+            CapturedGroupPayload::Local(object),
+            mapped,
+            length,
+        )));
+    }
+
+    let mut mapped = Vec::new();
+    let mut total = 0u64;
+    let mut callback_error: Option<Box<dyn std::error::Error + Send + Sync>> = None;
+    let captured = root.capture_streaming_payload(|writer| {
+        if let Err(error) =
+            for_each_group_block(read_into, spans, |allocation, destination, block| {
+                writer
+                    .write_all(block)
+                    .map_err(|err| invalid(err.to_string()))?;
+                mapped.push(WeightPayloadSourceSpan {
+                    allocation: allocation.to_string(),
+                    destination_offset: destination,
+                    source_offset: total,
+                    nbytes: block.len() as u64,
+                });
+                total = total
+                    .checked_add(block.len() as u64)
+                    .ok_or_else(|| invalid("group payload length overflow"))?;
+                Ok(())
+            })
+        {
+            let message = error.to_string();
+            callback_error = Some(error);
+            return Err(message.into());
+        }
+        Ok(())
+    });
+    if let Some(error) = callback_error {
+        return Err(error);
+    }
+    let Some((object, length)) = captured? else {
+        return Ok(None);
+    };
+    if length != total {
+        return Err(invalid(format!(
+            "streamed payload length {length} differs from recorded span total {total} (group {name})"
+        )));
+    }
+    Ok(Some((
+        CapturedGroupPayload::Local(object),
+        mapped,
+        length,
+    )))
+}
+
+/// Sequential reader over the same blocks, used by tests to cross-check block streams.
+#[cfg(test)]
 struct ElidedBlocks<'a, R> {
     read_into: R,
     spans: &'a [weight_payload::PayloadSpan],
@@ -2569,6 +3036,7 @@ struct ElidedBlocks<'a, R> {
     length: usize,
 }
 
+#[cfg(test)]
 impl<'a, R> ElidedBlocks<'a, R>
 where
     R: FnMut(&str, u64, &mut [u8]) -> ExportResult<()>,
@@ -2611,6 +3079,7 @@ where
     }
 }
 
+#[cfg(test)]
 impl<R> std::io::Read for ElidedBlocks<'_, R>
 where
     R: FnMut(&str, u64, &mut [u8]) -> ExportResult<()>,
@@ -2813,6 +3282,382 @@ fn file_source(path: PathBuf) -> ExportResult<FileSource> {
     })
 }
 
+fn resolve_strided_initializers(
+    allocations: &[Allocation],
+    inputs: &[super::StridedInitializerInput],
+) -> ExportResult<Vec<super::ResolvedStridedInitializer>> {
+    let mut resolved = Vec::with_capacity(inputs.len());
+    for init in inputs {
+        let file_nbytes = fs::metadata(&init.source_path)
+            .map_err(|e| {
+                invalid(format!(
+                    "strided initializer source {}: {e}",
+                    init.source_path.display()
+                ))
+            })?
+            .len();
+        let avail = file_nbytes.checked_sub(init.source_offset).ok_or_else(|| {
+            invalid(format!(
+                "strided initializer source_offset {} exceeds file length {file_nbytes}",
+                init.source_offset
+            ))
+        })?;
+        helios_core::core::schema::validate_strided_source(
+            init.record_stride,
+            init.record_count,
+            avail,
+        )
+        .ok_or_else(|| {
+            invalid(format!(
+                "strided initializer source {} geometry exceeds file length {file_nbytes}",
+                init.source_path.display()
+            ))
+        })?;
+        if init.fields.is_empty() {
+            return Err(invalid("strided initializer requires at least one field"));
+        }
+        if let Some(name) = init.payload_name.as_deref().filter(|s| !s.is_empty()) {
+            super::core::safe_relative_stem(name)?;
+        }
+        let mut fields = Vec::with_capacity(init.fields.len());
+        for field in &init.fields {
+            let (ic, _, inner_dst_stride) = helios_core::core::schema::normalize_strided_inner(
+                field.nbytes,
+                field.inner_count,
+                field.inner_source_stride,
+                field.inner_destination_stride,
+            )
+            .ok_or_else(|| invalid("strided initializer field inner geometry is invalid"))?;
+            let inner_dst_span = (ic - 1)
+                .checked_mul(inner_dst_stride)
+                .and_then(|n| n.checked_add(field.nbytes))
+                .ok_or_else(|| invalid("strided initializer destination span overflow"))?;
+            let span = (init.record_count - 1)
+                .checked_mul(field.destination_stride)
+                .and_then(|n| n.checked_add(inner_dst_span))
+                .ok_or_else(|| invalid("strided initializer destination span overflow"))?;
+            let owner = allocations
+                .iter()
+                .find(|a| {
+                    field.address >= a.address
+                        && field
+                            .address
+                            .checked_add(span)
+                            .is_some_and(|end| end <= a.address + a.nbytes)
+                })
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "strided initializer address 0x{:x} (+{span}) lies outside captured allocations",
+                        field.address
+                    ))
+                })?;
+            if owner.sizing.is_some() || owner.memory == "peer" {
+                return Err(invalid(
+                    "strided initializer cannot target runtime-sized or peer allocations",
+                ));
+            }
+            let destination_offset = field.address - owner.address;
+            helios_core::core::schema::validate_strided_field_3d(
+                init.record_stride,
+                init.record_count,
+                destination_offset,
+                field.destination_stride,
+                field.source_offset,
+                field.nbytes,
+                field.inner_count,
+                field.inner_source_stride,
+                field.inner_destination_stride,
+                owner.nbytes,
+            )
+            .ok_or_else(|| {
+                invalid("strided initializer field geometry violates allocation or record bounds")
+            })?;
+            fields.push(super::ResolvedStridedField {
+                allocation: owner.name.clone(),
+                destination_offset,
+                destination_stride: field.destination_stride,
+                source_offset: field.source_offset,
+                nbytes: field.nbytes,
+                inner_count: field.inner_count,
+                inner_source_stride: field.inner_source_stride,
+                inner_destination_stride: field.inner_destination_stride,
+            });
+        }
+        resolved.push(super::ResolvedStridedInitializer {
+            source_path: init.source_path.clone(),
+            source_offset: init.source_offset,
+            record_stride: init.record_stride,
+            record_count: init.record_count,
+            fields,
+            payload_name: init.payload_name.clone(),
+        });
+    }
+    Ok(resolved)
+}
+
+fn validate_external_extents(
+    execution: &wire::Execution,
+    external_extents: &[super::ExternalExtentInput],
+) -> ExportResult<()> {
+    let container_align = helios_core::core::container::ALIGNMENT;
+    let min_align = u64::from(helios_core::async_transfer::MIN_ALIGNMENT);
+    let mut seen_channels = BTreeSet::new();
+    for ext in external_extents {
+        if !seen_channels.insert(ext.channel.clone()) {
+            return Err(invalid(format!(
+                "duplicate external_extents table for channel {:?}",
+                ext.channel
+            )));
+        }
+        let channel = execution
+            .async_transfers
+            .iter()
+            .find(|ch| ch.name == ext.channel)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "external_extents references unknown async transfer channel {:?}",
+                    ext.channel
+                ))
+            })?;
+        if ext.segments.is_empty() {
+            return Err(invalid(format!(
+                "external_extents channel {:?} requires at least one segment",
+                ext.channel
+            )));
+        }
+        if !ext.segment_names.is_empty() && ext.segment_names.len() != ext.segments.len() {
+            return Err(invalid(format!(
+                "external_extents channel {:?} segment_names length {} differs from segments length {}",
+                ext.channel,
+                ext.segment_names.len(),
+                ext.segments.len(),
+            )));
+        }
+        for name in &ext.segment_names {
+            if !name.is_empty() {
+                super::core::safe_relative_stem(name)?;
+            }
+        }
+        let align = u64::from(channel.alignment);
+        if align < min_align || !align.is_power_of_two() {
+            return Err(invalid(format!(
+                "external_extents channel {:?} alignment {align} must be a power of two >= {min_align}",
+                ext.channel
+            )));
+        }
+        if align > container_align {
+            return Err(invalid(format!(
+                "external_extents channel {:?} alignment {align} exceeds core container alignment {container_align}",
+                ext.channel
+            )));
+        }
+        let dir_bytes = fs::read(&ext.directory).map_err(|e| {
+            invalid(format!(
+                "read external extent directory {}: {e}",
+                ext.directory.display()
+            ))
+        })?;
+        if dir_bytes.is_empty() {
+            return Err(invalid(format!(
+                "external_extents channel {:?} directory {} is empty",
+                ext.channel,
+                ext.directory.display()
+            )));
+        }
+        let mut resolved_segments = Vec::with_capacity(ext.segments.len());
+        for (seg_idx, seg_path) in ext.segments.iter().enumerate() {
+            let meta = fs::metadata(seg_path).map_err(|e| {
+                invalid(format!(
+                    "stat external extent segment {}: {e}",
+                    seg_path.display()
+                ))
+            })?;
+            let len = meta.len();
+            if len == 0 || len % align != 0 {
+                return Err(invalid(format!(
+                    "external extent segment {} length {len} must be a positive multiple of {align}",
+                    seg_path.display()
+                )));
+            }
+            // Payload containers guarantee `container::ALIGNMENT` (4 KiB) base alignment;
+            // validating at `container_align` exercises the real nonzero container offset.
+            resolved_segments.push((seg_idx as u32, container_align, len));
+        }
+        helios_core::async_transfer::decode_extent_directory(
+            &dir_bytes,
+            &resolved_segments,
+            channel.alignment,
+        )
+        .map_err(invalid)?;
+    }
+    Ok(())
+}
+
+type FunctionSignature = (Vec<u64>, Vec<(i32, i32)>);
+
+fn next_unique_module_name(
+    modules: &BTreeMap<String, Arc<[u8]>>,
+    next_module_index: &mut usize,
+) -> String {
+    loop {
+        let name = format!("module-{}", *next_module_index);
+        *next_module_index += 1;
+        if !modules.contains_key(&name) {
+            return name;
+        }
+    }
+}
+
+fn register_discovered_module<F>(
+    handle: usize,
+    load_image: F,
+    module_names: &mut HashMap<usize, String>,
+    discovered_modules: &mut Vec<String>,
+    modules: &mut BTreeMap<String, Arc<[u8]>>,
+    next_module_index: &mut usize,
+) -> ExportResult<String>
+where
+    F: FnOnce() -> ExportResult<Arc<[u8]>>,
+{
+    if let Some(existing) = module_names.get(&handle) {
+        return Ok(existing.clone());
+    }
+    let image = load_image()?;
+    let name = next_unique_module_name(modules, next_module_index);
+    module_names.insert(handle, name.clone());
+    discovered_modules.push(name.clone());
+    modules.insert(name.clone(), image);
+    Ok(name)
+}
+
+/// Load-time `CUfunction` attributes that `helios::runtime_core` applies sequentially
+/// without per-node recovery. Attribute `8` (`MAX_DYNAMIC_SHARED_SIZE_BYTES`) is raised
+/// per graph node in `prepare_graphs`, while `[9, 14, 15]` (and any future attributes)
+/// remain sticky on the shared `CUfunction` handle.
+fn sticky_function_attributes(attributes: &[wire::FunctionAttribute]) -> Vec<(i32, i32)> {
+    let mut sticky: Vec<(i32, i32)> = attributes
+        .iter()
+        .filter(|attr| attr.id != 8)
+        .map(|attr| (attr.id, attr.value))
+        .collect();
+    sticky.sort_unstable();
+    sticky
+}
+
+/// Deduplicate auto-discovered cubin modules that declare no module-level state
+/// (`cubin::inspect_module_state` reports empty `global_symbols` and no state sections such as
+/// `.nv.global*`, `.nv.texref*`, `.nv.surfref*`, `.nv.samplerref*`, non-parameter
+/// `.nv.constant*`, `.bss*`, `.data*`, or their Mercury counterparts) when their ELF bytes
+/// match and every shared symbol agrees on `(parameter_sizes, sticky_function_attributes)`
+/// (`id != 8`, i.e. `[9, 14, 15]`).
+///
+/// Called both on raw discovered modules (avoiding redundant `strip_and_prune` work) and
+/// again after `strip_and_prune` (collapsing modules that differed only in stripped debug
+/// metadata or pruned unreachable functions). Only `discovered` module names are eligible, so
+/// explicit `request.modules` entries are always preserved under their declared names. Both
+/// `kernels` and `functions` are remapped identically to preserve
+/// `kernels[i].module == functions[i].module`.
+fn deduplicate_discovered_modules(
+    discovered: &[String],
+    modules: &mut BTreeMap<String, Arc<[u8]>>,
+    kernels: &mut [Kernel],
+    functions: &mut [wire::Function],
+) -> ExportResult<(usize, u64)> {
+    struct CanonicalModule {
+        name: String,
+        image: Arc<[u8]>,
+        symbol_sigs: HashMap<String, FunctionSignature>,
+    }
+
+    let mut module_symbols: HashMap<&str, HashMap<String, FunctionSignature>> = HashMap::new();
+    let mut self_conflicting: HashSet<&str> = HashSet::new();
+    for function in functions.iter() {
+        let sig = (
+            function.parameter_sizes.clone(),
+            sticky_function_attributes(&function.attributes),
+        );
+        let entry = module_symbols.entry(function.module.as_str()).or_default();
+        if let Some(existing) = entry.get(&function.symbol) {
+            if existing != &sig {
+                self_conflicting.insert(function.module.as_str());
+            }
+        } else {
+            entry.insert(function.symbol.clone(), sig);
+        }
+    }
+
+    let mut by_digest: HashMap<[u8; 32], Vec<CanonicalModule>> = HashMap::new();
+    let mut remap: HashMap<String, String> = HashMap::new();
+    let mut deduped_bytes = 0u64;
+
+    for name in discovered {
+        if self_conflicting.contains(name.as_str()) {
+            continue;
+        }
+        let Some(image) = modules.get(name) else {
+            continue;
+        };
+        let is_stateful = if image.starts_with(b"\x7fELF") {
+            let (globals, has_state_sections) = cubin::inspect_module_state(image)?;
+            !globals.is_empty() || has_state_sections
+        } else {
+            true
+        };
+        if is_stateful {
+            continue;
+        }
+        let symbols = module_symbols.get(name.as_str());
+        let digest: [u8; 32] = Sha256::digest(image).into();
+        let buckets = by_digest.entry(digest).or_default();
+        if let Some(target) = buckets.iter_mut().find(|candidate| {
+            candidate.image.as_ref() == image.as_ref()
+                && symbols.is_none_or(|syms| {
+                    syms.iter().all(|(symbol, sig)| {
+                        candidate
+                            .symbol_sigs
+                            .get(symbol)
+                            .is_none_or(|existing| existing == sig)
+                    })
+                })
+        }) {
+            if let Some(syms) = symbols {
+                for (symbol, sig) in syms {
+                    target
+                        .symbol_sigs
+                        .entry(symbol.clone())
+                        .or_insert_with(|| sig.clone());
+                }
+            }
+            deduped_bytes += image.len() as u64;
+            remap.insert(name.clone(), target.name.clone());
+        } else {
+            buckets.push(CanonicalModule {
+                name: name.clone(),
+                image: Arc::clone(image),
+                symbol_sigs: symbols.cloned().unwrap_or_default(),
+            });
+        }
+    }
+
+    let deduped_modules = remap.len();
+    if !remap.is_empty() {
+        for old in remap.keys() {
+            modules.remove(old);
+        }
+        for kernel in kernels.iter_mut() {
+            if let Some(target) = remap.get(&kernel.module) {
+                kernel.module = target.clone();
+            }
+        }
+        for function in functions.iter_mut() {
+            if let Some(target) = remap.get(&function.module) {
+                function.module = target.clone();
+            }
+        }
+    }
+    Ok((deduped_modules, deduped_bytes))
+}
+
 pub(crate) fn capture_rank(
     request: &CaptureRequest,
     recorder: Option<&Recorder>,
@@ -2943,7 +3788,9 @@ pub(crate) fn capture_rank(
             modules.insert(kernel.module.clone(), recorder.image_for(kernel.function)?);
         }
     }
-    let mut module_names = HashMap::new();
+    let mut module_names: HashMap<usize, String> = HashMap::new();
+    let mut discovered_modules: Vec<String> = Vec::new();
+    let mut next_module_index = 0usize;
     let mut indices: HashMap<_, _> = kernels
         .iter()
         .enumerate()
@@ -2983,14 +3830,14 @@ pub(crate) fn capture_rank(
                 &mut module,
                 function as Handle
             )?;
-            let count = module_names.len();
-            let name = module_names
-                .entry(module as usize)
-                .or_insert_with(|| format!("module-{count}"))
-                .clone();
-            if !modules.contains_key(&name) {
-                modules.insert(name.clone(), recorder.image_for(function)?);
-            }
+            let name = register_discovered_module(
+                module as usize,
+                || recorder.image_for(function),
+                &mut module_names,
+                &mut discovered_modules,
+                &mut modules,
+                &mut next_module_index,
+            )?;
             let arguments = function_layout(&cuda, function)?
                 .iter()
                 .map(|&(_, size)| Argument {
@@ -3099,6 +3946,12 @@ pub(crate) fn capture_rank(
         });
         layouts.push(layout);
     }
+    let (raw_deduped_modules, raw_deduped_bytes) = deduplicate_discovered_modules(
+        &discovered_modules,
+        &mut modules,
+        &mut kernels,
+        &mut functions,
+    )?;
     inspect_phase.finish(format!(
         "{} functions, {} modules",
         kernels.len(),
@@ -3162,9 +4015,17 @@ pub(crate) fn capture_rank(
         staging: Some(stage.path.clone()),
         weight_payload: None,
         hardware: None,
+        external_extents: vec![],
+        strided_initializers: vec![],
+        deployment_id: request.deployment_id.clone(),
         payload_leases: Default::default(),
     };
     let mut roots = request.roots.clone();
+    for init in &request.strided_initializers {
+        for field in &init.fields {
+            roots.push(reference(&allocations, field.address, 1)?.allocation);
+        }
+    }
     roots.extend(
         allocations
             .iter()
@@ -3183,12 +4044,22 @@ pub(crate) fn capture_rank(
     if let Some(execution) = &request.execution {
         let execution = super::binding::execution(execution, &allocations)?;
         reach.execution(&execution)?;
+        if !request.external_extents.is_empty() {
+            validate_external_extents(&execution, &request.external_extents)?;
+            output.external_extents = request.external_extents.clone();
+        }
         output.index.ranks[0].execution = Some(execution);
+    } else if !request.external_extents.is_empty() {
+        return Err(invalid(
+            "external_extents requires an execution manifest with matching async_transfers",
+        ));
     }
     let mut other_resources = Vec::new();
     let graph_phase = progress.phase("Serialize CUDA graphs", Some(request.graphs.len() as u64));
     let mut graph_bytes = 0u64;
     for (index, graph) in request.graphs.iter().enumerate() {
+        let cooperative_policies =
+            resolve_cooperative_grid_policies(&graph.cooperative_grid_policies)?;
         let (nodes, edges, flags) = capture_graph(
             &cuda,
             &graph.name,
@@ -3198,8 +4069,9 @@ pub(crate) fn capture_rank(
             &layouts,
             &indices,
             &request.events,
+            &cooperative_policies,
         )?;
-        reach.graph(&nodes, &kernels)?;
+        reach.graph(&graph.name, &nodes, &kernels)?;
         let file = format!("graph-{index}.bin");
         let path = stage.path.join(&file);
         let mut writer = BufWriter::new(File::create(&path)?);
@@ -3217,6 +4089,8 @@ pub(crate) fn capture_rank(
                 _ => None,
             })
             .collect();
+        let (min_compute_sms, max_cluster_size) =
+            graph_sm_requirements(&nodes, graph.min_compute_sms)?;
         output.index.ranks[0].graphs.push(wire::GraphIndex {
             name: graph.name.clone(),
             flags,
@@ -3224,6 +4098,8 @@ pub(crate) fn capture_rank(
             node_count: nodes.len() as u64,
             edge_count: edges.len() as u64,
             functions: functions.into_iter().collect(),
+            min_compute_sms,
+            max_cluster_size,
         });
         let source = file_source(path)?;
         graph_bytes += source.nbytes;
@@ -3234,22 +4110,49 @@ pub(crate) fn capture_rank(
         "{} graphs, {graph_bytes} bytes",
         request.graphs.len()
     ));
+    for line in reach.unresolved_report(&output.index.ranks[0].functions) {
+        eprintln!("export: rank {}: {line}", request.rank);
+    }
     let module_phase = progress.phase("Capture compiled modules and globals", None);
     let mut module_bytes = 0u64;
     let mut downloader = Downloader::new(&cuda)?;
-    for (index, (name, image)) in modules.into_iter().enumerate() {
+    let mut keep_by_module: HashMap<String, BTreeSet<String>> = HashMap::new();
+    for function in &output.index.ranks[0].functions {
+        keep_by_module
+            .entry(function.module.clone())
+            .or_default()
+            .insert(function.symbol.clone());
+    }
+    let mut stripped_modules: BTreeMap<String, Arc<[u8]>> = BTreeMap::new();
+    for (name, image) in modules {
+        let keep_functions: BTreeSet<&str> = keep_by_module
+            .get(&name)
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        let exported = cubin::strip_and_prune(&image, &keep_functions)?;
+        stripped_modules.insert(name, Arc::from(exported));
+    }
+    let (post_prune_deduped_modules, post_prune_deduped_bytes) = deduplicate_discovered_modules(
+        &discovered_modules,
+        &mut stripped_modules,
+        &mut kernels,
+        &mut output.index.ranks[0].functions,
+    )?;
+    for (index, (name, exported)) in stripped_modules.into_iter().enumerate() {
         let file = format!("module-{index}.cubin");
-        let exported = cubin::strip_debug(&image)?;
-        module_bytes += exported.len() as u64;
-        module_phase.advance_bytes(exported.len() as u64);
-        fs::write(stage.path.join(&file), exported)?;
+        let global_symbols = cubin::global_symbols(&exported)?;
         let mut globals = Vec::new();
         let Some(kernel) = kernels.iter().find(|k| k.module == name) else {
-            if !cubin::global_symbols(&image)?.is_empty() {
+            if !global_symbols.is_empty() {
                 return Err(invalid(format!(
                     "standalone module {name} declares globals without a captured kernel"
                 )));
             }
+            module_bytes += exported.len() as u64;
+            module_phase.advance_bytes(exported.len() as u64);
+            fs::write(stage.path.join(&file), exported.as_ref())?;
             output.index.ranks[0].modules.push(wire::Module {
                 name,
                 file: file.clone(),
@@ -3258,6 +4161,9 @@ pub(crate) fn capture_rank(
             other_resources.push((file.clone(), file_source(stage.path.join(file))?));
             continue;
         };
+        module_bytes += exported.len() as u64;
+        module_phase.advance_bytes(exported.len() as u64);
+        fs::write(stage.path.join(&file), exported.as_ref())?;
         let mut module = std::ptr::null_mut();
         cu!(
             &cuda,
@@ -3266,7 +4172,7 @@ pub(crate) fn capture_rank(
             &mut module,
             kernel.function as Handle
         )?;
-        for symbol in cubin::global_symbols(&image)? {
+        for symbol in global_symbols {
             let symbol_c = std::ffi::CString::new(symbol.clone())?;
             let (mut address, mut size) = (0u64, 0usize);
             cu!(
@@ -3335,8 +4241,17 @@ pub(crate) fn capture_rank(
         });
         other_resources.push((file.clone(), file_source(stage.path.join(file))?));
     }
+    let total_deduped_modules = raw_deduped_modules + post_prune_deduped_modules;
+    let total_deduped_bytes = raw_deduped_bytes + post_prune_deduped_bytes;
+    let dedup_note = if total_deduped_modules > 0 {
+        format!(
+            ", {total_deduped_modules} duplicate stateless modules collapsed ({total_deduped_bytes} bytes saved; {post_prune_deduped_modules} post-prune)"
+        )
+    } else {
+        String::new()
+    };
     module_phase.finish(format!(
-        "{module_bytes} bytes, {} global bytes downloaded",
+        "{module_bytes} bytes, {} global bytes downloaded{dedup_note}",
         downloader.downloaded
     ));
     let storage_phase = progress.phase(
@@ -3357,11 +4272,7 @@ pub(crate) fn capture_rank(
     let storage_download_start = downloader.downloaded;
     let mut scanned = 0u64;
     let mut stored_bytes = 0u64;
-    // Declared captures with a cache persist only semantic objects; the scan
-    // validates reachability and records sparse spans, and owner bytes are read
-    // through the live downloader later.
-    let cache_scan = request.weight_payload.is_some() && request.options.cache.is_some();
-    let reused_numeric = super::weight_reuse::numeric_ranges(request, &allocations)?;
+    let (cache_scan, skip_numeric) = pass_one_skip_numeric(request, &allocations)?;
     let budget = super::io::IoBudget::for_capture(local_ranks)?;
     let store = if cache_scan {
         None
@@ -3395,9 +4306,9 @@ pub(crate) fn capture_rank(
                     &mut reach,
                     if cache_scan { None } else { store.as_ref() },
                     commits,
-                    request.options.no_weights,
+                    request.options.no_weights && !request.options.remote_cache,
                     !cache_scan,
-                    &reused_numeric,
+                    &skip_numeric,
                     &storage_phase,
                     &mut scanned,
                 )?;
@@ -3467,6 +4378,10 @@ pub(crate) fn capture_rank(
             Ok(())
         },
     )?;
+    if !request.strided_initializers.is_empty() {
+        output.strided_initializers =
+            resolve_strided_initializers(&output.allocations, &request.strided_initializers)?;
+    }
     downloader.drain()?;
     cuda.synchronize()?;
     storage_phase.finish(format!("{scanned} bytes scanned, {} bytes downloaded, {stored_bytes} bytes stored; {} allocations omitted", downloader.downloaded - storage_download_start + committed_downloads, allocations.len() - output.allocations.len()));
@@ -3695,6 +4610,9 @@ mod tests {
             external: vec![],
             staging: Some(directory.join("stage")),
             weight_payload: None,
+            external_extents: vec![],
+            strided_initializers: vec![],
+            deployment_id: None,
         };
         fs::create_dir_all(directory.join("stage"))?;
         Ok((request, output))
@@ -4007,8 +4925,11 @@ mod tests {
             cu!(&cuda, "cuMemsetD8_v2", (u64, u8, usize), pair[0], 0x37, size)?;
             cu!(&cuda, "cuMemsetD8_v2", (u64, u8, usize), pair[1], 0xa5, size)?;
             cuda.synchronize()?;
-            let allocations = external_allocations(
-                vec![(pair[0], size as u64), (pair[1], size as u64)], size as u64)?;
+            let allocations = external_allocations_isolating(
+                vec![(pair[0], size as u64), (pair[1], size as u64)],
+                size as u64,
+                &[],
+            )?;
             assert_eq!(allocations.len(), 1);
             let allocation = &allocations[0];
             let mut actual = vec![0; 2 * size];
@@ -4740,6 +5661,7 @@ mod tests {
     fn retained_graph_encodes_owned_arguments_attributes_endpoints_and_edges() {
         let (graph, kernels, layouts) = recorded_kernel_graph();
         let allocations = vec![allocation("buffer", 0x1000, 0x100)];
+        let empty_policies = HashMap::new();
         let (nodes, edges, flags) = capture_graph(
             &metadata_cuda(),
             "serving",
@@ -4749,6 +5671,7 @@ mod tests {
             &layouts,
             &HashMap::from([(0x1234, 0)]),
             &BTreeMap::from([("ready".into(), 0x5555)]),
+            &empty_policies,
         )
         .unwrap();
         assert_eq!(flags, 9);
@@ -4816,6 +5739,7 @@ mod tests {
         let allocations = vec![allocation("buffer", 0x1000, 0x100)];
         let indices = HashMap::from([(0x1234, 0)]);
         let events = BTreeMap::from([("ready".into(), 0x5555)]);
+        let empty_policies = HashMap::new();
         let encode = |graph: &RecordedGraph,
                       layouts: &[Vec<(usize, usize)>],
                       events: &BTreeMap<String, usize>| {
@@ -4828,6 +5752,7 @@ mod tests {
                 layouts,
                 &indices,
                 events,
+                &empty_policies,
             )
         };
         assert!(
@@ -4880,12 +5805,160 @@ mod tests {
             &kernels,
             &layouts,
             &HashMap::from([(0x1234, 0)]),
+            &HashMap::new(),
         )
         .unwrap();
         assert_eq!(
             encoded.attributes.iter().map(|a| a.id).collect::<Vec<_>>(),
             [1, 2, 4, 5, 8, 9, 10, 14]
         );
+        assert_eq!(
+            encoded.cooperative_grid_policy,
+            wire::CooperativeGridPolicy::Unspecified as i32
+        );
+    }
+
+    #[test]
+    fn encode_kernel_emits_cooperative_grid_policy_and_rejects_invalid_bindings() {
+        let (mut graph, kernels, layouts) = recorded_kernel_graph();
+        let RecordedNode::Kernel(kernel) = &mut graph.nodes[0] else {
+            panic!()
+        };
+        let allocations = [allocation("buffer", 0x1000, 0x100)];
+        let indices = HashMap::from([(0x1234, 0)]);
+
+        // Declaring a policy on a non-cooperative kernel fails closed.
+        kernel.attributes.retain(|&(id, _)| id != 2);
+        let fixed_policies = resolve_cooperative_grid_policies(&[
+            super::super::CooperativeGridPolicyBinding {
+                function: 0x1234,
+                policy: super::super::CooperativeGridPolicyInput::Fixed,
+            },
+        ])
+        .unwrap();
+        let err = encode_kernel(
+            &metadata_cuda(),
+            kernel,
+            &allocations,
+            &kernels,
+            &layouts,
+            &indices,
+            &fixed_policies,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("non-cooperative kernel"));
+
+        // Adding CU_LAUNCH_ATTRIBUTE_COOPERATIVE = 1 emits the declared policy.
+        kernel.attributes.push((2, [1, 0, 0, 0, 0, 0, 0, 0]));
+        let encoded_fixed = encode_kernel(
+            &metadata_cuda(),
+            kernel,
+            &allocations,
+            &kernels,
+            &layouts,
+            &indices,
+            &fixed_policies,
+        )
+        .unwrap();
+        assert_eq!(
+            encoded_fixed.cooperative_grid_policy,
+            wire::CooperativeGridPolicy::Fixed as i32
+        );
+
+        let clamp_policies = resolve_cooperative_grid_policies(&[
+            super::super::CooperativeGridPolicyBinding {
+                function: 0x1234,
+                policy: super::super::CooperativeGridPolicyInput::ClampLargestAxis,
+            },
+        ])
+        .unwrap();
+        let encoded_clamp = encode_kernel(
+            &metadata_cuda(),
+            kernel,
+            &allocations,
+            &kernels,
+            &layouts,
+            &indices,
+            &clamp_policies,
+        )
+        .unwrap();
+        assert_eq!(
+            encoded_clamp.cooperative_grid_policy,
+            wire::CooperativeGridPolicy::ClampLargestAxis as i32
+        );
+
+        // Conflicting policies for the same function fail closed.
+        let conflict = resolve_cooperative_grid_policies(&[
+            super::super::CooperativeGridPolicyBinding {
+                function: 0x1234,
+                policy: super::super::CooperativeGridPolicyInput::Fixed,
+            },
+            super::super::CooperativeGridPolicyBinding {
+                function: 0x1234,
+                policy: super::super::CooperativeGridPolicyInput::ClampLargestAxis,
+            },
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(conflict.contains("conflicting cooperative_grid_policy"));
+
+        // Zero function handle fails closed.
+        assert!(
+            resolve_cooperative_grid_policies(&[super::super::CooperativeGridPolicyBinding {
+                function: 0,
+                policy: super::super::CooperativeGridPolicyInput::Fixed,
+            }])
+            .is_err()
+        );
+
+        // Matched policy succeeds in capture_graph; unmatched handle fails closed.
+        let events = BTreeMap::from([("ready".into(), 0x5555)]);
+        let (nodes, _, _) = capture_graph(
+            &metadata_cuda(),
+            "serving",
+            &graph,
+            &allocations,
+            &kernels,
+            &layouts,
+            &indices,
+            &events,
+            &fixed_policies,
+        )
+        .unwrap();
+        assert!(matches!(
+            nodes[0].operation,
+            Some(wire::node::Operation::Kernel(ref k))
+                if k.cooperative_grid_policy == wire::CooperativeGridPolicy::Fixed as i32
+        ));
+
+        let unmatched_policies = resolve_cooperative_grid_policies(&[
+            super::super::CooperativeGridPolicyBinding {
+                function: 0x1234,
+                policy: super::super::CooperativeGridPolicyInput::Fixed,
+            },
+            super::super::CooperativeGridPolicyBinding {
+                function: 0x9999,
+                policy: super::super::CooperativeGridPolicyInput::Fixed,
+            },
+        ])
+        .unwrap();
+        let unmatched_err = capture_graph(
+            &metadata_cuda(),
+            "serving",
+            &graph,
+            &allocations,
+            &kernels,
+            &layouts,
+            &indices,
+            &events,
+            &unmatched_policies,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(unmatched_err.contains("graph serving"));
+        assert!(unmatched_err.contains("0x9999"));
+        assert!(unmatched_err.contains("matched no cooperative kernel node"));
     }
     #[test]
     fn packed_arguments_honor_abi_offsets_and_parameterless_launches() {
@@ -4966,7 +6039,7 @@ mod tests {
     }
     #[test]
     fn external_pages_preserve_only_live_byte_spans() {
-        let spans = external_allocations(
+        let spans = external_allocations_isolating(
             vec![
                 (0x1500, 0x100),
                 (0x1a00, 0x200),
@@ -4974,6 +6047,7 @@ mod tests {
                 (0x5100, 0x80),
             ],
             0x1000,
+            &[],
         )
         .unwrap();
         assert_eq!(spans.len(), 2);
@@ -5110,5 +6184,1356 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn capture_group_into_cache_reads_source_once_for_miss_hit_and_no_weights() -> ExportResult<()> {
+        let temp = tempfile::tempdir()?;
+        let root = helios_core::core::cache::Root::open(temp.path())?;
+        let block = weight_payload::ELIDE_BLOCK as usize;
+        // Three blocks: non-zero, all-zero (elided), non-zero.
+        let mut backing = vec![0u8; 3 * block];
+        backing[0] = 0x42;
+        backing[2 * block + 13] = 0x7f;
+        let spans = vec![weight_payload::PayloadSpan {
+            allocation: "device-0".into(),
+            destination_offset: 0x1000,
+            payload_offset: 0,
+            nbytes: backing.len() as u64,
+        }];
+        let mut expected_payload = Vec::with_capacity(2 * block);
+        expected_payload.extend_from_slice(&backing[..block]);
+        expected_payload.extend_from_slice(&backing[2 * block..]);
+        let expected_id = helios_core::core::PayloadId::of(&expected_payload);
+
+        fn read_from<'a>(
+            source: &'a [u8],
+            reads: &'a std::cell::Cell<usize>,
+        ) -> impl FnMut(&str, u64, &mut [u8]) -> ExportResult<()> + 'a {
+            move |_allocation, destination, out| {
+                reads.set(reads.get() + 1);
+                let offset = (destination - 0x1000) as usize;
+                out.copy_from_slice(&source[offset..offset + out.len()]);
+                Ok(())
+            }
+        }
+
+        // 1. Cold miss: reads each of the 3 blocks exactly once (3 reads, not 6).
+        let miss_reads = std::cell::Cell::new(0usize);
+        let mut reader = read_from(&backing, &miss_reads);
+        let (captured, mapped, length) = capture_group_into_cache(
+            &root,
+            false,
+            false,
+            true,
+            "layer-000",
+            &spans,
+            &mut reader,
+        )?
+        .expect("non-empty weight group must publish");
+        let CapturedGroupPayload::Local(object) = captured else {
+            panic!("cold miss must produce a local cached object");
+        };
+        assert_eq!(miss_reads.get(), 3, "cold miss must read source in one pass");
+        assert_eq!(object.id(), expected_id);
+        assert_eq!(length, (2 * block) as u64);
+        assert_eq!(mapped.len(), 2);
+        assert_eq!(mapped[0].destination_offset, 0x1000);
+        assert_eq!(mapped[0].source_offset, 0);
+        assert_eq!(mapped[1].destination_offset, 0x1000 + (2 * block) as u64);
+        assert_eq!(mapped[1].source_offset, block as u64);
+
+        // 2. Warm hit: reads each block once and returns the verified cached object.
+        let hit_reads = std::cell::Cell::new(0usize);
+        let mut reader = read_from(&backing, &hit_reads);
+        let (captured, hit_mapped, hit_length) = capture_group_into_cache(
+            &root,
+            false,
+            false,
+            true,
+            "layer-000",
+            &spans,
+            &mut reader,
+        )?
+        .expect("warm hit must return cached object");
+        let CapturedGroupPayload::Local(hit_object) = captured else {
+            panic!("warm hit must produce a local cached object");
+        };
+        assert_eq!(hit_reads.get(), 3, "warm hit must read source in one pass");
+        assert_eq!(hit_object.id(), expected_id);
+        assert_eq!(hit_length, length);
+        assert_eq!(hit_mapped.len(), 2);
+
+        // 3. `--no-weights` hit: reads once and verifies on disk without staging writes.
+        let locks_before = fs::read_dir(root.path().join("locks/staging"))?.count();
+        let no_weights_reads = std::cell::Cell::new(0usize);
+        let mut reader = read_from(&backing, &no_weights_reads);
+        let (captured, nw_mapped, nw_length) = capture_group_into_cache(
+            &root,
+            true,
+            false,
+            true,
+            "layer-000",
+            &spans,
+            &mut reader,
+        )?
+        .expect("no-weights hit must return verified cached object");
+        let CapturedGroupPayload::Local(nw_object) = captured else {
+            panic!("local no-weights hit must produce a local cached object");
+        };
+        assert_eq!(
+            no_weights_reads.get(),
+            3,
+            "no-weights hit must read source in one pass"
+        );
+        assert_eq!(nw_object.id(), expected_id);
+        assert_eq!(nw_length, length);
+        assert_eq!(nw_mapped.len(), 2);
+        assert_eq!(
+            fs::read_dir(root.path().join("locks/staging"))?.count(),
+            locks_before,
+            "no-weights hit must not create a staging transaction"
+        );
+        assert_eq!(
+            fs::read_dir(root.path().join("staging/wrapped"))?.count(),
+            0,
+            "no-weights hit must leave staging/wrapped empty"
+        );
+
+        // 4. `--no-weights` miss for weights fails after a single scan pass.
+        let mut missing_backing = backing.clone();
+        missing_backing[0] = 0x99;
+        let missing_reads = std::cell::Cell::new(0usize);
+        let mut reader = read_from(&missing_backing, &missing_reads);
+        let err = match capture_group_into_cache(
+            &root,
+            true,
+            false,
+            true,
+            "layer-000",
+            &spans,
+            &mut reader,
+        ) {
+            Err(error) => error,
+            Ok(_) => panic!("expected missing cached payload error"),
+        };
+        assert_eq!(missing_reads.get(), 3);
+        assert!(
+            err.to_string()
+                .contains("no-weights export is missing cached payload"),
+            "unexpected error: {err}"
+        );
+
+        // 4b. Remote peer `--no-weights` hashes in one pass on a completely cold/empty local cache
+        // without requiring a local blob or writing anything to staging.
+        let cold_peer_temp = tempfile::tempdir()?;
+        let cold_peer_root = helios_core::core::cache::Root::open(cold_peer_temp.path())?;
+        let remote_reads = std::cell::Cell::new(0usize);
+        let mut reader = read_from(&missing_backing, &remote_reads);
+        let (remote_captured, remote_mapped, remote_length) = capture_group_into_cache(
+            &cold_peer_root,
+            true,
+            true,
+            true,
+            "layer-000",
+            &spans,
+            &mut reader,
+        )?
+        .expect("remote no-weights peer must return hashed identity");
+        let CapturedGroupPayload::Remote(remote_id) = remote_captured else {
+            panic!("remote no-weights peer must defer cache lookup to coordinator");
+        };
+        assert_eq!(remote_reads.get(), 3);
+        assert_eq!(remote_length, length);
+        assert_eq!(remote_mapped.len(), 2);
+        assert_ne!(remote_id, expected_id);
+        assert!(cold_peer_root.payload(remote_id)?.is_none());
+        let blob_files = fs::read_dir(cold_peer_root.path().join("blobs"))?
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".safetensors"))
+            .count();
+        assert_eq!(blob_files, 0);
+
+        // 5. `--no-weights` for initial-state (`is_weight == false`) publishes in one pass.
+        let state_reads = std::cell::Cell::new(0usize);
+        let mut reader = read_from(&missing_backing, &state_reads);
+        let (state_captured, _, _) = capture_group_into_cache(
+            &root,
+            true,
+            false,
+            false,
+            "initial-state",
+            &spans,
+            &mut reader,
+        )?
+        .expect("state group under no-weights must publish");
+        let CapturedGroupPayload::Local(state_object) = state_captured else {
+            panic!("initial-state must publish a local object");
+        };
+        assert_eq!(state_reads.get(), 3);
+        assert_ne!(state_object.id(), expected_id);
+        Ok(())
+    }
+
+    #[test]
+    fn cache_scan_skips_numeric_ranges_in_pass_one_without_dropping_data_spans() -> ExportResult<()>
+    {
+        let allocation: Allocation = serde_json::from_value(serde_json::json!({
+            "name": "weights",
+            "address": 0x10_0000u64,
+            "nbytes": 0x4000u64,
+            "memory": "device",
+            "initialize": "snapshot",
+            "preserve_address": true
+        }))?;
+        let mut request: CaptureRequest = serde_json::from_value(serde_json::json!({
+            "path": "/tmp/out.flare",
+            "context": 0,
+            "graphs": [],
+            "allocations": [],
+            "numeric": [[0x10_1000u64, 0x10_3000u64], [0x10_2800u64, 0x10_3800u64]],
+            "execution": null,
+            "server": null,
+            "rebuild_weights": null,
+            "weight_payload": {"views": []},
+            "core_data": null,
+            "options": {"cache": "/tmp/cache"}
+        }))?;
+        let (cache_scan, skip_numeric) = pass_one_skip_numeric(&request, &[allocation.clone()])?;
+        assert!(cache_scan);
+        assert_eq!(skip_numeric, vec![(0x10_1000, 0x10_3800)]);
+
+        let (read, reused) = allocation_scan_ranges(&allocation, &skip_numeric);
+        assert_eq!(read, vec![(0x0, 0x1000), (0x3800, 0x800)]);
+        assert_eq!(reused, vec![(0x1000, 0x2800)]);
+
+        // Without a cache, Pass 1 must scan the full allocation (no reuse_weights).
+        request.options.cache = None;
+        let (cache_scan, skip_numeric) = pass_one_skip_numeric(&request, &[allocation.clone()])?;
+        assert!(!cache_scan);
+        assert!(skip_numeric.is_empty());
+        let (read, reused) = allocation_scan_ranges(&allocation, &skip_numeric);
+        assert_eq!(read, vec![(0, 0x4000)]);
+        assert!(reused.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn validate_external_extents_enforces_container_alignment_and_nonempty_directory()
+    -> ExportResult<()> {
+        let dir = tempfile::tempdir()?;
+        let seg_path = dir.path().join("seg0.bin");
+        let dir_path = dir.path().join("dir.bin");
+        let empty_dir_path = dir.path().join("empty.bin");
+        std::fs::write(&seg_path, vec![0xAAu8; 8192])?;
+        let mut entry = Vec::with_capacity(24);
+        entry.extend_from_slice(&0u32.to_le_bytes());
+        entry.extend_from_slice(&0u32.to_le_bytes());
+        entry.extend_from_slice(&0u64.to_le_bytes());
+        entry.extend_from_slice(&4096u64.to_le_bytes());
+        std::fs::write(&dir_path, &entry)?;
+        std::fs::write(&empty_dir_path, b"")?;
+
+        let make_exec = |alignment: u32| wire::Execution {
+            async_transfers: vec![wire::AsyncTransfer {
+                name: "experts".into(),
+                alignment,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let input = vec![crate::export::ExternalExtentInput {
+            channel: "experts".into(),
+            directory: dir_path.clone(),
+            segments: vec![seg_path.clone()],
+            segment_names: vec![],
+        }];
+
+        // 4 KiB matches core container alignment and passes validation.
+        validate_external_extents(&make_exec(4096), &input)?;
+
+        // Any alignment above container::ALIGNMENT (4 KiB) would pass at base=0 yet fail at load.
+        let err = validate_external_extents(&make_exec(8192), &input)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("exceeds core container alignment 4096"), "{err}");
+
+        // Invalid alignments below MIN_ALIGNMENT (including 0) fail cleanly without panicking.
+        for bad in [0, 512, 6144] {
+            assert!(
+                validate_external_extents(&make_exec(bad), &input).is_err(),
+                "alignment {bad} must be rejected"
+            );
+        }
+
+        // Empty directory cannot be wrapped as a non-empty safetensors payload.
+        let empty_input = vec![crate::export::ExternalExtentInput {
+            channel: "experts".into(),
+            directory: empty_dir_path,
+            segments: vec![seg_path],
+            segment_names: vec![],
+        }];
+        let err = validate_external_extents(&make_exec(4096), &empty_input)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is empty"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn graph_sm_requirements_extracts_cluster_dimension_and_preserves_unspecified_zero() -> ExportResult<()>
+    {
+        let mut cluster_bytes = vec![0u8; 64];
+        cluster_bytes[0..4].copy_from_slice(&4u32.to_ne_bytes());
+        cluster_bytes[4..8].copy_from_slice(&2u32.to_ne_bytes());
+        cluster_bytes[8..12].copy_from_slice(&1u32.to_ne_bytes());
+
+        let nodes = vec![
+            wire::Node {
+                operation: Some(wire::node::Operation::Kernel(wire::Kernel {
+                    function: 0,
+                    grid: vec![8, 1, 1],
+                    block: vec![128, 1, 1],
+                    shared: 0,
+                    arguments: vec![],
+                    attributes: vec![],
+                    cooperative_grid_policy: 0,
+                })),
+            },
+            wire::Node {
+                operation: Some(wire::node::Operation::Kernel(wire::Kernel {
+                    function: 1,
+                    grid: vec![8, 16, 1],
+                    block: vec![128, 1, 1],
+                    shared: 0,
+                    arguments: vec![],
+                    attributes: vec![wire::Attribute {
+                        id: helios_core::runtime_core::CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
+                        value: Some(wire::Blob {
+                            data: cluster_bytes,
+                            relocations: vec![],
+                        }),
+                    }],
+                    cooperative_grid_policy: 0,
+                })),
+            },
+        ];
+
+        assert_eq!(graph_sm_requirements(&nodes, 0)?, (0, 8));
+        assert_eq!(graph_sm_requirements(&nodes, 128)?, (128, 8));
+        assert_eq!(graph_sm_requirements(&nodes[..1], 0)?, (0, 0));
+        assert_eq!(graph_sm_requirements(&[], 0)?, (0, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn deduplicate_discovered_modules_guards_globals_constants_and_sticky_attributes()
+    -> ExportResult<()> {
+        fn minimal_cubin(symbol_section: Option<&[u8]>, extra_byte: u8) -> Arc<[u8]> {
+            let mut shstrtab = vec![0u8];
+            let off_shstr = shstrtab.len() as u32;
+            shstrtab.extend_from_slice(b".shstrtab\0");
+            let off_str = shstrtab.len() as u32;
+            shstrtab.extend_from_slice(b".strtab\0");
+            let off_sym = shstrtab.len() as u32;
+            shstrtab.extend_from_slice(b".symtab\0");
+            let off_glob = shstrtab.len() as u32;
+            shstrtab.extend_from_slice(symbol_section.unwrap_or(b".text.kern"));
+            shstrtab.push(0);
+
+            let mut strtab = vec![0u8];
+            let off_gname = strtab.len() as u32;
+            strtab.extend_from_slice(b"my_global\0");
+            strtab.push(extra_byte);
+            strtab.push(0);
+
+            let mut symtab = vec![0u8; 24];
+            if symbol_section.is_some() {
+                let mut sym = [0u8; 24];
+                sym[0..4].copy_from_slice(&off_gname.to_le_bytes());
+                sym[4] = (1u8 << 4) | 1u8;
+                sym[6..8].copy_from_slice(&4u16.to_le_bytes());
+                sym[16..24].copy_from_slice(&4u64.to_le_bytes());
+                symtab.extend_from_slice(&sym);
+            }
+            let glob_data = [0u8; 4];
+
+            let mut img = vec![0u8; 64];
+            img[0..6].copy_from_slice(b"\x7fELF\x02\x01");
+            img[16..18].copy_from_slice(&2u16.to_le_bytes());
+            img[18..20].copy_from_slice(&190u16.to_le_bytes());
+
+            let shstr_off = img.len();
+            img.extend_from_slice(&shstrtab);
+            let str_off = img.len();
+            img.extend_from_slice(&strtab);
+            while img.len() % 8 != 0 {
+                img.push(0);
+            }
+            let sym_off = img.len();
+            img.extend_from_slice(&symtab);
+            let glob_off = img.len();
+            img.extend_from_slice(&glob_data);
+            while img.len() % 8 != 0 {
+                img.push(0);
+            }
+            let shoff = img.len();
+
+            let mut push_shdr = |name: u32, kind: u32, flags: u64, off: usize, size: usize, link: u32, entsize: u64| {
+                let mut sh = [0u8; 64];
+                sh[0..4].copy_from_slice(&name.to_le_bytes());
+                sh[4..8].copy_from_slice(&kind.to_le_bytes());
+                sh[8..16].copy_from_slice(&flags.to_le_bytes());
+                sh[24..32].copy_from_slice(&(off as u64).to_le_bytes());
+                sh[32..40].copy_from_slice(&(size as u64).to_le_bytes());
+                sh[40..44].copy_from_slice(&link.to_le_bytes());
+                sh[56..64].copy_from_slice(&entsize.to_le_bytes());
+                img.extend_from_slice(&sh);
+            };
+            push_shdr(0, 0, 0, 0, 0, 0, 0);
+            push_shdr(off_shstr, 3, 0, shstr_off, shstrtab.len(), 0, 0);
+            push_shdr(off_str, 3, 0, str_off, strtab.len(), 0, 0);
+            push_shdr(off_sym, 2, 0, sym_off, symtab.len(), 2, 24);
+            push_shdr(off_glob, 1, 0x3, glob_off, glob_data.len(), 0, 0);
+
+            img[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+            img[58..60].copy_from_slice(&64u16.to_le_bytes());
+            img[60..62].copy_from_slice(&5u16.to_le_bytes());
+            img[62..64].copy_from_slice(&1u16.to_le_bytes());
+            Arc::from(img)
+        }
+
+        fn attrs(dyn_smem: i32, carveout: i32, non_portable: i32, cluster_pref: i32) -> Vec<wire::FunctionAttribute> {
+            vec![
+                wire::FunctionAttribute { id: 8, value: dyn_smem },
+                wire::FunctionAttribute { id: 9, value: carveout },
+                wire::FunctionAttribute { id: 14, value: non_portable },
+                wire::FunctionAttribute { id: 15, value: cluster_pref },
+            ]
+        }
+
+        let cubin_a = minimal_cubin(None, b'A');
+        let cubin_b = minimal_cubin(None, b'B');
+        let cubin_glob = minimal_cubin(Some(b".nv.global"), b'G');
+        let cubin_const = minimal_cubin(Some(b".nv.constant0"), b'C');
+
+        let mut module_names = HashMap::new();
+        let mut discovered = Vec::new();
+        let mut modules = BTreeMap::new();
+        // Pre-existing explicit module collides with module-0 and must remain untouched.
+        modules.insert("module-0".into(), Arc::clone(&cubin_a));
+        let mut next_idx = 0usize;
+
+        let mut kernels = Vec::new();
+        let mut functions = Vec::new();
+        let mut add = |handle: usize,
+                       image: &Arc<[u8]>,
+                       symbol: &str,
+                       attributes: Vec<wire::FunctionAttribute>|
+         -> ExportResult<usize> {
+            let name = register_discovered_module(
+                handle,
+                || Ok(Arc::clone(image)),
+                &mut module_names,
+                &mut discovered,
+                &mut modules,
+                &mut next_idx,
+            )?;
+            let idx = kernels.len();
+            kernels.push(Kernel {
+                function: handle + idx,
+                module: name.clone(),
+                arguments: vec![],
+            });
+            functions.push(wire::Function {
+                module: name,
+                symbol: symbol.into(),
+                parameter_sizes: vec![],
+                attributes,
+            });
+            Ok(idx)
+        };
+
+        // 0 and 1 share identical cubin_a and sticky attrs [9, 14, 15] despite differing attr 8.
+        let a_ok_1 = add(0x100, &cubin_a, "kern", attrs(49_152, 50, 0, 0))?;
+        let a_ok_2 = add(0x200, &cubin_a, "kern", attrs(98_304, 50, 0, 0))?;
+        // 2 conflicts on carveout (attr 9), so it must keep a distinct module; 3 matches 2.
+        let a_conflict_1 = add(0x300, &cubin_a, "kern", attrs(49_152, 100, 0, 0))?;
+        let a_conflict_2 = add(0x400, &cubin_a, "kern", attrs(65_536, 100, 0, 0))?;
+        // 4 uses a disjoint symbol "other" in cubin_a -> merges into a_ok_1's module and
+        // records "other"'s sticky attrs; 5 conflicts on "other" attr 14 with a_ok_1, so it
+        // falls through to a_conflict_1 (which has no "other" yet); 6 conflicts on attr 15
+        // with both existing buckets and must keep a third distinct module.
+        let a_disjoint = add(0x500, &cubin_a, "other", attrs(0, 50, 1, 0))?;
+        let a_disjoint_conflict = add(0x600, &cubin_a, "other", attrs(0, 50, 0, 0))?;
+        let a_disjoint_third = add(0x680, &cubin_a, "other", attrs(0, 50, 0, 1))?;
+        // Distinct bytes stay separate.
+        let b_1 = add(0x700, &cubin_b, "kern", attrs(0, 50, 0, 0))?;
+        // .nv.global and .nv.constant modules stay per-handle even when bytes and attrs match.
+        let g_1 = add(0x800, &cubin_glob, "kern", attrs(0, 50, 0, 0))?;
+        let g_2 = add(0x900, &cubin_glob, "kern", attrs(0, 50, 0, 0))?;
+        let c_1 = add(0xa00, &cubin_const, "kern", attrs(0, 50, 0, 0))?;
+        let c_2 = add(0xb00, &cubin_const, "kern", attrs(0, 50, 0, 0))?;
+        // Repeat handle lookup reuses the existing module without adding a duplicate entry.
+        let repeat = register_discovered_module(
+            0x100,
+            || panic!("cached handle must not reload image"),
+            &mut module_names,
+            &mut discovered,
+            &mut modules,
+            &mut next_idx,
+        )?;
+        assert_eq!(repeat, kernels[a_ok_1].module);
+
+        deduplicate_discovered_modules(&discovered, &mut modules, &mut kernels, &mut functions)?;
+
+        assert!(modules.contains_key("module-0"), "explicit module must be preserved");
+        assert_ne!(kernels[a_ok_1].module, "module-0");
+        assert_eq!(kernels[a_ok_1].module, kernels[a_ok_2].module);
+        assert_eq!(functions[a_ok_1].module, functions[a_ok_2].module);
+        assert_ne!(kernels[a_ok_1].module, kernels[a_conflict_1].module);
+        assert_eq!(kernels[a_conflict_1].module, kernels[a_conflict_2].module);
+        assert_eq!(kernels[a_ok_1].module, kernels[a_disjoint].module);
+        assert_eq!(kernels[a_conflict_1].module, kernels[a_disjoint_conflict].module);
+        assert_ne!(kernels[a_disjoint_third].module, kernels[a_ok_1].module);
+        assert_ne!(kernels[a_disjoint_third].module, kernels[a_conflict_1].module);
+        assert_ne!(kernels[a_ok_1].module, kernels[b_1].module);
+        assert_ne!(kernels[g_1].module, kernels[g_2].module);
+        assert_ne!(kernels[c_1].module, kernels[c_2].module);
+        // 1 explicit + 3 cubin_a buckets + 1 cubin_b + 2 glob + 2 const = 9
+        assert_eq!(modules.len(), 9);
+        for (kernel, function) in kernels.iter().zip(&functions) {
+            assert_eq!(kernel.module, function.module);
+            assert!(modules.contains_key(&kernel.module));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn resolve_strided_initializers_validates_bounds_and_allocation_kinds() -> ExportResult<()> {
+        let dir = tempfile::tempdir()?;
+        let seg = dir.path().join("seg_000.bin");
+        fs::write(&seg, vec![0xABu8; 4096])?;
+
+        let fixed = Allocation {
+            name: "weights".into(),
+            address: 0x10000,
+            nbytes: 1024,
+            alignment: 256,
+            initialize: "zero".into(),
+            relocations: vec![],
+            preserve_address: false,
+            memory: "device".into(),
+            snapshot_spans: None,
+            sizing: None,
+        };
+        let pooled = Allocation {
+            name: "pool".into(),
+            address: 0x20000,
+            nbytes: 1024,
+            alignment: 256,
+            initialize: "zero".into(),
+            relocations: vec![],
+            preserve_address: false,
+            memory: "device".into(),
+            snapshot_spans: None,
+            sizing: Some(serde_json::json!({
+                "capacity": "device_pool",
+                "unit_bytes": 256,
+                "maximum": 4,
+                "minimum": 1,
+            })),
+        };
+        let valid = crate::export::StridedInitializerInput {
+            source_path: seg.clone(),
+            source_offset: 0,
+            record_stride: 512,
+            record_count: 4,
+            fields: vec![
+                crate::export::StridedFieldInput {
+                    address: 0x10000,
+                    destination_stride: 128,
+                    source_offset: 0,
+                    nbytes: 128,
+                    inner_count: 0,
+                    inner_source_stride: 0,
+                    inner_destination_stride: 0,
+                },
+                crate::export::StridedFieldInput {
+                    address: 0x10200,
+                    destination_stride: 64,
+                    source_offset: 128,
+                    nbytes: 64,
+                    inner_count: 0,
+                    inner_source_stride: 0,
+                    inner_destination_stride: 0,
+                },
+            ],
+            payload_name: Some("extents-tiered_moe-seg-0".into()),
+        };
+        let resolved = resolve_strided_initializers(&[fixed.clone(), pooled.clone()], &[valid.clone()])?;
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].fields.len(), 2);
+        assert_eq!(resolved[0].fields[0].allocation, "weights");
+        assert_eq!(resolved[0].fields[0].destination_offset, 0);
+        assert_eq!(resolved[0].fields[1].destination_offset, 0x200);
+
+        // Runtime-sized pool allocation is rejected.
+        let mut to_pool = valid.clone();
+        to_pool.fields[0].address = 0x20000;
+        assert!(resolve_strided_initializers(&[fixed.clone(), pooled.clone()], &[to_pool]).is_err());
+
+        // Source extending past file length is rejected.
+        let mut past_eof = valid.clone();
+        past_eof.source_offset = 4096 - 512;
+        assert!(resolve_strided_initializers(&[fixed.clone(), pooled.clone()], &[past_eof]).is_err());
+
+        // Relative stems containing `/` are accepted; traversal or absolute paths are rejected.
+        for ok_name in [
+            "shard-00/extents-experts-seg-000",
+            "tp4/rank-0/extents-experts-sfb-000",
+            "shared/repack-flag",
+        ] {
+            let mut named = valid.clone();
+            named.payload_name = Some(ok_name.into());
+            let resolved = resolve_strided_initializers(&[fixed.clone()], &[named])?;
+            assert_eq!(resolved[0].payload_name.as_deref(), Some(ok_name));
+        }
+        for bad_name in [
+            "/leading/slash",
+            "trailing/",
+            "shard-00/../escape",
+            "a/b/c/d/e",
+            "bad\\slash",
+        ] {
+            let mut bad = valid.clone();
+            bad.payload_name = Some(bad_name.into());
+            assert!(
+                resolve_strided_initializers(&[fixed.clone()], &[bad]).is_err(),
+                "expected rejection for {bad_name:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn strided_3d_zero_inputs_exclude_full_final_record_tail_from_snapshot_spans() -> ExportResult<()> {
+        let dir = tempfile::tempdir()?;
+        let seg = dir.path().join("seg_3d.bin");
+        fs::write(&seg, vec![0x33u8; 4096])?;
+
+        // 2 outer records (stride 256), 3 inner runs per outer record (inner_dst_stride 64, nbytes 32).
+        // Full 3D destination span = (2 - 1) * 256 + (3 - 1) * 64 + 32 = 416 bytes: [0x10040..0x101E0).
+        // A 2D formula would stop at 256 + 32 = 288 bytes (0x10160), leaving [0x10160..0x101E0) in snapshot_spans.
+        let init = crate::export::StridedInitializerInput {
+            source_path: seg,
+            source_offset: 0,
+            record_stride: 96,
+            record_count: 2,
+            fields: vec![crate::export::StridedFieldInput {
+                address: 0x10040,
+                destination_stride: 256,
+                source_offset: 0,
+                nbytes: 32,
+                inner_count: 3,
+                inner_source_stride: 32,
+                inner_destination_stride: 64,
+            }],
+            payload_name: Some("shard-00/strided-3d".into()),
+        };
+
+        let ranges = strided_initializer_destination_ranges(&[init])?;
+        assert_eq!(ranges, vec![(0x10040, 416)]);
+
+        let mut allocation = Allocation {
+            name: "weights".into(),
+            address: 0x10000,
+            nbytes: 0x300,
+            alignment: 256,
+            initialize: "snapshot".into(),
+            relocations: vec![],
+            preserve_address: false,
+            memory: "device".into(),
+            snapshot_spans: None,
+            sizing: None,
+        };
+        let zero = storage_ranges(&ranges)?;
+        without_zero_ranges(&mut allocation, &zero);
+        // Remaining snapshot spans must be strictly [0..0x40) and [0x1E0..0x300), with zero overlap on the 3D tail.
+        assert_eq!(
+            allocation.snapshot_spans,
+            Some(vec![(0, 0x40), (0x1E0, 0x300 - 0x1E0)])
+        );
+        Ok(())
+    }
+
+    const RANK0_GRANULE: u64 = 2 << 20;
+    const RANK0_SCRATCH: (u64, u64) = (0x7941_2c00_0000, 64 << 20);
+    fn rank0_external_spans() -> Vec<(u64, u64)> {
+        vec![
+            (0x7941_2a80_0000, 2 << 20),
+            (0x7941_2ac0_0000, 5 << 19),
+            (0x7941_2b00_0000, 5 << 19),
+            (0x7941_2b40_0000, 9 << 19),
+            (0x7941_2bc0_0000, 5 << 19),
+            RANK0_SCRATCH,
+        ]
+    }
+    fn scratch_group(allocations: &[Allocation]) -> &Allocation {
+        allocations
+            .iter()
+            .find(|a| a.address <= RANK0_SCRATCH.0 && RANK0_SCRATCH.0 < a.address + a.nbytes)
+            .unwrap()
+    }
+
+    #[test]
+    fn library_scratch_never_merges_into_an_adjacent_neighbour() {
+        let merged =
+            external_allocations_isolating(rank0_external_spans(), RANK0_GRANULE, &[]).unwrap();
+        let group = scratch_group(&merged);
+        assert_eq!(
+            (group.address, group.nbytes),
+            (0x7941_2bc0_0000, (4 << 20) + (64 << 20))
+        );
+        let inactive = merge_ranges(vec![(RANK0_SCRATCH.0, RANK0_SCRATCH.0 + RANK0_SCRATCH.1)]);
+        let isolated =
+            external_allocations_isolating(rank0_external_spans(), RANK0_GRANULE, &inactive)
+                .unwrap();
+        assert_eq!(isolated.len(), merged.len() + 1);
+        let group = scratch_group(&isolated);
+        assert_eq!((group.address, group.nbytes), RANK0_SCRATCH);
+        assert_eq!(group.snapshot_spans, Some(vec![(0, RANK0_SCRATCH.1)]));
+        let neighbour = isolated
+            .iter()
+            .find(|a| a.address == 0x7941_2bc0_0000)
+            .unwrap();
+        assert_eq!(neighbour.nbytes, 4 << 20);
+        assert_eq!(neighbour.snapshot_spans, Some(vec![(0, 5 << 19)]));
+    }
+
+    #[test]
+    fn external_allocations_isolating_covers_both_edges_and_intra_granule_taint() {
+        let g = 0x1000u64;
+
+        // 1. Isolated span BEFORE an adjacent normal span (!group.3 branch).
+        let isolated_first = external_allocations_isolating(
+            vec![(0x1000, 0x1000), (0x2000, 0x1000)],
+            g,
+            &[(0x1000, 0x2000)],
+        )
+        .unwrap();
+        assert_eq!(isolated_first.len(), 2);
+        assert_eq!((isolated_first[0].address, isolated_first[0].nbytes), (0x1000, 0x1000));
+        assert_eq!((isolated_first[1].address, isolated_first[1].nbytes), (0x2000, 0x1000));
+
+        // 2. Intra-granule normal + isolated spans MUST merge (start < group.1) AND taint the
+        // group (group.3 |= alone) so a subsequent granule-adjacent normal span stays separate.
+        let tainted = external_allocations_isolating(
+            vec![(0x1000, 0x800), (0x1800, 0x800), (0x2000, 0x1000)],
+            g,
+            &[(0x1800, 0x2000)],
+        )
+        .unwrap();
+        assert_eq!(tainted.len(), 2);
+        assert_eq!((tainted[0].address, tainted[0].nbytes), (0x1000, 0x1000));
+        assert_eq!(
+            tainted[0].snapshot_spans,
+            Some(vec![(0x0, 0x800), (0x800, 0x800)])
+        );
+        assert_eq!((tainted[1].address, tainted[1].nbytes), (0x2000, 0x1000));
+
+        // 3. Adjacent isolated spans stay separate from each other.
+        let two_isolated = external_allocations_isolating(
+            vec![(0x1000, 0x1000), (0x2000, 0x1000)],
+            g,
+            &[(0x1000, 0x3000)],
+        )
+        .unwrap();
+        assert_eq!(two_isolated.len(), 2);
+
+        // 4. Partially-inactive span (not wholly inside inactive) is NOT isolated and still
+        // merges with an adjacent normal span.
+        let partial = external_allocations_isolating(
+            vec![(0x1000, 0x1000), (0x2000, 0x1000)],
+            g,
+            &[(0x1000, 0x1800)],
+        )
+        .unwrap();
+        assert_eq!(partial.len(), 1);
+        assert_eq!((partial[0].address, partial[0].nbytes), (0x1000, 0x2000));
+    }
+
+    #[test]
+    fn reached_neighbour_no_longer_retains_library_scratch() -> ExportResult<()> {
+        let inactive = merge_ranges(vec![(RANK0_SCRATCH.0, RANK0_SCRATCH.0 + RANK0_SCRATCH.1)]);
+        for (isolate, retained) in [(false, true), (true, false)] {
+            let allocations = external_allocations_isolating(
+                rank0_external_spans(),
+                RANK0_GRANULE,
+                if isolate { &inactive } else { &[] },
+            )?;
+            let scratch = scratch_group(&allocations).name.clone();
+            let mut reach = Reachability::new(&allocations, &[], &inactive, &[])?;
+            reach.pointer(RANK0_SCRATCH.0 + 0x40)?;
+            assert!(!reach.reached.contains(&scratch));
+            reach.pointer(0x7941_2bc0_0010)?;
+            assert_eq!(reach.reached.contains(&scratch), retained);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn deduplicate_discovered_modules_guards_state_sections_and_collapses_post_strip_duplicates()
+    -> ExportResult<()> {
+        fn build_elf(extra: Option<(&[u8], &[u8])>, debug_payload: &[u8]) -> Arc<[u8]> {
+            let mut shstr = vec![0u8];
+            let mut add_sh = |name: &[u8]| -> u32 {
+                let off = shstr.len() as u32;
+                shstr.extend_from_slice(name);
+                shstr.push(0);
+                off
+            };
+            let strtab = b"\0kern\0".to_vec();
+            let mut symtab = vec![0u8; 48];
+            symtab[24..28].copy_from_slice(&1u32.to_le_bytes());
+            symtab[28] = 0x12; // STB_GLOBAL | STT_FUNC
+            symtab[30..32].copy_from_slice(&4u16.to_le_bytes());
+            symtab[40..48].copy_from_slice(&16u64.to_le_bytes());
+
+            let off_shstr = add_sh(b".shstrtab");
+            let off_str = add_sh(b".strtab");
+            let off_sym = add_sh(b".symtab");
+            let off_text = add_sh(b".text.kern");
+            let off_debug = add_sh(b".debug_info");
+            let off_extra = extra.map(|(name, _)| add_sh(name));
+
+            let mut img = vec![0u8; 64];
+            img[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+            let mut put_sec = |data: &[u8]| -> usize {
+                let off = img.len();
+                img.extend_from_slice(data);
+                off
+            };
+            let shstr_off = put_sec(&shstr);
+            let str_off = put_sec(&strtab);
+            let sym_off = put_sec(&symtab);
+            let text_off = put_sec(&[0x42u8; 16]);
+            let debug_off = put_sec(debug_payload);
+            let extra_off = extra.map(|(_, data)| put_sec(data));
+
+            let shoff = img.len();
+            let mut push_shdr = |name: u32, kind: u32, flags: u64, off: usize, size: usize, link: u32, stride: u64| {
+                let mut sh = [0u8; 64];
+                sh[0..4].copy_from_slice(&name.to_le_bytes());
+                sh[4..8].copy_from_slice(&kind.to_le_bytes());
+                sh[8..16].copy_from_slice(&flags.to_le_bytes());
+                sh[24..32].copy_from_slice(&(off as u64).to_le_bytes());
+                sh[32..40].copy_from_slice(&(size as u64).to_le_bytes());
+                sh[40..44].copy_from_slice(&link.to_le_bytes());
+                sh[56..64].copy_from_slice(&stride.to_le_bytes());
+                img.extend_from_slice(&sh);
+            };
+            push_shdr(0, 0, 0, 0, 0, 0, 0);
+            push_shdr(off_shstr, 3, 0, shstr_off, shstr.len(), 0, 0);
+            push_shdr(off_str, 3, 0, str_off, strtab.len(), 0, 0);
+            push_shdr(off_sym, 2, 0, sym_off, symtab.len(), 2, 24);
+            push_shdr(off_text, 1, 0x6, text_off, 16, 0, 0);
+            push_shdr(off_debug, 1, 0, debug_off, debug_payload.len(), 0, 0);
+            let mut shnum = 6u16;
+            if let (Some(name_off), Some((_, data)), Some(data_off)) = (off_extra, extra, extra_off) {
+                push_shdr(name_off, 1, 0x3, data_off, data.len(), 0, 0);
+                shnum += 1;
+            }
+            img[40..48].copy_from_slice(&(shoff as u64).to_le_bytes());
+            img[58..60].copy_from_slice(&64u16.to_le_bytes());
+            img[60..62].copy_from_slice(&shnum.to_le_bytes());
+            img[62..64].copy_from_slice(&1u16.to_le_bytes());
+            Arc::from(img)
+        }
+
+        // Two stateless modules whose raw bytes differ ONLY in .debug_info (must NOT collapse
+        // before strip_and_prune, MUST collapse after strip_and_prune).
+        let debug_a = build_elf(None, b"/tmp/build_a/kern.py\0");
+        let debug_b = build_elf(None, b"/tmp/build_b/kern.py\0");
+        // Stateful modules with NO .symtab global symbols (only unnamed state sections) must
+        // NEVER collapse even when their raw bytes are identical.
+        let texref = build_elf(Some((b".nv.texref", b"texstate")), b"/tmp/tex/kern.py\0");
+        let merc_glob = build_elf(Some((b".nv.merc.nv.global", b"mercstat")), b"/tmp/m/k.py\0");
+        let const3 = build_elf(Some((b".nv.constant3", b"constval")), b"/tmp/c/k.py\0");
+
+        let mut modules = BTreeMap::new();
+        let mut discovered = Vec::new();
+        let mut kernels = Vec::new();
+        let mut functions = Vec::new();
+        let mut add = |name: &str, image: &Arc<[u8]>, is_discovered: bool, dyn_smem: i32| {
+            modules.insert(name.to_owned(), Arc::clone(image));
+            if is_discovered {
+                discovered.push(name.to_owned());
+            }
+            kernels.push(Kernel {
+                function: kernels.len() + 1,
+                module: name.to_owned(),
+                arguments: vec![],
+            });
+            functions.push(wire::Function {
+                module: name.to_owned(),
+                symbol: "kern".into(),
+                parameter_sizes: vec![8, 4],
+                attributes: vec![
+                    wire::FunctionAttribute { id: 8, value: dyn_smem },
+                    wire::FunctionAttribute { id: 9, value: 50 },
+                ],
+            });
+        };
+
+        // Explicit request module with identical code + captured kernel must never be dropped.
+        add("explicit_mod", &debug_a, false, 49_152);
+        add("module-0", &debug_a, true, 49_152);
+        add("module-1", &debug_b, true, 98_304); // differs in attr 8 (non-sticky) + debug path
+        add("module-2", &texref, true, 0);
+        add("module-3", &texref, true, 0);
+        add("module-4", &merc_glob, true, 0);
+        add("module-5", &merc_glob, true, 0);
+        add("module-6", &const3, true, 0);
+        add("module-7", &const3, true, 0);
+
+        // Pass 1 (raw): debug_a != debug_b, and all unnamed-state pairs are rejected.
+        let (raw_count, _) =
+            deduplicate_discovered_modules(&discovered, &mut modules, &mut kernels, &mut functions)?;
+        assert_eq!(raw_count, 0);
+        assert_eq!(modules.len(), 9);
+
+        // Strip and run Pass 2 (post-strip): module-1 collapses into module-0 despite differing
+        // attr 8, while explicit_mod and all unnamed-state modules stay distinct.
+        let keep = BTreeSet::from(["kern"]);
+        let mut stripped: BTreeMap<String, Arc<[u8]>> = BTreeMap::new();
+        for (name, img) in modules {
+            stripped.insert(name, Arc::from(cubin::strip_and_prune(&img, &keep)?));
+        }
+        let (post_count, post_bytes) = deduplicate_discovered_modules(
+            &discovered,
+            &mut stripped,
+            &mut kernels,
+            &mut functions,
+        )?;
+        assert_eq!(post_count, 1);
+        assert!(post_bytes > 0);
+        assert!(stripped.contains_key("explicit_mod"));
+        assert!(stripped.contains_key("module-0"));
+        assert!(!stripped.contains_key("module-1"));
+        assert_eq!(kernels[0].module, "explicit_mod");
+        assert_eq!(kernels[1].module, "module-0");
+        assert_eq!(kernels[2].module, "module-0");
+        for i in 3..9 {
+            assert_eq!(kernels[i].module, format!("module-{}", i - 1));
+        }
+        for (kernel, function) in kernels.iter().zip(&functions) {
+            assert_eq!(kernel.module, function.module);
+            assert!(stripped.contains_key(&kernel.module));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn batch_mem_op_capture_decodes_and_encodes_all_opcodes() {
+        use helios_core::runtime_core::driver::{
+            StreamMemOpBarrierParams, StreamMemOpValueParams,
+        };
+
+        let make_value = |operation: c_int, address: u64, value: u64, flags: u32| BatchMemOpParam {
+            value_op: StreamMemOpValueParams {
+                operation,
+                _pad0: 0,
+                address,
+                value,
+                flags,
+                _pad1: 0,
+                alias: 0,
+            },
+        };
+        let make_barrier = |operation: c_int, flags: u32| BatchMemOpParam {
+            barrier: StreamMemOpBarrierParams { operation, flags },
+        };
+
+        // Upper 32 bits in 32-bit value ops are ignored when decoding from driver ABI.
+        let raw_params = vec![
+            make_value(1, 0x1004, 0xDEAD_0000_0000_002Au64, 1 | (1 << 30)),
+            make_value(2, 0x1008, 0xBEEF_0000_CAFE_BABEu64, 1),
+            make_barrier(3, 0),
+            make_value(4, 0x1010, 0x0123_4567_89AB_CDEFu64, 0),
+            make_value(5, 0x1018, 0xFEDC_BA98_7654_3210u64, 0),
+            make_barrier(6, 1),
+        ];
+        let (ops, node_flags) = decode_recorded_batch_mem_ops(&raw_params, 0).unwrap();
+        assert_eq!(node_flags, 0);
+        assert_eq!(
+            ops,
+            vec![
+                RecordedBatchMemOp::Wait32 {
+                    address: 0x1004,
+                    value: 0x2A,
+                    flags: 1 | (1 << 30),
+                },
+                RecordedBatchMemOp::Write32 {
+                    address: 0x1008,
+                    value: 0xCAFE_BABE,
+                    flags: 1,
+                },
+                RecordedBatchMemOp::FlushRemoteWrites { flags: 0 },
+                RecordedBatchMemOp::Wait64 {
+                    address: 0x1010,
+                    value: 0x0123_4567_89AB_CDEF,
+                    flags: 0,
+                },
+                RecordedBatchMemOp::Write64 {
+                    address: 0x1018,
+                    value: 0xFEDC_BA98_7654_3210,
+                    flags: 0,
+                },
+                RecordedBatchMemOp::Barrier { flags: 1 },
+            ]
+        );
+
+        let allocations = vec![allocation("flags", 0x1000, 0x100)];
+        let graph = RecordedGraph {
+            context: 0x10,
+            flags: 0,
+            layouts: BTreeMap::new(),
+            nodes: vec![RecordedNode::BatchMemOp {
+                ops,
+                flags: node_flags,
+            }],
+            edges: vec![],
+        };
+        let (nodes, edges, flags) = capture_graph(
+            &metadata_cuda(),
+            "sync",
+            &graph,
+            &allocations,
+            &[],
+            &[],
+            &HashMap::new(),
+            &BTreeMap::new(),
+            &HashMap::new(),
+        )
+        .unwrap();
+        assert!(edges.is_empty());
+        assert_eq!(flags, 0);
+        let Some(wire::node::Operation::BatchMemOp(batch)) = &nodes[0].operation else {
+            panic!("expected BatchMemOp wire node");
+        };
+        assert_eq!(batch.flags, 0);
+        assert_eq!(batch.ops.len(), 6);
+        assert_eq!(batch.ops[0].operation, 1);
+        assert_eq!(batch.ops[0].value, 0x2A);
+        assert_eq!(batch.ops[0].address.as_ref().unwrap().offset, 4);
+        assert_eq!(batch.ops[1].operation, 2);
+        assert_eq!(batch.ops[1].value, 0xCAFE_BABE);
+        assert_eq!(batch.ops[1].address.as_ref().unwrap().offset, 8);
+        assert_eq!(batch.ops[2].operation, 3);
+        assert!(batch.ops[2].address.is_none());
+        assert_eq!(batch.ops[3].operation, 4);
+        assert_eq!(batch.ops[3].value, 0x0123_4567_89AB_CDEF);
+        assert_eq!(batch.ops[3].address.as_ref().unwrap().offset, 16);
+        assert_eq!(batch.ops[4].operation, 5);
+        assert_eq!(batch.ops[4].value, 0xFEDC_BA98_7654_3210);
+        assert_eq!(batch.ops[4].address.as_ref().unwrap().offset, 24);
+        assert_eq!(batch.ops[5].operation, 6);
+        assert!(batch.ops[5].address.is_none());
+        assert_eq!(batch.ops[5].flags, 1);
+
+        // Rejection cases for decoding: empty, nonzero node flags, negative/unknown opcodes,
+        // null/unaligned addresses across all 4 value opcodes, and bad flags across all 6 opcodes.
+        assert!(decode_recorded_batch_mem_ops(&[], 0).is_err());
+        assert!(decode_recorded_batch_mem_ops(&[make_barrier(6, 0)], 1).is_err());
+        assert!(decode_recorded_batch_mem_ops(&[make_barrier(-1, 0)], 0).is_err());
+        assert!(decode_recorded_batch_mem_ops(&[make_barrier(8, 0)], 0).is_err());
+        for (op, bad_addr, bad_flags) in [
+            (1, 0x1002, 4),
+            (2, 0x1002, 2),
+            (4, 0x1004, 4),
+            (5, 0x1004, 2),
+        ] {
+            assert!(decode_recorded_batch_mem_ops(&[make_value(op, 0, 1, 0)], 0).is_err());
+            assert!(decode_recorded_batch_mem_ops(&[make_value(op, bad_addr, 1, 0)], 0).is_err());
+            assert!(decode_recorded_batch_mem_ops(&[make_value(op, 0x1008, 1, bad_flags)], 0).is_err());
+        }
+        assert!(decode_recorded_batch_mem_ops(&[make_barrier(3, 1)], 0).is_err());
+        assert!(decode_recorded_batch_mem_ops(&[make_barrier(6, 2)], 0).is_err());
+
+        // Rejection and boundary cases for encode_batch_mem_op and aligned_reference.
+        assert!(encode_batch_mem_op(&[], 0, &allocations).is_err());
+        assert!(encode_batch_mem_op(&[RecordedBatchMemOp::Barrier { flags: 0 }], 1, &allocations).is_err());
+        assert!(encode_batch_mem_op(&[RecordedBatchMemOp::Barrier { flags: 2 }], 0, &allocations).is_err());
+        assert!(
+            encode_batch_mem_op(
+                &[RecordedBatchMemOp::Write32 {
+                    address: 0x2000,
+                    value: 1,
+                    flags: 0,
+                }],
+                0,
+                &allocations,
+            )
+            .is_err()
+        );
+        // Under-aligned allocation (alignment = 4) accepts 32-bit ops but rejects 64-bit ops;
+        // alignment = 8 accepts 64-bit ops; misaligned base address or offset is rejected.
+        let mut alloc4 = allocation("align4", 0x1000, 0x100);
+        alloc4.alignment = 4;
+        assert!(
+            encode_batch_mem_op(
+                &[RecordedBatchMemOp::Wait32 {
+                    address: 0x1004,
+                    value: 1,
+                    flags: 3,
+                }],
+                0,
+                &[alloc4.clone()],
+            )
+            .is_ok()
+        );
+        assert!(
+            encode_batch_mem_op(
+                &[RecordedBatchMemOp::Wait64 {
+                    address: 0x1008,
+                    value: 1,
+                    flags: 0,
+                }],
+                0,
+                &[alloc4],
+            )
+            .is_err()
+        );
+        let mut alloc8 = allocation("align8", 0x1000, 0x100);
+        alloc8.alignment = 8;
+        assert!(
+            encode_batch_mem_op(
+                &[RecordedBatchMemOp::Write64 {
+                    address: 0x1008,
+                    value: 1,
+                    flags: 1,
+                }],
+                0,
+                &[alloc8.clone()],
+            )
+            .is_ok()
+        );
+        // Misaligned offset within an 8-byte-aligned allocation is rejected.
+        assert!(
+            encode_batch_mem_op(
+                &[RecordedBatchMemOp::Wait64 {
+                    address: 0x1004,
+                    value: 1,
+                    flags: 0,
+                }],
+                0,
+                &[alloc8],
+            )
+            .is_err()
+        );
+        let mut alloc_bad_base = allocation("badbase", 0x1004, 0x100);
+        alloc_bad_base.alignment = 8;
+        assert!(
+            encode_batch_mem_op(
+                &[RecordedBatchMemOp::Wait64 {
+                    address: 0x1004,
+                    value: 1,
+                    flags: 0,
+                }],
+                0,
+                &[alloc_bad_base],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA GPU supporting stream memory operations"]
+    fn batch_mem_op_gpu_capture_round_trip() -> ExportResult<()> {
+        use helios_core::runtime_core::driver::{
+            StreamMemOpBarrierParams, StreamMemOpValueParams,
+        };
+
+        struct GpuCleanup<'a> {
+            cuda: &'a Cuda,
+            ctx: Handle,
+            buf: u64,
+            graph: Handle,
+        }
+        impl Drop for GpuCleanup<'_> {
+            fn drop(&mut self) {
+                let _ = (|| -> ExportResult<()> {
+                    if !self.graph.is_null() {
+                        let _ = status!(self.cuda, "cuGraphDestroy", (Handle), self.graph);
+                    }
+                    if self.buf != 0 {
+                        let _ = status!(self.cuda, "cuMemFree_v2", (u64), self.buf);
+                    }
+                    if !self.ctx.is_null() {
+                        let _ = status!(self.cuda, "cuCtxDestroy_v2", (Handle), self.ctx);
+                    }
+                    Ok(())
+                })();
+            }
+        }
+
+        let cuda = Cuda::new()?;
+        cu!(&cuda, "cuInit", (c_uint), 0)?;
+        let mut dev: c_int = 0;
+        cu!(&cuda, "cuDeviceGet", (*mut c_int, c_int), &mut dev, 0)?;
+        let mut guard = GpuCleanup {
+            cuda: &cuda,
+            ctx: std::ptr::null_mut(),
+            buf: 0,
+            graph: std::ptr::null_mut(),
+        };
+        cu!(
+            &cuda,
+            "cuCtxCreate_v2",
+            (*mut Handle, c_uint, c_int),
+            &mut guard.ctx,
+            0,
+            dev
+        )?;
+        cu!(&cuda, "cuMemAlloc_v2", (*mut u64, usize), &mut guard.buf, 64)?;
+        cu!(&cuda, "cuGraphCreate", (*mut Handle, c_uint), &mut guard.graph, 0)?;
+
+        let mut can_flush: c_int = 0;
+        let _ = status!(
+            &cuda,
+            "cuDeviceGetAttribute",
+            (*mut c_int, c_int, c_int),
+            &mut can_flush,
+            98, // CU_DEVICE_ATTRIBUTE_CAN_FLUSH_REMOTE_WRITES
+            dev
+        );
+
+        let make_barrier = |operation: c_int, flags: u32| {
+            let mut param = BatchMemOpParam { pad: [0; 6] };
+            param.barrier = StreamMemOpBarrierParams { operation, flags };
+            param
+        };
+        let mut ops = vec![
+            BatchMemOpParam {
+                value_op: StreamMemOpValueParams {
+                    operation: 2,
+                    _pad0: 0,
+                    address: guard.buf,
+                    value: 0xCAFE_BABEu64,
+                    flags: 0,
+                    _pad1: 0,
+                    alias: 0,
+                },
+            },
+            make_barrier(6, 0),
+            make_barrier(6, 1),
+            BatchMemOpParam {
+                value_op: StreamMemOpValueParams {
+                    operation: 1,
+                    _pad0: 0,
+                    address: guard.buf,
+                    value: 0xCAFE_BABEu64,
+                    flags: 1,
+                    _pad1: 0,
+                    alias: 0,
+                },
+            },
+            BatchMemOpParam {
+                value_op: StreamMemOpValueParams {
+                    operation: 5,
+                    _pad0: 0,
+                    address: guard.buf + 8,
+                    value: 0x0123_4567_89AB_CDEFu64,
+                    flags: 0,
+                    _pad1: 0,
+                    alias: 0,
+                },
+            },
+            BatchMemOpParam {
+                value_op: StreamMemOpValueParams {
+                    operation: 4,
+                    _pad0: 0,
+                    address: guard.buf + 8,
+                    value: 0x0123_4567_89AB_CDEFu64,
+                    flags: 1,
+                    _pad1: 0,
+                    alias: 0,
+                },
+            },
+        ];
+        if can_flush != 0 {
+            ops.push(make_barrier(3, 0));
+        }
+
+        let params = BatchMemOpNodeParams {
+            ctx: guard.ctx,
+            count: ops.len() as c_uint,
+            param_array: ops.as_mut_ptr(),
+            flags: 0,
+        };
+        let mut node: Handle = std::ptr::null_mut();
+        cu!(
+            &cuda,
+            "cuGraphAddBatchMemOpNode",
+            (*mut Handle, Handle, *const Handle, usize, *const BatchMemOpNodeParams),
+            &mut node,
+            guard.graph,
+            std::ptr::null(),
+            0,
+            &params
+        )?;
+
+        // Exercise the live unsafe cuGraphBatchMemOpNodeGetParams path inside record_graph.
+        let recorded = record_graph(&cuda, guard.graph as usize, 0, |h| Ok(h as u64))?;
+        let allocations = vec![allocation("gpu_flags", guard.buf, 64)];
+        let (nodes, edges, flags) = capture_graph(
+            &cuda,
+            "gpu_sync",
+            &recorded,
+            &allocations,
+            &[],
+            &[],
+            &HashMap::new(),
+            &BTreeMap::new(),
+            &HashMap::new(),
+        )?;
+        assert!(edges.is_empty());
+        assert_eq!(flags, 0);
+        assert_eq!(nodes.len(), 1);
+        let Some(wire::node::Operation::BatchMemOp(batch)) = &nodes[0].operation else {
+            panic!("expected captured BatchMemOp wire node");
+        };
+        assert_eq!(batch.flags, 0);
+        let expected_len = if can_flush != 0 { 7 } else { 6 };
+        assert_eq!(batch.ops.len(), expected_len);
+        assert_eq!(batch.ops[0].operation, 2);
+        assert_eq!(batch.ops[0].address.as_ref().unwrap().allocation, "gpu_flags");
+        assert_eq!(batch.ops[0].address.as_ref().unwrap().offset, 0);
+        assert_eq!(batch.ops[0].value, 0xCAFE_BABE);
+        assert_eq!(batch.ops[0].flags, 0);
+        assert_eq!(batch.ops[1].operation, 6);
+        assert!(batch.ops[1].address.is_none());
+        assert_eq!(batch.ops[1].flags, 0);
+        assert_eq!(batch.ops[2].operation, 6);
+        assert!(batch.ops[2].address.is_none());
+        assert_eq!(batch.ops[2].flags, 1);
+        assert_eq!(batch.ops[3].operation, 1);
+        assert_eq!(batch.ops[3].value, 0xCAFE_BABE);
+        assert_eq!(batch.ops[3].flags, 1);
+        assert_eq!(batch.ops[4].operation, 5);
+        assert_eq!(batch.ops[4].address.as_ref().unwrap().offset, 8);
+        assert_eq!(batch.ops[4].value, 0x0123_4567_89AB_CDEF);
+        assert_eq!(batch.ops[4].flags, 0);
+        assert_eq!(batch.ops[5].operation, 4);
+        assert_eq!(batch.ops[5].address.as_ref().unwrap().offset, 8);
+        assert_eq!(batch.ops[5].value, 0x0123_4567_89AB_CDEF);
+        assert_eq!(batch.ops[5].flags, 1);
+        if can_flush != 0 {
+            assert_eq!(batch.ops[6].operation, 3);
+            assert!(batch.ops[6].address.is_none());
+            assert_eq!(batch.ops[6].flags, 0);
+        }
+        Ok(())
     }
 }

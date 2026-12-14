@@ -7,6 +7,7 @@
 //! Shared execution of prepared storage and graph-input contracts.
 
 pub mod admission;
+pub mod capabilities;
 pub mod catalog;
 pub mod contract;
 pub(crate) mod inputs;
@@ -21,7 +22,8 @@ use crate::{
     execution::{CompletionRecord, ExecutionManifest, GraphKind},
     scheduler::{SchedulerCapabilities, SchedulerLimits},
 };
-pub use admission::Admission;
+pub use admission::{Admission, AdmissionGrammar};
+pub use capabilities::{CoreCapabilities, ImageOutputVariant, Modality};
 pub use contract::PreparedContract;
 pub use inputs::{InputStep, pack_inputs};
 pub use packing::Inputs;
@@ -50,6 +52,9 @@ pub struct VisionCapabilities {
     pub max_images: usize,
     pub patches_per_feature: usize,
     pub patch_capacities: Vec<usize>,
+    /// Float32 elements per vision patch; zero inherits the layout's legacy width.
+    #[cfg_attr(any(feature = "frontend", feature = "runtime-core"), serde(default))]
+    pub patch_features: usize,
 }
 
 impl VisionCapabilities {
@@ -60,11 +65,22 @@ impl VisionCapabilities {
             max_images: 0,
             patches_per_feature: 0,
             patch_capacities: Vec::new(),
+            patch_features: 0,
         }
     }
 
     pub fn enabled(&self) -> bool {
         self.max_images > 0
+    }
+
+    /// Per-patch float width for `ImageLayoutKind::Bracketed`; `0` inherits the legacy
+    /// temporal-merge width (`3 * 2 * 14² = 1176`).
+    pub fn bracketed_patch_features(&self) -> usize {
+        if self.patch_features != 0 {
+            self.patch_features
+        } else {
+            1176
+        }
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -74,6 +90,7 @@ impl VisionCapabilities {
         if self.feature_slots == 0
             || self.feature_slots > crate::execution::REQUEST_LANES
             || self.patches_per_feature == 0
+            || !self.patch_features.is_multiple_of(3)
             || self.max_images == 0
             || self.features_per_request == 0
             || self.patch_capacities.is_empty()
@@ -111,8 +128,10 @@ pub struct ModelConfig {
     /// Bytes of weights one decode step reads for one request, as the core declares; zero
     /// when it declares none.
     pub decode_weight_bytes: u64,
-    pub history_drafts: bool,
-    pub speculative_proposal_source: crate::scheduler::speculation::ProposalSource,
+    /// Device-VRAM page count when online KV cache extends into host-backed CUDA VMM
+    /// (`0..device_pages` in device memory, `device_pages..limits.pages` in host RAM).
+    /// `None` means all pages reside in device memory.
+    pub device_pages: Option<u32>,
 }
 
 #[cfg_attr(feature = "server", derive(serde::Serialize, serde::Deserialize))]
@@ -262,6 +281,10 @@ impl SamplingParameters {
 impl ModelConfig {
     pub fn fit_context(&mut self) {
         let capabilities = scheduler_capabilities(self);
+        if capabilities.page_tokens == 0 {
+            self.limits.max_sequence_tokens = self.prepared_sequence_tokens;
+            return;
+        }
         let draft_pages = if self.has_learned_drafts() {
             capabilities.draft_pages_per_request
         } else {
@@ -276,8 +299,6 @@ impl ModelConfig {
 
     pub fn has_learned_drafts(&self) -> bool {
         !self.speculative_widths.is_empty()
-            && self.speculative_proposal_source
-                == crate::scheduler::speculation::ProposalSource::Mtp
     }
 }
 
@@ -337,6 +358,7 @@ pub fn scheduler_capabilities(config: &ModelConfig) -> SchedulerCapabilities {
                 .max()
                 .unwrap_or(1),
         ),
+        core_parameters: config.contract.core_parameters.clone(),
     }
 }
 
@@ -353,7 +375,7 @@ pub fn scheduler_capabilities_with_manifest(
         let semantics = config.contract.graph(&graph.name)?;
         let inputs: Vec<_> = semantics.inputs.iter().filter(|binding|
             matches!(binding.source, ValueSource::PendingToken | ValueSource::PromptAndPendingToken)
-                || matches!(graph.kind, GraphKind::Decode | GraphKind::Speculative | GraphKind::Mixed)
+                || matches!(graph.kind, GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::Decode | GraphKind::Speculative | GraphKind::Mixed)
                     && matches!(binding.source, ValueSource::ConsumedTokens | ValueSource::SnapshotConsumedTokens))
             .map(|binding| binding.buffer.clone()).collect();
         if !inputs.is_empty() {
@@ -408,8 +430,23 @@ pub fn validate_completion(
 }
 
 pub fn validate_prompt_data(config: &ModelConfig, tokens: &[u32], data: &PromptData) -> Result<()> {
+    validate_continuation_prompt_data(config, tokens, data, tokens.len())
+}
+
+/// Validates prompt metadata when `tokens[initial_prompt_tokens..]` holds generated continuation
+/// tokens appended after parking. Positions in `0..initial_prompt_tokens` retain strict
+/// feature-token and atomic-span checks; continuation positions require `-1` feature indices and
+/// in-vocabulary tokens so decoded image feature or span tokens remain ordinary text.
+pub fn validate_continuation_prompt_data(
+    config: &ModelConfig,
+    tokens: &[u32],
+    data: &PromptData,
+    initial_prompt_tokens: usize,
+) -> Result<()> {
     let positions = config.contract.frontend.position_dimensions;
-    if (positions == 0 && !data.positions.is_empty())
+    if (initial_prompt_tokens == 0 && !tokens.is_empty())
+        || initial_prompt_tokens > tokens.len()
+        || (positions == 0 && !data.positions.is_empty())
         || (positions == 3
             && (data.positions.len() != tokens.len()
                 || data.positions.iter().flatten().any(|p| *p < 0)))
@@ -418,11 +455,24 @@ pub fn validate_prompt_data(config: &ModelConfig, tokens: &[u32], data: &PromptD
                 || data
                     .vision_token_indices
                     .iter()
-                    .any(|i| *i < -1 || (*i >= 0 && (!config.contract.vision.enabled() || *i as usize >= tokens.len())))))
+                    .enumerate()
+                    .any(|(position, i)| {
+                        *i < -1
+                            || (*i >= 0
+                                && (!config.contract.vision.enabled()
+                                    || position >= initial_prompt_tokens
+                                    || *i as usize >= initial_prompt_tokens))
+                    })))
         || data.spans.windows(2).any(|p| p[0].end > p[1].start)
         || data.spans.iter().any(|s| {
-            s.start >= s.end || s.end > tokens.len() || s.len() > config.limits.prefill_chunk_size
+            s.start >= s.end
+                || s.end > initial_prompt_tokens
+                || (config.limits.prefill_chunk_size > 0
+                    && s.len() > config.limits.prefill_chunk_size)
         })
+        || tokens[initial_prompt_tokens..]
+            .iter()
+            .any(|token| *token as usize >= config.contract.vocabulary)
     {
         return Err("prompt arrays violate prepared geometry".into());
     }
@@ -431,7 +481,14 @@ pub fn validate_prompt_data(config: &ModelConfig, tokens: &[u32], data: &PromptD
             || tokens
                 .iter()
                 .zip(&data.vision_token_indices)
-                .any(|(token, index)| (*token == layout.feature_token) != (*index >= 0))
+                .enumerate()
+                .any(|(position, (token, index))| {
+                    if position < initial_prompt_tokens {
+                        (*token == layout.feature_token) != (*index >= 0)
+                    } else {
+                        *index != -1
+                    }
+                })
         {
             return Err("image feature tokens do not match their feature indices".into());
         }
@@ -440,16 +497,28 @@ pub fn validate_prompt_data(config: &ModelConfig, tokens: &[u32], data: &PromptD
                 s.len() > span.max_tokens
                     || tokens[s.start] != span.start_token
                     || tokens[s.end - 1] != span.end_token
-            }) || tokens.iter().enumerate().any(|(position, token)| {
+            }) {
+                return Err("image token spans do not match their declared boundaries".into());
+            }
+            let mut span_cursor = 0usize;
+            for (position, token) in tokens[..initial_prompt_tokens].iter().enumerate() {
                 let scoped = *token == layout.feature_token
                     || *token == span.start_token
                     || *token == span.end_token
                     || span.interior_tokens.contains(token);
-                scoped
-                    && !span.unscoped_tokens.contains(token)
-                    && !data.spans.iter().any(|s| s.contains(&position))
-            }) {
-                return Err("image token spans do not match their declared boundaries".into());
+                if !scoped || span.unscoped_tokens.contains(token) {
+                    continue;
+                }
+                while span_cursor < data.spans.len() && data.spans[span_cursor].end <= position {
+                    span_cursor += 1;
+                }
+                if !data
+                    .spans
+                    .get(span_cursor)
+                    .is_some_and(|s| s.contains(&position))
+                {
+                    return Err("image token spans do not match their declared boundaries".into());
+                }
             }
         } else if !data.spans.is_empty() {
             return Err("image layout does not declare atomic spans".into());

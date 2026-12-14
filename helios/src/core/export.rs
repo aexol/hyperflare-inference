@@ -28,6 +28,9 @@ use prost::Message;
 #[path = "export_cache_tests.rs"]
 mod cache_tests;
 
+#[path = "export_metadata.rs"]
+mod metadata;
+
 fn io(context: &str, error: std::io::Error) -> crate::Error {
     format!("{context}: {error}").into()
 }
@@ -246,16 +249,124 @@ pub enum Destination<'a> {
     ),
 }
 
-/// One payload supplied by the caller as pinned stored bytes.
+/// Stored byte source for a published payload.
 ///
-/// Length is the slice length: there is no separate path/nbytes pair, so the
-/// bytes hashed for verification are exactly the bytes published.
+/// [`PayloadSource::Slice`] holds an already-opened pinned slice; [`PayloadSource::Path`]
+/// opens its file lazily only while verifying or installing that single payload so large
+/// publications retain an `O(1)` number of open file descriptors.
+#[derive(Clone)]
+pub enum PayloadSource {
+    Slice(Slice),
+    Path {
+        path: PathBuf,
+        offset: u64,
+        nbytes: u64,
+    },
+}
+
+impl std::fmt::Debug for PayloadSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Slice(slice) => formatter
+                .debug_struct("PayloadSource::Slice")
+                .field("offset", &slice.offset())
+                .field("nbytes", &slice.len())
+                .finish(),
+            Self::Path {
+                path,
+                offset,
+                nbytes,
+            } => formatter
+                .debug_struct("PayloadSource::Path")
+                .field("path", path)
+                .field("offset", offset)
+                .field("nbytes", nbytes)
+                .finish(),
+        }
+    }
+}
+
+impl From<Slice> for PayloadSource {
+    fn from(slice: Slice) -> Self {
+        Self::Slice(slice)
+    }
+}
+
+impl PayloadSource {
+    /// Construct a lazy path-backed source covering `[offset, offset + nbytes)`.
+    pub fn from_path(path: impl Into<PathBuf>, offset: u64, nbytes: u64) -> Self {
+        Self::Path {
+            path: path.into(),
+            offset,
+            nbytes,
+        }
+    }
+
+    /// Construct a lazy path-backed source covering `[0, nbytes)` of a raw file.
+    pub fn from_file(path: impl Into<PathBuf>, nbytes: u64) -> Self {
+        Self::from_path(path, 0, nbytes)
+    }
+
+    /// Byte length declared for this source.
+    pub fn len(&self) -> u64 {
+        match self {
+            Self::Slice(slice) => slice.len(),
+            Self::Path { nbytes, .. } => *nbytes,
+        }
+    }
+
+    /// Whether this source declares zero bytes.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Open a pinned [`Slice`] covering this source's declared byte range.
+    ///
+    /// For [`PayloadSource::Path`], the descriptor closes as soon as the returned
+    /// [`Slice`] is dropped.
+    pub fn open_slice(&self) -> Result<Slice, crate::Error> {
+        match self {
+            Self::Slice(slice) => Ok(slice.clone()),
+            Self::Path {
+                path,
+                offset,
+                nbytes,
+            } => {
+                let file = File::open(path).map_err(|e| io("open payload", e))?;
+                Slice::new(std::sync::Arc::new(file), *offset, *nbytes)
+            }
+        }
+    }
+
+    /// Compute the SHA-256 identity of these payload bytes.
+    pub fn digest(&self) -> Result<PayloadId, crate::Error> {
+        self.open_slice()?.digest()
+    }
+
+    /// Stream these payload bytes into `output`.
+    pub fn copy_to(&self, output: &mut impl Write) -> Result<(), crate::Error> {
+        self.open_slice()?.copy_to(output)
+    }
+
+    /// Borrow the already-pinned [`Slice`] when this source holds one.
+    pub fn as_slice(&self) -> Option<&Slice> {
+        match self {
+            Self::Slice(slice) => Some(slice),
+            Self::Path { .. } => None,
+        }
+    }
+}
+
+/// One payload supplied by the caller as stored bytes.
+///
+/// Length comes from `source.len()`: the bytes hashed for verification are
+/// the bytes published from that source range.
 #[derive(Clone)]
 pub struct PublishPayload {
     pub role: wire::PayloadRole,
     /// Core-relative companion path, or empty when the primary holds it.
     pub relative: String,
-    pub source: Slice,
+    pub source: PayloadSource,
     /// Identity the caller assigned from these bytes; publish refuses a mismatch.
     pub id: PayloadId,
     /// Primary tensor name for core-scoped payloads such as frontend assets.
@@ -333,7 +444,22 @@ pub fn publish(
     key: &ring::signature::Ed25519KeyPair,
     destination: Destination<'_>,
 ) -> Result<Published, crate::Error> {
-    publish_inner(request, key, destination, None)
+    publish_with(
+        request,
+        key,
+        destination,
+        &crate::startup::StartupProgress::stderr_rows(),
+    )
+}
+
+/// Publish one prepared core in the directory canonical form, reporting phases to `progress`.
+pub fn publish_with(
+    request: &PublishRequest,
+    key: &ring::signature::Ed25519KeyPair,
+    destination: Destination<'_>,
+    progress: &crate::startup::StartupProgress,
+) -> Result<Published, crate::Error> {
+    publish_inner(request, key, destination, None, progress)
 }
 
 /// Publish using immutable cached weight objects selected from a previous core.
@@ -352,7 +478,8 @@ pub fn publish_reusing_cached_weights(
             "weight reuse requires publication into the core cache",
         ));
     }
-    publish_inner(request, key, destination, Some(weights))
+    let progress = crate::startup::StartupProgress::stderr_rows();
+    publish_inner(request, key, destination, Some(weights), &progress)
 }
 
 fn publish_inner(
@@ -360,23 +487,24 @@ fn publish_inner(
     key: &ring::signature::Ed25519KeyPair,
     mut destination: Destination<'_>,
     weights: Option<&[crate::core::cache::PayloadObject]>,
+    progress: &crate::startup::StartupProgress,
 ) -> Result<Published, crate::Error> {
     if request.deployments.is_empty() {
         return Err(invalid(
             "published cores require at least one deployment",
         ));
     }
-    let progress = crate::startup::StartupProgress::stderr_rows();
     let preflight_phase = progress.phase("Validate core publication", None);
     preflight(request, &destination)?;
-    preflight_phase.finish(format!("{} deployments", request.deployments.len()));
-    let frontend_bytes = request.payloads.iter().map(|payload| payload.nbytes()).sum();
-    let frontend_phase = progress.phase("Verify frontend payloads", Some(frontend_bytes));
     let mut core = request.core.clone();
     core.format_version = schema::FORMAT_VERSION;
     core.core_id = request.core_id.to_vec();
     core.payloads.clear();
     core.deployments.clear();
+    metadata::preflight(request, &core)?;
+    preflight_phase.finish(format!("{} deployments", request.deployments.len()));
+    let frontend_bytes = request.payloads.iter().map(|payload| payload.nbytes()).sum();
+    let frontend_phase = progress.phase("Verify frontend payloads", Some(frontend_bytes));
 
     let mut catalog = schema::Catalog::new();
     let mut published: BTreeMap<PayloadId, PublishedPayload> = BTreeMap::new();
@@ -417,6 +545,7 @@ fn publish_inner(
                 payload_id: id.as_bytes().to_vec(),
                 file: String::new(),
                 tensor: tensor.clone(),
+                external_repository_id: 0,
             });
         }
         published.entry(id).or_insert(PublishedPayload {
@@ -438,16 +567,11 @@ fn publish_inner(
         let mut body = deployment.body.clone();
         body.ranks.clear();
         body.payloads.clear();
+        let mut metadata_budget = metadata::RankBudget::default();
         for rank in &deployment.ranks {
             let mut rank_body = rank.body.clone();
             rank_body.resources.clear();
             rank_body.payloads.clear();
-            if rank.resources.windows(2).any(|pair| {
-                pair[0].kind == wire::ExecutableKind::Graph
-                    && pair[1].kind == wire::ExecutableKind::Cubin
-            }) {
-                return Err(invalid("rank resources must list cubins before graphs"));
-            }
             let executable_bytes = rank.resources.iter().map(|resource| resource.nbytes).sum();
             let executable_phase = progress.phase(
                 &format!("Compress and publish rank {} executables", rank.body.rank),
@@ -532,6 +656,7 @@ fn publish_inner(
                         payload_id: id.as_bytes().to_vec(),
                         file: relative.clone(),
                         tensor: container::COMPANION_TENSOR.to_string(),
+                        external_repository_id: 0,
                     });
                     located.insert(id, ());
                 } else if published.get(&id).is_none_or(|payload| payload.nbytes != payload_len) {
@@ -614,14 +739,15 @@ fn publish_inner(
             let ranks_count =
                 u32::try_from(deployment.ranks.len()).map_err(|_| invalid("too many ranks"))?;
             schema::validate_rank(&rank_body, ranks_count, &mut catalog, &mut resource_ids)?;
+            coalesce_initializers(&mut rank_body.initializers)?;
             if rank_body.compressed_prepared_weights.is_some()
                 && let Some(weights) = super::prepared_weights::catalog(&rank_body)?
             {
                 schema::validate_rank_prepared_weights(&rank_body, &weights)?;
             }
-            coalesce_initializers(&mut rank_body.initializers)?;
             super::prepared_weights::compact(&mut rank_body)?;
             let encoded = wire::RankBody::encode_to_vec(&rank_body);
+            metadata_budget.include(&body.deployment_id, &rank_body, encoded.len(), false)?;
             body.ranks.push(wire::RankCommitment {
                 rank: rank_body.rank,
                 body_digest: crate::core::protection::sha256(&encoded).to_vec(),
@@ -657,7 +783,7 @@ fn publish_inner(
         }
         data_phase.finish(data_result(payload_bytes, reused_bytes));
         let encoded = wire::DeploymentBody::encode_to_vec(&body);
-        schema::validate_deployment(&body, &mut catalog)?;
+        schema::validate_deployment(&core, &body, &mut catalog)?;
         core.deployments.push(wire::DeploymentCommitment {
             deployment_id: body.deployment_id.clone(),
             body_digest: crate::core::protection::sha256(&encoded).to_vec(),
@@ -677,7 +803,7 @@ fn publish_inner(
     for (index, rank, body) in ranks {
         builder.rank(index, rank, body)?;
     }
-    let manifest = builder.sign(key)?;
+    let signed = builder.sign_envelope(key)?;
     let publisher = crate::runtime_core::Publisher {
         name: request
             .core
@@ -693,15 +819,18 @@ fn publish_inner(
         public_key: request.public_key,
         development: core.publisher.as_ref().is_some_and(|p| p.development),
     };
-    let verified = crate::core::protection::verify(
-        &manifest,
-        std::slice::from_ref(&publisher),
-        crate::core::protection::Selection::Deployment {
-            deployment: 0,
-            rank: None,
-        },
-    )?;
-    verified.authorize(&request.accepted)?;
+    for deployment in 0..request.deployments.len() {
+        let verified = crate::core::protection::verify_with_bodies(
+            &signed.manifest,
+            signed.body_store(),
+            std::slice::from_ref(&publisher),
+            crate::core::protection::Selection::Deployment {
+                deployment,
+                rank: None,
+            },
+        )?;
+        verified.authorize(&request.accepted)?;
+    }
     let set = wire::LocationSet {
         version: schema::FORMAT_VERSION,
         locations,
@@ -710,18 +839,20 @@ fn publish_inner(
             .iter()
             .map(|deployment| deployment.body.deployment_id.clone())
             .collect(),
+        external_repositories: vec![],
     };
     schema::validate_locations(&set)?;
-    let bytes = primary_bytes(&manifest, &set, &primary)?;
-    match &mut destination {
-        Destination::Directory(root) => write_primary(root, &bytes)?,
-        Destination::Cache(_, staging) => staging.write("model.safetensors", &bytes)?,
-    }
-    metadata_phase.finish(format!("{} metadata bytes", bytes.len()));
+    let primary_nbytes = match &mut destination {
+        Destination::Directory(root) => write_primary(root, &signed, &set, &primary)?,
+        Destination::Cache(_, staging) => {
+            write_primary_to_file(&staging.directory().join("model.safetensors"), &signed, &set, &primary)?
+        }
+    };
+    metadata_phase.finish(format!("{primary_nbytes} metadata bytes"));
     let mut published: Vec<PublishedPayload> = published.into_values().collect();
     published.sort_by(|left, right| left.id.cmp(&right.id));
     Ok(Published {
-        manifest,
+        manifest: signed.manifest,
         payloads: published,
         directory,
     })
@@ -767,16 +898,69 @@ fn staging_name(destination: &Destination<'_>, name: &str) -> PathBuf {
     }
 }
 
-fn write_primary(root: &Path, bytes: &[u8]) -> Result<(), crate::Error> {
+fn write_primary(
+    root: &Path,
+    signed: &crate::core::protection::SignedEnvelope,
+    set: &wire::LocationSet,
+    payloads: &[(String, Vec<u8>)],
+) -> Result<u64, crate::Error> {
     let temporary = root.join(".model.safetensors.tmp");
     if root.join("model.safetensors").exists() {
         return Err(invalid("primary already exists in the export directory"));
     }
-    std::fs::write(&temporary, bytes).map_err(|e| io("write staged primary", e))?;
-    std::fs::hard_link(&temporary, root.join("model.safetensors"))
-        .map_err(|e| io("publish primary", e))?;
+    let result = write_primary_to_file(&temporary, signed, set, payloads);
+    let nbytes = match result {
+        Ok(nbytes) => nbytes,
+        Err(error) => {
+            let _ = std::fs::remove_file(&temporary);
+            return Err(error);
+        }
+    };
+    if let Err(error) = std::fs::hard_link(&temporary, root.join("model.safetensors")) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(io("publish primary", error));
+    }
     std::fs::remove_file(&temporary).map_err(|e| io("remove staged primary", e))?;
-    Ok(())
+    Ok(nbytes)
+}
+
+fn write_primary_to_file(
+    path: &Path,
+    signed: &crate::core::protection::SignedEnvelope,
+    set: &wire::LocationSet,
+    payloads: &[(String, Vec<u8>)],
+) -> Result<u64, crate::Error> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| io("create staged primary", e))?;
+    let mut writer = ContainerWriter::new(&mut file, container::PAYLOAD_FORMAT)?;
+    writer.add(
+        crate::core::reader::MANIFEST,
+        signed.manifest.len() as u64,
+        Source::Bytes(signed.manifest.clone()),
+    )?;
+    let locations = wire::LocationSet::encode_to_vec(set);
+    writer.add(
+        crate::core::reader::LOCATIONS,
+        locations.len() as u64,
+        Source::Bytes(locations),
+    )?;
+    for (sha256, bytes) in &signed.external_bodies {
+        let name = crate::core::reader::external_body_tensor(sha256);
+        writer.add(&name, bytes.len() as u64, Source::Bytes(bytes.clone()))?;
+    }
+    for (name, bytes) in payloads {
+        writer.add(name, bytes.len() as u64, Source::Bytes(bytes.clone()))?;
+    }
+    writer.finish()?;
+    file.sync_all().map_err(|e| io("sync staged primary", e))?;
+    let nbytes = file
+        .metadata()
+        .map_err(|e| io("stat staged primary", e))?
+        .len();
+    Ok(nbytes)
 }
 
 fn hash_file(path: &Path, nbytes: u64) -> Result<PayloadId, crate::Error> {
@@ -944,31 +1128,6 @@ impl Destination<'_> {
     }
 }
 
-fn primary_bytes(
-    manifest: &[u8],
-    set: &wire::LocationSet,
-    payloads: &[(String, Vec<u8>)],
-) -> Result<Vec<u8>, crate::Error> {
-    let mut bytes = Vec::new();
-    let mut writer = ContainerWriter::new(&mut bytes, container::PAYLOAD_FORMAT)?;
-    writer.add(
-        crate::core::reader::MANIFEST,
-        manifest.len() as u64,
-        Source::Bytes(manifest.to_vec()),
-    )?;
-    let locations = wire::LocationSet::encode_to_vec(set);
-    writer.add(
-        crate::core::reader::LOCATIONS,
-        locations.len() as u64,
-        Source::Bytes(locations),
-    )?;
-    for (name, bytes) in payloads {
-        writer.add(name, bytes.len() as u64, Source::Bytes(bytes.clone()))?;
-    }
-    writer.finish()?;
-    Ok(bytes)
-}
-
 fn executable_role(kind: wire::ExecutableKind) -> i32 {
     match kind {
         wire::ExecutableKind::Cubin => wire::PayloadRole::Kernels as i32,
@@ -977,20 +1136,46 @@ fn executable_role(kind: wire::ExecutableKind) -> i32 {
 }
 
 impl PublishPayload {
-    fn nbytes(&self) -> u64 {
-        self.source.len()
+    /// Construct a lazy path-backed [`PublishPayload`] without opening a file descriptor.
+    pub fn from_path(
+        role: wire::PayloadRole,
+        relative: impl Into<String>,
+        path: impl Into<PathBuf>,
+        offset: u64,
+        nbytes: u64,
+        id: PayloadId,
+        tensor: Option<String>,
+    ) -> Self {
+        Self {
+            role,
+            relative: relative.into(),
+            source: PayloadSource::from_path(path, offset, nbytes),
+            id,
+            tensor,
+        }
     }
 
-    fn reader(&self) -> SliceReader<'_> {
-        SliceReader {
-            slice: &self.source,
-            position: 0,
-        }
+    fn nbytes(&self) -> u64 {
+        self.source.len()
     }
 
     fn digest(&self) -> Result<PayloadId, crate::Error> {
         self.source.digest()
     }
+}
+
+fn verify_slice(
+    slice: &Slice,
+    expected: PayloadId,
+    relative: &str,
+) -> Result<PayloadId, crate::Error> {
+    let actual = slice.digest()?;
+    if actual != expected {
+        return Err(invalid(format!(
+            "payload {relative} bytes do not match the assigned identity"
+        )));
+    }
+    Ok(actual)
 }
 
 fn verify_payload_source(payload: &PublishPayload) -> Result<PayloadId, crate::Error> {
@@ -1035,8 +1220,110 @@ fn data_result(total: u64, reused: u64) -> String {
     }
 }
 
-/// Concurrent payload checks or directory installations in one publication phase.
-const MAX_PAYLOAD_INSTALL_WORKERS: usize = 8;
+/// Maximum concurrent payload workers in one assembly or publication phase.
+pub const MAX_PAYLOAD_INSTALL_WORKERS: usize = 8;
+
+/// Execute `work(index)` across up to `max_workers` scoped threads ordered by
+/// descending `weight(index)`, returning outputs in `0..len` declared order.
+///
+/// Scheduling stops after the first worker error, panic, or thread-spawn failure
+/// so remaining queued items do not start. Single-item inputs execute inline
+/// without spawning threads.
+pub fn run_payload_workers<T, E>(
+    len: usize,
+    max_workers: usize,
+    weight: impl Fn(usize) -> u64,
+    work: impl Fn(usize) -> std::result::Result<T, E> + Sync,
+    on_spawn_error: impl FnOnce(std::io::Error) -> E,
+    on_panic: impl Fn() -> E + Sync,
+) -> std::result::Result<Vec<T>, E>
+where
+    T: Send,
+    E: Send,
+{
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |available| available.get())
+        .min(max_workers.max(1))
+        .min(len)
+        .max(1);
+    let mut order: Vec<usize> = (0..len).collect();
+    order.sort_by_key(|&index| std::cmp::Reverse(weight(index)));
+    if workers == 1 {
+        let mut results: Vec<Option<T>> = (0..len).map(|_| None).collect();
+        for index in order {
+            let run_one = std::panic::AssertUnwindSafe(|| work(index));
+            let value = std::panic::catch_unwind(run_one).unwrap_or_else(|_| Err(on_panic()))?;
+            results[index] = Some(value);
+        }
+        return Ok(results
+            .into_iter()
+            .map(|slot| slot.expect("every payload item visited"))
+            .collect());
+    }
+
+    let cursor = AtomicUsize::new(0);
+    let stopped = AtomicBool::new(false);
+    let results: Mutex<Vec<Option<T>>> = Mutex::new((0..len).map(|_| None).collect());
+    let failure: Mutex<Option<E>> = Mutex::new(None);
+    let mut spawn_error = None;
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let worker = std::thread::Builder::new().spawn_scoped(scope, || loop {
+                if stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                let Some(&index) = order.get(cursor.fetch_add(1, Ordering::Relaxed)) else {
+                    break;
+                };
+                if stopped.load(Ordering::Acquire) {
+                    break;
+                }
+                let run_one = std::panic::AssertUnwindSafe(|| work(index));
+                let outcome = std::panic::catch_unwind(run_one).unwrap_or_else(|_| Err(on_panic()));
+                match outcome {
+                    Ok(value) => {
+                        results.lock().expect("payload worker result mutex")[index] = Some(value);
+                    }
+                    Err(error) => {
+                        stopped.store(true, Ordering::Release);
+                        failure
+                            .lock()
+                            .expect("payload worker failure mutex")
+                            .get_or_insert(error);
+                        break;
+                    }
+                }
+            });
+            if let Err(error) = worker {
+                stopped.store(true, Ordering::Release);
+                spawn_error = Some(error);
+                break;
+            }
+        }
+    });
+
+    if let Some(error) = spawn_error {
+        return Err(on_spawn_error(error));
+    }
+    if let Some(error) = failure.into_inner().expect("payload worker failure mutex") {
+        return Err(error);
+    }
+    Ok(results
+        .into_inner()
+        .expect("payload worker result mutex")
+        .into_iter()
+        .map(|slot| slot.expect("every payload worker item must record a result"))
+        .collect())
+}
 
 /// Install or re-verify one data phase's payloads and record their locations
 /// in listed order. Returns the cached weight bytes linked without hashing.
@@ -1085,54 +1372,31 @@ fn install_phase_payloads(
         .iter()
         .map(|payload| located.insert(payload.id, ()).is_none())
         .collect();
-    let workers = std::thread::available_parallelism()
-        .map_or(1, |workers| workers.get())
-        .min(MAX_PAYLOAD_INSTALL_WORKERS)
-        .min(payloads.len())
-        .max(1);
-    let cursor = std::sync::atomic::AtomicUsize::new(0);
-    let results = std::sync::Mutex::new(
-        (0..payloads.len())
-            .map(|_| None)
-            .collect::<Vec<Option<Result<(), crate::Error>>>>(),
-    );
-    let mut spawn_error = None;
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            let worker = std::thread::Builder::new().spawn_scoped(scope, || loop {
-                let index = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(payload) = payloads.get(index) else {
-                    break;
-                };
-                phase.detail(format!("{} ({} bytes)", payload.relative, payload.nbytes()));
-                let result = if installs[index] {
-                    install_directory_payload(root, payload)
-                } else {
-                    verify_payload_source(payload).map(|_| ())
-                };
-                if result.is_ok() {
-                    phase.advance_bytes(payload.nbytes());
-                }
-                results.lock().expect("payload installation result mutex")[index] = Some(result);
-            });
-            if let Err(error) = worker {
-                spawn_error = Some(error);
-                break;
+    run_payload_workers(
+        payloads.len(),
+        MAX_PAYLOAD_INSTALL_WORKERS,
+        |index| payloads[index].nbytes(),
+        |index| {
+            let payload = &payloads[index];
+            phase.detail(format!("{} ({} bytes)", payload.relative, payload.nbytes()));
+            if installs[index] {
+                install_directory_payload(root, payload)?;
+            } else {
+                verify_payload_source(payload)?;
             }
-        }
-    });
-    if let Some(error) = spawn_error {
-        return Err(invalid(format!("spawn payload installer: {error}")));
-    }
-    for result in results.into_inner().expect("payload installation result mutex") {
-        result.expect("every payload installation worker must record a result")?;
-    }
+            phase.advance_bytes(payload.nbytes());
+            Ok(())
+        },
+        |error| invalid(format!("spawn payload installer: {error}")),
+        || invalid("payload installer worker panicked"),
+    )?;
     for (payload, install) in payloads.iter().zip(installs) {
         if install {
             locations.push(wire::PayloadLocation {
                 payload_id: payload.id.as_bytes().to_vec(),
                 file: payload.relative.clone(),
                 tensor: container::COMPANION_TENSOR.to_string(),
+                external_repository_id: 0,
             });
         }
     }
@@ -1163,91 +1427,61 @@ fn install_cache_phase_payloads(
     phase: &crate::startup::Phase,
 ) -> Result<u64, crate::Error> {
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     let mut seen: std::collections::BTreeSet<_> = located.keys().copied().collect();
     let installs: Vec<_> = payloads
         .iter()
         .map(|payload| seen.insert(payload.id))
         .collect();
-    let mut order: Vec<usize> = (0..payloads.len()).collect();
-    order.sort_by_key(|&index| std::cmp::Reverse(payloads[index].nbytes()));
-    let workers = std::thread::available_parallelism()
-        .map_or(1, |workers| workers.get())
-        .min(MAX_PAYLOAD_INSTALL_WORKERS)
-        .min(payloads.len())
-        .max(1);
     let staging = Mutex::new(staging);
     let reused_bytes = AtomicU64::new(0);
-    let cursor = AtomicUsize::new(0);
-    let failure: Mutex<Option<crate::Error>> = Mutex::new(None);
-    let publish = |index: usize| -> Result<(), crate::Error> {
-        let payload = &payloads[index];
-        phase.detail(format!("{} ({} bytes)", payload.relative, payload.nbytes()));
-        let object = match reused_weight(payload, weights)? {
-            Some(object) => {
-                reused_bytes.fetch_add(payload.nbytes(), Ordering::Relaxed);
-                installs[index].then(|| object.clone())
-            }
-            None => {
-                verify_payload_source(payload)?;
-                if installs[index] {
-                    Some(resolve_cache_object(root, payload, no_weights && is_weight(payload))?)
-                } else {
-                    None
+    run_payload_workers(
+        payloads.len(),
+        MAX_PAYLOAD_INSTALL_WORKERS,
+        |index| payloads[index].nbytes(),
+        |index| {
+            let payload = &payloads[index];
+            phase.detail(format!("{} ({} bytes)", payload.relative, payload.nbytes()));
+            let object = match reused_weight(payload, weights)? {
+                Some(object) => {
+                    reused_bytes.fetch_add(payload.nbytes(), Ordering::Relaxed);
+                    installs[index].then(|| object.clone())
                 }
-            }
-        };
-        if let Some(object) = object {
-            staging
-                .lock()
-                .map_err(|_| invalid("cache staging lock poisoned"))?
-                .link(&object, &payload.relative)?;
-        }
-        phase.advance_bytes(payload.nbytes());
-        Ok(())
-    };
-    let mut spawn_error = None;
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            let worker = std::thread::Builder::new().spawn_scoped(scope, || loop {
-                if failure.lock().expect("cache payload worker mutex").is_some() {
-                    break;
+                None => {
+                    let slice = payload.source.open_slice()?;
+                    verify_slice(&slice, payload.id, &payload.relative)?;
+                    if installs[index] {
+                        Some(resolve_cache_object_from_slice(
+                            root,
+                            payload,
+                            &slice,
+                            no_weights && is_weight(payload),
+                        )?)
+                    } else {
+                        None
+                    }
                 }
-                let Some(&index) = order.get(cursor.fetch_add(1, Ordering::Relaxed)) else {
-                    break;
-                };
-                // A panic stops new payloads like any other error.
-                let publish_one = std::panic::AssertUnwindSafe(|| publish(index));
-                let result = std::panic::catch_unwind(publish_one)
-                    .unwrap_or_else(|_| Err(invalid("cache payload worker panicked")));
-                if let Err(error) = result {
-                    failure.lock().expect("cache payload worker mutex").get_or_insert(error);
-                    break;
-                }
-            });
-            if let Err(error) = worker {
-                failure
+            };
+            if let Some(object) = object {
+                staging
                     .lock()
-                    .expect("cache payload worker mutex")
-                    .get_or_insert(invalid("cache payload worker stopped"));
-                spawn_error = Some(error);
-                break;
+                    .map_err(|_| invalid("cache staging lock poisoned"))?
+                    .link(&object, &payload.relative)?;
             }
-        }
-    });
-    if let Some(error) = spawn_error {
-        return Err(invalid(format!("spawn cache payload worker: {error}")));
-    }
-    if let Some(error) = failure.into_inner().expect("cache payload worker mutex") {
-        return Err(error);
-    }
+            phase.advance_bytes(payload.nbytes());
+            Ok(())
+        },
+        |error| invalid(format!("spawn cache payload worker: {error}")),
+        || invalid("cache payload worker panicked"),
+    )?;
     for (payload, install) in payloads.iter().zip(installs) {
         if install {
             locations.push(wire::PayloadLocation {
                 payload_id: payload.id.as_bytes().to_vec(),
                 file: payload.relative.clone(),
                 tensor: container::COMPANION_TENSOR.to_string(),
+                external_repository_id: 0,
             });
             located.insert(payload.id, ());
         }
@@ -1262,9 +1496,20 @@ fn is_weight(payload: &PublishPayload) -> bool {
 /// The cache object for a payload whose source was already hashed: an existing
 /// object is checked against its identity, a missing one is inserted unless the
 /// export omits weights, which must already be cached.
+#[cfg_attr(not(test), allow(dead_code))]
 fn resolve_cache_object(
     root: &crate::core::cache::Root,
     payload: &PublishPayload,
+    cached_only: bool,
+) -> Result<crate::core::cache::PayloadObject, crate::Error> {
+    let slice = payload.source.open_slice()?;
+    resolve_cache_object_from_slice(root, payload, &slice, cached_only)
+}
+
+fn resolve_cache_object_from_slice(
+    root: &crate::core::cache::Root,
+    payload: &PublishPayload,
+    source_slice: &Slice,
     cached_only: bool,
 ) -> Result<crate::core::cache::PayloadObject, crate::Error> {
     match root.payload(payload.id)? {
@@ -1277,7 +1522,7 @@ fn resolve_cache_object(
             }
             // The object name is not evidence: hash the cached bytes, unless
             // they are the very source bytes just hashed against this identity.
-            if !same_bytes(object.slice(), &payload.source) && object.slice().digest()? != payload.id {
+            if !same_bytes(object.slice(), source_slice) && object.slice().digest()? != payload.id {
                 return Err(invalid(format!(
                     "cached payload {} bytes do not match their identity",
                     payload.id,
@@ -1290,7 +1535,11 @@ fn resolve_cache_object(
             payload.id, payload.relative,
         ))),
         None => {
-            let object = root.insert_payload(payload.id, payload.nbytes(), payload.reader())?;
+            let reader = SliceReader {
+                slice: source_slice,
+                position: 0,
+            };
+            let object = root.insert_payload(payload.id, payload.nbytes(), reader)?;
             if object.id() != payload.id {
                 return Err(invalid("cache payload identity differs from the signed identity"));
             }
@@ -1332,12 +1581,18 @@ fn reused_weight<'a>(
     if !weights.iter().any(|object| object.id() == payload.id) {
         return Ok(None);
     }
+    let Some(source_slice) = payload.source.as_slice() else {
+        return Err(invalid(format!(
+            "reused weight {} does not reference its leased cache object",
+            payload.relative,
+        )));
+    };
     let object = weights
         .iter()
         .find(|object| {
             object.id() == payload.id
-                && std::sync::Arc::ptr_eq(object.file(), payload.source.file())
-                && object.slice().offset() == payload.source.offset()
+                && std::sync::Arc::ptr_eq(object.file(), source_slice.file())
+                && object.slice().offset() == source_slice.offset()
                 && object.length() == payload.nbytes()
         })
         .ok_or_else(|| {
@@ -1366,6 +1621,7 @@ fn reuse_weight(
             payload_id: payload.id.as_bytes().to_vec(),
             file: payload.relative.clone(),
             tensor: container::COMPANION_TENSOR.to_string(),
+            external_repository_id: 0,
         });
     }
     Ok(true)
@@ -1414,6 +1670,7 @@ fn install_payload(
                     payload_id: payload.id.as_bytes().to_vec(),
                     file: payload.relative.clone(),
                     tensor: container::COMPANION_TENSOR.to_string(),
+                    external_repository_id: 0,
                 });
             }
             Destination::Directory(_) => {
@@ -1428,6 +1685,7 @@ fn install_payload(
             payload_id: payload.id.as_bytes().to_vec(),
             file: payload.relative.clone(),
             tensor: container::COMPANION_TENSOR.to_string(),
+            external_repository_id: 0,
         });
     }
     Ok(payload.id)
@@ -1444,7 +1702,7 @@ fn install_path_bytes(
     let payload = PublishPayload {
         role: wire::PayloadRole::Kernels,
         relative: relative.to_string(),
-        source: pin_file(source, nbytes)?,
+        source: PayloadSource::from_file(source, nbytes),
         id,
         tensor: None,
     };
@@ -1458,7 +1716,8 @@ fn install_payload_bytes(
     match destination {
         Destination::Directory(root) => install_directory_payload(root, payload)?,
         Destination::Cache(root, staging) => {
-            verify_payload_source(payload)?;
+            let slice = payload.source.open_slice()?;
+            verify_slice(&slice, payload.id, &payload.relative)?;
             // Reuse an already installed object instead of capturing a duplicate
             // wrapper. The caller's fresh bytes are still hashed, so a cache hit
             // never substitutes for verification of the payload being published.
@@ -1481,8 +1740,11 @@ fn install_payload_bytes(
                     object
                 }
                 None => {
-                    let object =
-                        root.insert_payload(payload.id, payload.nbytes(), payload.reader())?;
+                    let reader = SliceReader {
+                        slice: &slice,
+                        position: 0,
+                    };
+                    let object = root.insert_payload(payload.id, payload.nbytes(), reader)?;
                     if object.id() != payload.id {
                         return Err(invalid(
                             "cache payload identity differs from the signed identity",
@@ -1500,11 +1762,12 @@ fn install_payload_bytes(
 /// Install one payload into a directory core, verifying the published bytes.
 fn install_directory_payload(root: &Path, payload: &PublishPayload) -> Result<(), crate::Error> {
     let path = root.join(&payload.relative);
-    if container::link_companion(&payload.source, payload.id, &path, &payload.relative)? {
+    let slice = payload.source.open_slice()?;
+    if container::link_companion(&slice, payload.id, &path, &payload.relative)? {
         return Ok(());
     }
-    verify_payload_source(payload)?;
-    write_verified_companion(root, &payload.relative, payload)
+    verify_slice(&slice, payload.id, &payload.relative)?;
+    write_verified_companion(root, &payload.relative, payload.id, &slice)
 }
 
 /// Stream one payload into its companion wrapper, then verify the bytes that
@@ -1513,15 +1776,18 @@ fn install_directory_payload(root: &Path, payload: &PublishPayload) -> Result<()
 fn write_verified_companion(
     directory: &Path,
     relative: &str,
-    payload: &PublishPayload,
+    id: PayloadId,
+    source: &Slice,
 ) -> Result<(), crate::Error> {
-    let nbytes = payload.nbytes();
-    let id = payload.id;
+    let nbytes = source.len();
     let path = directory.join(relative);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| io("create payload directory", e))?;
     }
-    let mut input = payload.reader();
+    let mut input = SliceReader {
+        slice: source,
+        position: 0,
+    };
     let mut output = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1646,6 +1912,54 @@ mod tests {
         path
     }
 
+    #[test]
+    fn metadata_preflight_rejects_before_opening_sources_or_staging() {
+        use wire::ExecutableKind::{Cubin, Graph};
+        let root = scratch("metadata-preflight");
+        let key = ring::signature::Ed25519KeyPair::from_seed_unchecked(&[3; 32]).unwrap();
+        let resource = |kind, nbytes| PublishResource {
+            kind, nbytes, path: root.join("absent-executable"),
+        };
+        let rank = |rank, decoded_nbytes| PublishRank {
+            body: wire::RankBody {
+                rank, deployment_id: "device".into(),
+                compressed_prepared_weights: Some(wire::CompressedPreparedWeightCatalog {
+                    decoded_nbytes, zstd: vec![1],
+                }),
+                ..Default::default()
+            },
+            payloads: vec![], resources: vec![resource(Cubin, 32)],
+        };
+        let mut request = PublishRequest {
+            core: Default::default(), core_id: [1; 32], public_key: [2; 32],
+            accepted: "example".into(), no_weights: false,
+            payloads: vec![PublishPayload::from_path(wire::PayloadRole::Weights, "",
+                root.join("absent-frontend"), 0, 1, PayloadId::of(b"x"), Some("frontend.tokenizer".into()))],
+            deployments: vec![PublishDeployment {
+                body: wire::DeploymentBody { deployment_id: "device".into(), ..Default::default() },
+                payloads: vec![], ranks: (0..9).map(|i| rank(i, 120 << 20)).collect(),
+            }],
+        };
+        let reject = |request: &PublishRequest, expected: &str| {
+            let err = publish(request, &key, Destination::Directory(&root)).unwrap_err();
+            assert!(err.to_string().contains(expected), "{err}");
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        };
+        reject(&request, "deployment device reconstructed rank metadata through rank 8");
+        request.deployments[0].ranks = vec![rank(0, schema::MAX_BODY as u64)];
+        reject(&request, "reconstructed rank body exceeds its limit");
+        request.deployments[0].ranks[0].body.compressed_prepared_weights = None;
+        request.deployments[0].ranks[0].resources = vec![resource(Graph, 1), resource(Cubin, 1)];
+        reject(&request, "cubins before graphs");
+        for nbytes in [0, (4 << 40) + 1] {
+            request.deployments[0].ranks[0].resources = vec![resource(Cubin, nbytes)];
+            reject(&request, "invalid executable decoded length");
+        }
+        request.deployments[0].ranks[0].resources = vec![resource(Cubin, 4 << 40), resource(Graph, 1)];
+        metadata::preflight(&request, &request.core).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn same_bytes_requires_the_same_file_span() {
@@ -1674,11 +1988,14 @@ mod tests {
         let payload = PublishPayload {
             role: wire::PayloadRole::Weights,
             relative: "deployments/sm120-tp1/shared/table.safetensors".into(),
-            source: object.slice().clone(),
+            source: object.slice().clone().into(),
             id,
             tensor: None,
         };
-        assert!(same_bytes(root.payload(id).unwrap().unwrap().slice(), &payload.source));
+        assert!(same_bytes(
+            root.payload(id).unwrap().unwrap().slice(),
+            payload.source.as_slice().unwrap()
+        ));
         let (resolved, read) = container::count_payload_reads(&[object.path().to_path_buf()], || {
             resolve_cache_object(&root, &payload, false)
         });
@@ -1988,7 +2305,7 @@ mod tests {
         let payload = PublishPayload {
             role: wire::PayloadRole::Weights,
             relative: "weights/weight.safetensors".into(),
-            source: pin_file(&path, bytes.len() as u64).unwrap(),
+            source: pin_file(&path, bytes.len() as u64).unwrap().into(),
             id,
             tensor: None,
         };
@@ -2014,7 +2331,7 @@ mod tests {
         let state_payload = PublishPayload {
             role: wire::PayloadRole::InitialState,
             relative: "state/initial.safetensors".into(),
-            source: pin_file(&state_path, state.len() as u64).unwrap(),
+            source: pin_file(&state_path, state.len() as u64).unwrap().into(),
             id: state_id,
             tensor: None,
         };
@@ -2046,7 +2363,7 @@ mod tests {
         let payload = PublishPayload {
             role: wire::PayloadRole::Weights,
             relative: "weights/weight.safetensors".into(),
-            source,
+            source: source.into(),
             id,
             tensor: None,
         };
@@ -2122,7 +2439,8 @@ mod tests {
             source: container::Container::open_pinned(file)
                 .unwrap()
                 .tensor(container::COMPANION_TENSOR)
-                .unwrap(),
+                .unwrap()
+                .into(),
             id,
             tensor: None,
         }
@@ -2177,7 +2495,7 @@ mod tests {
         let payload = PublishPayload {
             role: wire::PayloadRole::Weights,
             relative: "weights/raw.safetensors".into(),
-            source: pin_file(&source_path, bytes.len() as u64).unwrap(),
+            source: pin_file(&source_path, bytes.len() as u64).unwrap().into(),
             id,
             tensor: None,
         };
@@ -2230,7 +2548,7 @@ mod tests {
         let payload = |relative: &str, path: &Path| PublishPayload {
             role: wire::PayloadRole::Weights,
             relative: relative.into(),
-            source: pin_file(path, bytes.len() as u64).unwrap(),
+            source: pin_file(path, bytes.len() as u64).unwrap().into(),
             id,
             tensor: None,
         };
@@ -2277,6 +2595,8 @@ mod tests {
                             node_count: 1,
                             edge_count: 0,
                             functions: vec![],
+                            min_compute_sms: 0,
+                            max_cluster_size: 0,
                         }],
                         ..Default::default()
                     },
@@ -2340,7 +2660,7 @@ mod tests {
         let payload = |role, path: &std::path::PathBuf, id, bytes: &[u8]| PublishPayload {
             role,
             relative: format!("weights/{}", path.file_name().unwrap().to_string_lossy()),
-            source: pin_file(path, bytes.len() as u64).unwrap(),
+            source: pin_file(path, bytes.len() as u64).unwrap().into(),
             id,
             tensor: None,
         };
@@ -2413,6 +2733,8 @@ mod tests {
                             node_count: 1,
                             edge_count: 0,
                             functions: vec![0],
+                            min_compute_sms: 0,
+                            max_cluster_size: 0,
                         }],
                         allocations: vec![wire::Allocation {
                             name: "device-0".into(),
@@ -2468,7 +2790,7 @@ mod tests {
         let weight = request.deployments[0].ranks[0].payloads.iter_mut()
             .find(|payload| payload.role == wire::PayloadRole::Weights).unwrap();
         let live_source = weight.source.clone();
-        weight.source = object.slice().clone();
+        weight.source = object.slice().clone().into();
         let mut fast = root.stage("model", "reuse").unwrap();
         publish_reusing_cached_weights(&request, &key, Destination::Cache(&root, &mut fast), &[object.clone()]).unwrap();
 
@@ -2479,7 +2801,7 @@ mod tests {
         assert!(error.to_string().contains("leased cache object"), "{error}");
 
         request.deployments[0].ranks[0].payloads.iter_mut()
-            .find(|payload| payload.role == wire::PayloadRole::Weights).unwrap().source = object.slice().clone();
+            .find(|payload| payload.role == wire::PayloadRole::Weights).unwrap().source = object.slice().clone().into();
         std::fs::write(&state_path, vec![0xff; state_bytes.len()]).unwrap();
         let mut changed_state = root.stage("model", "changed-state").unwrap();
         let error = publish_reusing_cached_weights(&request, &key, Destination::Cache(&root, &mut changed_state), &[object]).unwrap_err();
@@ -2587,7 +2909,7 @@ mod tests {
                     payloads: vec![PublishPayload {
                         role: wire::PayloadRole::Weights,
                         relative: "weights/layer-000.safetensors".into(),
-                        source: pin_file(&path, bytes.len() as u64).unwrap(),
+                        source: pin_file(&path, bytes.len() as u64).unwrap().into(),
                         id: PayloadId::of(b"other"),
                         tensor: None,
                     }],
@@ -2771,6 +3093,7 @@ mod tests {
                     }),
                 },
             ],
+            strided_initializers: vec![],
             payloads: vec![],
             resources: vec![],
             modules: vec![wire::Module {
@@ -2791,6 +3114,8 @@ mod tests {
                 node_count: 1,
                 edge_count: 0,
                 functions: vec![0],
+                min_compute_sms: 0,
+                max_cluster_size: 0,
             }],
             events: vec![],
             peers: vec![],
@@ -2798,13 +3123,14 @@ mod tests {
             roce: None,
             prepared_weights: None,
             compressed_prepared_weights: None,
+            external_extents: vec![],
         };
         let request = PublishRequest {
             core,
             payloads: vec![PublishPayload {
                 role: wire::PayloadRole::Frontend,
                 relative: String::new(),
-                source: pin_file(&frontend_path, tokenizer.len() as u64).unwrap(),
+                source: pin_file(&frontend_path, tokenizer.len() as u64).unwrap().into(),
                 id: frontend_id,
                 tensor: Some("frontend.tokenizer".into()),
             }],
@@ -2822,7 +3148,7 @@ mod tests {
                     payloads: vec![PublishPayload {
                         role: wire::PayloadRole::Weights,
                         relative: "weights/layer-000.safetensors".into(),
-                        source: pin_file(&weight_path, weight_bytes.len() as u64).unwrap(),
+                        source: pin_file(&weight_path, weight_bytes.len() as u64).unwrap().into(),
                         id,
                         tensor: None,
                     }],
@@ -3142,5 +3468,377 @@ mod tests {
             sources: vec![part],
         }];
         assert!(assemble(&output, &ranks).is_err());
+    }
+
+    #[test]
+    fn run_payload_workers_orders_handles_errors_and_catches_panics() {
+        use std::sync::Mutex;
+
+        let empty = run_payload_workers::<usize, String>(
+            0,
+            MAX_PAYLOAD_INSTALL_WORKERS,
+            |_| 0,
+            |index| Ok(index),
+            |err| format!("spawn: {err}"),
+            || "panic".to_string(),
+        )
+        .unwrap();
+        assert!(empty.is_empty());
+
+        // Single-worker path: visits items largest-first, returns declared order,
+        // halts on first error, and converts panics through on_panic.
+        let weights = [10u64, 40, 20, 30];
+        let visited = Mutex::new(Vec::new());
+        let outputs = run_payload_workers::<usize, String>(
+            weights.len(),
+            1,
+            |index| weights[index],
+            |index| {
+                visited.lock().unwrap().push(index);
+                Ok(index * 10)
+            },
+            |err| format!("spawn: {err}"),
+            || "panic".to_string(),
+        )
+        .unwrap();
+        assert_eq!(*visited.lock().unwrap(), vec![1, 3, 2, 0]);
+        assert_eq!(outputs, vec![0, 10, 20, 30]);
+
+        let visited_before_err = Mutex::new(Vec::new());
+        let err = run_payload_workers::<usize, String>(
+            weights.len(),
+            1,
+            |index| weights[index],
+            |index| {
+                visited_before_err.lock().unwrap().push(index);
+                if index == 3 {
+                    return Err("failed at 3".to_string());
+                }
+                Ok(index)
+            },
+            |err| format!("spawn: {err}"),
+            || "panic".to_string(),
+        )
+        .unwrap_err();
+        assert_eq!(err, "failed at 3");
+        assert_eq!(*visited_before_err.lock().unwrap(), vec![1, 3]);
+
+        let visited_before_panic = Mutex::new(Vec::new());
+        let panic_err = run_payload_workers::<usize, String>(
+            weights.len(),
+            1,
+            |index| weights[index],
+            |index| {
+                visited_before_panic.lock().unwrap().push(index);
+                if index == 3 {
+                    panic!("simulated single-worker panic");
+                }
+                Ok(index)
+            },
+            |err| format!("spawn: {err}"),
+            || "worker panicked".to_string(),
+        )
+        .unwrap_err();
+        assert_eq!(panic_err, "worker panicked");
+        assert_eq!(*visited_before_panic.lock().unwrap(), vec![1, 3]);
+
+        // Multi-worker path: restores declared 0..len output order and handles
+        // both errors and panics without unwinding.
+        let multi_weights = [1u64, 8, 2, 7, 3, 6, 4, 5];
+        let multi_out = run_payload_workers::<usize, String>(
+            multi_weights.len(),
+            4,
+            |index| multi_weights[index],
+            |index| Ok(index + 100),
+            |err| format!("spawn: {err}"),
+            || "panic".to_string(),
+        )
+        .unwrap();
+        assert_eq!(multi_out, (100..108).collect::<Vec<_>>());
+
+        let multi_err = run_payload_workers::<usize, String>(
+            multi_weights.len(),
+            4,
+            |index| multi_weights[index],
+            |index| {
+                if index == 1 {
+                    return Err("multi failure".to_string());
+                }
+                Ok(index)
+            },
+            |err| format!("spawn: {err}"),
+            || "panic".to_string(),
+        )
+        .unwrap_err();
+        assert_eq!(multi_err, "multi failure");
+
+        let multi_panic = run_payload_workers::<usize, String>(
+            multi_weights.len(),
+            4,
+            |index| multi_weights[index],
+            |index| {
+                if index == 1 {
+                    panic!("simulated multi-worker panic");
+                }
+                Ok(index)
+            },
+            |err| format!("spawn: {err}"),
+            || "multi panic caught".to_string(),
+        )
+        .unwrap_err();
+        assert_eq!(multi_panic, "multi panic caught");
+    }
+
+    #[test]
+    fn lazy_path_sources_publish_1500_companions_with_o1_open_fds() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        let work = scratch("lazy-1500-path-sources");
+        let raw_dir = work.join("raw");
+        let wrapped_dir = work.join("wrapped");
+        let out_dir = work.join("out");
+        std::fs::create_dir_all(&raw_dir).unwrap();
+        std::fs::create_dir_all(&wrapped_dir).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        #[cfg(target_os = "linux")]
+        let canonical_work = std::fs::canonicalize(&work).unwrap();
+        #[cfg(target_os = "linux")]
+        fn open_fds_in_work(prefix: &Path) -> usize {
+            std::fs::read_dir("/proc/self/fd")
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .filter(|entry| {
+                            std::fs::read_link(entry.path())
+                                .is_ok_and(|target| target.starts_with(prefix))
+                        })
+                        .count()
+                })
+                .unwrap_or(0)
+        }
+
+        let total = 1_500usize;
+        let payload_len = 64u64;
+        let mut payloads = Vec::with_capacity(total);
+        let mut initializers = Vec::with_capacity(total);
+        let mut expected_bytes: Vec<(String, PayloadId, Option<PathBuf>)> = Vec::with_capacity(total);
+
+        for idx in 0..total {
+            let mut bytes = vec![0u8; payload_len as usize];
+            let idx_bytes = (idx as u64).to_le_bytes();
+            bytes[..8].copy_from_slice(&idx_bytes);
+            for (b_idx, slot) in bytes[8..].iter_mut().enumerate() {
+                *slot = ((idx.wrapping_mul(131) ^ (idx >> 8) + b_idx * 17 + 7) & 0xff) as u8;
+            }
+            let id = PayloadId::of(&bytes);
+            let relative = format!("weights/shard-{:02}/atom-{:04}.safetensors", idx % 4, idx);
+            if idx % 2 == 0 {
+                // Pre-wrapped single-tensor companion: exercised through hardlink fast path.
+                let wrapped_path = wrapped_dir.join(format!("atom-{idx:04}.safetensors"));
+                let mut file = File::create(&wrapped_path).unwrap();
+                let mut writer = ContainerWriter::new(&mut file, container::PAYLOAD_FORMAT).unwrap();
+                writer
+                    .add(
+                        container::COMPANION_TENSOR,
+                        payload_len,
+                        Source::Bytes(bytes),
+                    )
+                    .unwrap();
+                writer.finish().unwrap();
+                drop(file);
+                let offset = container_base(&wrapped_path).unwrap();
+                payloads.push(PublishPayload::from_path(
+                    wire::PayloadRole::Weights,
+                    relative.clone(),
+                    wrapped_path.clone(),
+                    offset,
+                    payload_len,
+                    id,
+                    None,
+                ));
+                expected_bytes.push((relative, id, Some(wrapped_path)));
+            } else {
+                // Raw byte file: exercised through streaming companion-wrap path.
+                let raw_path = raw_dir.join(format!("atom-{idx:04}.bin"));
+                std::fs::write(&raw_path, &bytes).unwrap();
+                payloads.push(PublishPayload::from_path(
+                    wire::PayloadRole::Weights,
+                    relative.clone(),
+                    raw_path,
+                    0,
+                    payload_len,
+                    id,
+                    None,
+                ));
+                expected_bytes.push((relative, id, None));
+            }
+            initializers.push(wire::Initializer {
+                allocation: "device-0".into(),
+                destination_offset: (idx as u64) * payload_len,
+                source: Some(wire::PayloadUse {
+                    slice: Some(wire::PayloadSlice {
+                        payload_id: id.as_bytes().to_vec(),
+                        offset: 0,
+                        nbytes: payload_len,
+                    }),
+                    role: wire::PayloadRole::Weights as i32,
+                }),
+            });
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            let held_fds = open_fds_in_work(&canonical_work);
+            assert_eq!(
+                held_fds, 0,
+                "constructing 1,500 PayloadSource::Path payloads must hold zero open FDs in the workspace"
+            );
+        }
+
+        let graph_path = work.join("graph.bin");
+        std::fs::write(&graph_path, b"lazy-graph").unwrap();
+
+        let key_bytes =
+            ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
+                .unwrap();
+        let key = ring::signature::Ed25519KeyPair::from_pkcs8(key_bytes.as_ref()).unwrap();
+        let public_key: [u8; 32] = ring::signature::KeyPair::public_key(&key)
+            .as_ref()
+            .try_into()
+            .unwrap();
+
+        let request = PublishRequest {
+            core: wire::CoreBody {
+                model_identity: "example/lazy-path-1500".into(),
+                hardware_identity: "sm120".into(),
+                frontend: Some(Default::default()),
+                sampling_defaults: Some(Default::default()),
+                publisher: Some(wire::PublisherMetadata {
+                    namespace: "example".into(),
+                    official_source: "https://huggingface.co/example/lazy".into(),
+                    license_name: "Example".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            payloads: vec![],
+            deployments: vec![PublishDeployment {
+                body: wire::DeploymentBody {
+                    deployment_id: "sm120-tp1".into(),
+                    architecture: vec![12, 0],
+                    tensor_parallel: 1,
+                    contract: Some(crate::runtime_core::wire::ServingContract::default()),
+                    ..Default::default()
+                },
+                ranks: vec![PublishRank {
+                    body: wire::RankBody {
+                        rank: 0,
+                        deployment_id: "sm120-tp1".into(),
+                        context: Some(Default::default()),
+                        allocations: vec![wire::Allocation {
+                            name: "device-0".into(),
+                            nbytes: (total as u64) * payload_len,
+                            alignment: 4096,
+                            ..Default::default()
+                        }],
+                        initializers,
+                        graphs: vec![wire::Graph {
+                            name: "decode".into(),
+                            resource: 0,
+                            node_count: 1,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    payloads,
+                    resources: vec![PublishResource {
+                        kind: wire::ExecutableKind::Graph,
+                        path: graph_path,
+                        nbytes: 10,
+                    }],
+                }],
+                payloads: vec![],
+            }],
+            core_id: [91u8; 32],
+            public_key,
+            accepted: "example".into(),
+            no_weights: false,
+        };
+
+        let stop_monitor = Arc::new(AtomicBool::new(false));
+        let peak_fds = Arc::new(AtomicUsize::new(0));
+        #[cfg(target_os = "linux")]
+        let monitor = {
+            let stop = stop_monitor.clone();
+            let peak = peak_fds.clone();
+            let prefix = canonical_work.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    let count = open_fds_in_work(&prefix);
+                    peak.fetch_max(count, Ordering::Relaxed);
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            })
+        };
+
+        let published = publish(&request, &key, Destination::Directory(&out_dir)).unwrap();
+        stop_monitor.store(true, Ordering::Release);
+        #[cfg(target_os = "linux")]
+        {
+            monitor.join().unwrap();
+            let peak = peak_fds.load(Ordering::Relaxed);
+            let max_expected_fds = MAX_PAYLOAD_INSTALL_WORKERS * 4;
+            assert!(
+                peak <= max_expected_fds,
+                "publishing 1,500 lazy path payloads must stay O(1) in open FDs (peak={peak}, limit={max_expected_fds})"
+            );
+            assert_eq!(
+                open_fds_in_work(&canonical_work),
+                0,
+                "all companion file descriptors must be dropped after publish completes"
+            );
+        }
+
+        // All 1,500 weight companions + 1 graph companion published.
+        assert_eq!(published.payloads.len(), total + 1);
+        for (idx, (relative, expected_id, wrapped_src)) in expected_bytes.iter().enumerate() {
+            let dest = out_dir.join(relative);
+            assert!(dest.is_file(), "missing companion #{idx}: {relative}");
+            // Verify hardlink inode sharing for pre-wrapped companions on Linux, and SHA-256 on sample + boundaries.
+            #[cfg(target_os = "linux")]
+            if let Some(src) = wrapped_src {
+                use std::os::unix::fs::MetadataExt;
+                let src_meta = std::fs::metadata(src).unwrap();
+                let dst_meta = std::fs::metadata(&dest).unwrap();
+                assert_eq!(
+                    (src_meta.dev(), src_meta.ino()),
+                    (dst_meta.dev(), dst_meta.ino()),
+                    "pre-wrapped companion #{idx} must be hardlinked"
+                );
+            }
+            if idx < 16 || idx >= total - 16 || idx % 61 == 0 {
+                let container = container::Container::open(&dest).unwrap();
+                let slice = container.tensor(container::COMPANION_TENSOR).unwrap();
+                assert_eq!(slice.digest().unwrap(), *expected_id);
+            }
+        }
+
+        // Verify lazy PayloadSource::Path rejects a mutated source file on publish.
+        let bad_dir = work.join("out-corrupt");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        let mutated_raw = raw_dir.join("atom-0001.bin");
+        let mut bad_bytes = std::fs::read(&mutated_raw).unwrap();
+        bad_bytes[0] ^= 0xff;
+        std::fs::write(&mutated_raw, &bad_bytes).unwrap();
+        let err = publish(&request, &key, Destination::Directory(&bad_dir))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("do not match"), "unexpected error: {err}");
+
+        let _ = std::fs::remove_dir_all(&work);
     }
 }

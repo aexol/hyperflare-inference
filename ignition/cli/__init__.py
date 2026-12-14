@@ -64,6 +64,11 @@ def _add_preparation_base_arguments(subparser: argparse.ArgumentParser, *, comma
         if hosts is None:
             hosts = subparser.add_argument_group("multi-host tensor parallelism")
         hosts.add_argument(
+            "--checkpoint-token-file", type=Path, metavar="PATH",
+            help="private file holding the shared multi-host preparation token"
+                 " (overrides [preparation] checkpoint_token_file)",
+        )
+        hosts.add_argument(
             "--transfer-streams", type=int, choices=range(1, 65), metavar="N",
             help="checkpoint and export fabric TCP streams per peer, 1..64 (default: 8)",
         )
@@ -87,7 +92,7 @@ def _parser(*, recipes=(), prog="ignition", recipe=None, checkpoint=None) -> arg
     recipes = tuple(recipes)
     parser = argparse.ArgumentParser(
         prog=prog, allow_abbrev=False,
-        description="Prepare native runtime cores for NVIDIA SM103, SM120, and SM121 GPUs.",
+        description="Prepare native runtime cores for NVIDIA SM87, SM103, SM110, SM120, and SM121 GPUs.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=catalog_epilog(recipes=recipes, prog=prog),
     )
@@ -113,6 +118,16 @@ def _parser(*, recipes=(), prog="ignition", recipe=None, checkpoint=None) -> arg
                            help="public publisher profile authenticating the cached weight source")
     exporting.add_argument("--repo-id", metavar="NAMESPACE/REPOSITORY",
                            help="Hugging Face target used to organize local exports (default: recipe target)")
+    exporting.add_argument("--tp", metavar="N[,N...]",
+                           help="comma-separated tensor-parallel sizes to export into one shared core, e.g. 1,2,4")
+    exporting.add_argument("--fail-on-divergence", action="store_true",
+                           help="fail unified multi-TP export if any shared or partitioned tensor diverges across deployments")
+    exporting.add_argument("--_export-destination", dest="export_destination", type=Path,
+                           help=argparse.SUPPRESS)
+    exporting.add_argument("--_lcm-shards", dest="lcm_shards", type=int,
+                           help=argparse.SUPPRESS)
+    exporting.add_argument("--_lcm-atom-dir", dest="lcm_atom_dir", type=Path,
+                           help=argparse.SUPPRESS)
     _add_preparation_base_arguments(exporting, command="export", recipes=recipes, prog=prog,
                                     recipe=recipe, checkpoint=checkpoint)
 
@@ -136,9 +151,6 @@ def _parser(*, recipes=(), prog="ignition", recipe=None, checkpoint=None) -> arg
     serving.add_argument("--prefix-cache-states", type=int, metavar="N",
                          help="advanced: cached request states kept resident for prefix reuse; fewer leave more"
                               " memory for KV pages (default: sized from free memory)")
-    serving.add_argument("--history-drafts", action=argparse.BooleanOptionalAction, default=None,
-                         help="augment learned drafts with continuations from shared decoded history;"
-                              " requires prepared history inputs (default: off)")
     diagnostics = serving.add_argument_group(
         "diagnostics",
         "Ignition's direct execution reproduces model-level faults without Helios. It is a"
@@ -158,6 +170,11 @@ def _parser(*, recipes=(), prog="ignition", recipe=None, checkpoint=None) -> arg
     joining.add_argument("--rank", type=int, required=True, metavar="R", help="this host's rank, 1 through N-1")
     joining.add_argument("--ranks", type=int, required=True, choices=range(2, 17), metavar="N", help="tensor-parallel ranks")
     joining.add_argument("--gpu", type=int, default=0, metavar="INDEX", help="this host's GPU (default: 0)")
+    joining.add_argument(
+        "--checkpoint-token-file", type=Path, metavar="PATH",
+        help="private file holding the shared multi-host preparation token"
+             " (overrides [preparation] checkpoint_token_file)",
+    )
     keys = command("keygen", publishing.keygen, "create an encrypted production signing key and public profile")
     keys.add_argument("--directory", required=True, type=Path, help="new private directory; must not exist")
     keys.add_argument("--name", required=True, help="publisher display name")
@@ -179,14 +196,26 @@ def _parser(*, recipes=(), prog="ignition", recipe=None, checkpoint=None) -> arg
     editing.add_argument("--publisher-keys", type=Path, action="append", default=[],
                          help="public publisher profiles authenticating the source; repeatable")
     editing.add_argument("--development-publisher", type=Path, help="source development public profile (default: beside config)")
-    combining = command("combine", publishing.combine, "combine prepared TP cores into one signed core")
-    combining.add_argument("sources", nargs="+", type=Path, help="prepared payload-format cores")
-    combining.add_argument("--output", required=True, type=Path, help="destination core directory; must not exist")
-    combining.add_argument("--signing-key", type=Path, help="Ed25519 PEM key (default: publishing.signing_key)")
-    combining.add_argument("--namespace", help="publisher namespace (default: publishing.namespace)")
-    combining.add_argument("--official-source", help="published repository URL (default: publishing.official_source)")
-    combining.add_argument("--publisher-keys", type=Path, action="append", default=[],
-                           help="trusted public publisher profiles of the sources; repeatable")
+    relocating = command(
+        "relocate-weights",
+        publishing.relocate_weights,
+        "keylessly rewrite unsigned flare.locations to reference weights in another Hub commit or repository",
+    )
+    relocating.add_argument("core", type=Path, help="signed payload core directory")
+    relocating.add_argument(
+        "--weight-repo",
+        required=True,
+        metavar="[ORG/NAME]@COMMIT",
+        help="pinned target Hugging Face repository and 40-character lowercase commit SHA "
+             "(omit ORG/NAME to reference another commit in the same repository)",
+    )
+    relocating.add_argument("--output", required=True, type=Path, help="destination thin core directory; must not exist")
+    relocating.add_argument(
+        "--prefix",
+        default="weights/",
+        metavar="PREFIX",
+        help="relative companion path prefix to relocate (default: weights/)",
+    )
     converting = command("convert", publishing.convert, "convert a core to the selected canonical container form")
     converting.add_argument("core", type=Path, help="existing signed core file or directory, including a cache entry")
     converting.add_argument("--output", type=Path, help="standalone destination (default: shared model cache entry)")
@@ -361,16 +390,18 @@ def parse_args(argv=None, *, recipes=(), prog="ignition"):
             if flag in known_other_flags:
                 raise UsageError(f"{flag} is not supported by {checkpoint.alias}")
         dynamic_sub.error(f"unrecognized arguments: {' '.join(unknown)}")
+    args._raw_argv = tuple(tokens)
+    args._option_arities = dict(_parser_option_arities(dynamic_sub))
     return args
 
 
 def main(argv=None, *, recipes=(), prog="ignition", source_roots=()) -> int:
     from ignition.preparation.source_identity import source_roots as bind_source_roots
-    from ignition.registry import active_recipes
+    from ignition.registry import active_prog, active_recipes
 
     recipes = tuple(recipes)
     try:
-        with active_recipes(recipes), bind_source_roots(source_roots):
+        with active_recipes(recipes), active_prog(prog), bind_source_roots(source_roots):
             args = parse_args(argv, recipes=recipes, prog=prog)
             return args.handler(args) or 0
     except FlareError as error:

@@ -44,11 +44,37 @@ fn main() {
                 "#[serde(default)]",
             )
             .field_attribute(
+                ".flare.runtime.Execution.async_transfers",
+                "#[serde(default)]",
+            )
+            .field_attribute(
+                ".flare.runtime.AsyncTransfer.device_completions",
+                "#[serde(default)]",
+            )
+            .field_attribute(
+                ".flare.runtime.AsyncTransfer.extents",
+                "#[serde(default)]",
+            )
+            .field_attribute(
                 ".flare.runtime.PersistentWorker.metrics",
                 "#[serde(default)]",
             )
             .field_attribute(
                 ".flare.runtime.PersistentWorker.metrics_count",
+                "#[serde(default)]",
+            )
+            .field_attribute(".flare.runtime.Sizing.minimum", "#[serde(default)]")
+            .field_attribute(".flare.runtime.Sizing.pin_in_device", "#[serde(default)]")
+            .field_attribute(".flare.runtime.ToolParser.open", "#[serde(default)]")
+            .field_attribute(".flare.runtime.ToolParser.close", "#[serde(default)]")
+            .field_attribute(".flare.runtime.ModelContract.iteration_bounds", "#[serde(default)]")
+            .field_attribute(".flare.runtime.GraphContract.outputs", "#[serde(default)]")
+            .field_attribute(".flare.runtime.OutputBinding.rate_hz", "#[serde(default)]")
+            .field_attribute(".flare.runtime.OutputBinding.default_variant", "#[serde(default)]")
+            .field_attribute(".flare.runtime.ExecutionGraph.output_bindings", "#[serde(default)]")
+            .field_attribute(".flare.runtime.OutputReadback.rank_zero_only", "#[serde(default)]")
+            .field_attribute(
+                ".flare.runtime.VisionCapacity.patch_features",
                 "#[serde(default)]",
             )
             .compile_protos(&["proto/runtime_core.proto"], &["proto"])
@@ -60,19 +86,14 @@ fn main() {
             .protoc_arg("--experimental_allow_proto3_optional")
             .type_attribute(".", "#[derive(serde::Serialize, serde::Deserialize)]")
             .field_attribute(".flare.core.DeploymentBody.preparation", "#[serde(default)]")
+            .field_attribute(".flare.core.RankBody.strided_initializers", "#[serde(default)]")
+            .field_attribute(".flare.core.PayloadLocation.external_repository_id", "#[serde(default)]")
+            .field_attribute(".flare.core.LocationSet.external_repositories", "#[serde(default)]")
+            .field_attribute(".flare.core.StridedField.inner_count", "#[serde(default)]")
+            .field_attribute(".flare.core.StridedField.inner_source_stride", "#[serde(default)]")
+            .field_attribute(".flare.core.StridedField.inner_destination_stride", "#[serde(default)]")
             .extern_path(".flare.runtime", "crate::runtime_core::wire")
             .compile_protos(&["proto/core.proto"], &["proto"])
             .expect("compile payload core protobuf schema");
-    }
-    #[cfg(feature = "roce")]
-    {
-        println!("cargo:rerun-if-changed=native/roce_proxy.c");
-        println!("cargo:rerun-if-changed=native/roce_proxy_dlopen.c");
-        cc::Build::new()
-            .file("native/roce_proxy_dlopen.c")
-            .std("gnu11")
-            .compile("flare_roce_proxy");
-        println!("cargo:rustc-link-lib=dl");
-        println!("cargo:rustc-link-lib=pthread");
     }
 }

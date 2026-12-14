@@ -14,7 +14,7 @@ use super::{
 use crate::{AdmissionError, Error, Result, model::contract::ToolParserKind};
 use llguidance::api::{GrammarWithLexer, TopLevelGrammar};
 use serde_json::{Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub(crate) struct StrictToolSpec<'a> {
     pub name: String,
@@ -50,10 +50,20 @@ fn valid_wire_ident(name: &str) -> bool {
         })
 }
 
+#[cfg(test)]
 pub(crate) fn validate_strict_tool_schema(
     compiler: &GrammarCompiler,
     tool_name: &str,
     schema: &Value,
+) -> Result<TextGrammar> {
+    validate_strict_tool_schema_with_raw(compiler, tool_name, schema, None)
+}
+
+pub(crate) fn validate_strict_tool_schema_with_raw(
+    compiler: &GrammarCompiler,
+    tool_name: &str,
+    schema: &Value,
+    raw_schema: Option<&str>,
 ) -> Result<TextGrammar> {
     if !valid_wire_ident(tool_name) {
         return Err(grammar_err(format!(
@@ -88,11 +98,23 @@ pub(crate) fn validate_strict_tool_schema(
     let mut validated_refs = HashSet::new();
     validated_refs.insert("#".to_owned());
 
+    let raw_tree = raw_schema
+        .map(|raw| {
+            RawJson::parse(raw).ok_or_else(|| {
+                grammar_err(format!(
+                    "strict tool {tool_name:?} parameters schema $ failed raw JSON scan"
+                ))
+            })
+        })
+        .transpose()?;
+
     validate_strict_node(
         compiler,
         tool_name,
         root,
         schema,
+        raw_tree.as_ref(),
+        raw_tree.as_ref(),
         "$",
         0,
         &mut nodes,
@@ -108,6 +130,20 @@ pub(crate) fn validate_strict_tool_schema(
                     "strict tool {tool_name:?} schema $/{defs_key} must be a JSON object"
                 ))
             })?;
+            let raw_defs = raw_tree
+                .as_ref()
+                .map(|raw_root| {
+                    raw_root
+                        .as_object()
+                        .and_then(|fields| fields.get(defs_key))
+                        .and_then(RawJson::as_object)
+                        .ok_or_else(|| {
+                            grammar_err(format!(
+                                "strict tool {tool_name:?} schema $/{defs_key} missing in raw JSON"
+                            ))
+                        })
+                })
+                .transpose()?;
             for (def_name, def_schema) in defs_obj {
                 if def_name.is_empty() {
                     return Err(grammar_err(format!(
@@ -119,6 +155,15 @@ pub(crate) fn validate_strict_tool_schema(
                         "strict tool {tool_name:?} schema $/{defs_key}/{def_name} must be a JSON object"
                     ))
                 })?;
+                let raw_def = raw_defs
+                    .map(|defs| {
+                        defs.get(def_name).ok_or_else(|| {
+                            grammar_err(format!(
+                                "strict tool {tool_name:?} schema $/{defs_key}/{def_name} missing in raw JSON"
+                            ))
+                        })
+                    })
+                    .transpose()?;
                 let escaped = def_name.replace('~', "~0").replace('/', "~1");
                 let canonical = format!("#/{defs_key}/{escaped}");
                 let mut unguarded = HashSet::new();
@@ -129,6 +174,8 @@ pub(crate) fn validate_strict_tool_schema(
                     tool_name,
                     def_obj,
                     schema,
+                    raw_tree.as_ref(),
+                    raw_def,
                     &format!("$/{defs_key}/{def_name}"),
                     1,
                     &mut nodes,
@@ -197,6 +244,8 @@ fn validate_strict_node(
     tool_name: &str,
     obj: &Map<String, Value>,
     root_schema: &Value,
+    raw_root: Option<&RawJson<'_>>,
+    raw_node: Option<&RawJson<'_>>,
     path: &str,
     depth: usize,
     nodes: &mut usize,
@@ -252,11 +301,22 @@ fn validate_strict_node(
             )));
         }
         if validated_refs.insert(target.to_owned()) {
+            let raw_target = raw_root
+                .map(|root_raw| {
+                    resolve_raw_ref(root_raw, target).ok_or_else(|| {
+                        grammar_err(format!(
+                            "strict tool {tool_name:?} schema {path}/$ref {target:?} failed raw JSON resolution"
+                        ))
+                    })
+                })
+                .transpose()?;
             validate_strict_node(
                 compiler,
                 tool_name,
                 target_obj,
                 root_schema,
+                raw_root,
+                raw_target,
                 target,
                 depth + 1,
                 nodes,
@@ -285,17 +345,40 @@ fn validate_strict_node(
                 )));
             }
         }
+        let raw_branches = raw_node
+            .map(|raw| {
+                raw.as_object()
+                    .and_then(|fields| fields.get("anyOf"))
+                    .and_then(RawJson::as_array)
+                    .ok_or_else(|| {
+                        grammar_err(format!(
+                            "strict tool {tool_name:?} schema {path}/anyOf missing in raw JSON"
+                        ))
+                    })
+            })
+            .transpose()?;
         for (i, branch) in branches.iter().enumerate() {
             let b_obj = branch.as_object().ok_or_else(|| {
                 grammar_err(format!(
                     "strict tool {tool_name:?} schema {path}/anyOf/{i} must be a JSON object"
                 ))
             })?;
+            let raw_branch = raw_branches
+                .map(|items| {
+                    items.get(i).ok_or_else(|| {
+                        grammar_err(format!(
+                            "strict tool {tool_name:?} schema {path}/anyOf/{i} missing in raw JSON"
+                        ))
+                    })
+                })
+                .transpose()?;
             validate_strict_node(
                 compiler,
                 tool_name,
                 b_obj,
                 root_schema,
+                raw_root,
+                raw_branch,
                 &format!("{path}/anyOf/{i}"),
                 depth + 1,
                 nodes,
@@ -380,6 +463,15 @@ fn validate_strict_node(
             "strict tool {tool_name:?} schema {path} must specify type, anyOf, enum, const, or $ref"
         )));
     }
+    let raw_fields = raw_node
+        .map(|raw| {
+            raw.as_object().ok_or_else(|| {
+                grammar_err(format!(
+                    "strict tool {tool_name:?} schema {path} must be a JSON object in raw JSON"
+                ))
+            })
+        })
+        .transpose()?;
 
     if kinds.contains(&"object") {
         if obj.get("additionalProperties") != Some(&Value::Bool(false)) {
@@ -432,6 +524,22 @@ fn validate_strict_node(
                 "strict tool {tool_name:?} strict object schema at {path} must require every declared property"
             )));
         }
+        let raw_props = if props.is_empty() {
+            None
+        } else {
+            raw_fields
+                .map(|fields| {
+                    fields
+                        .get("properties")
+                        .and_then(RawJson::as_object)
+                        .ok_or_else(|| {
+                            grammar_err(format!(
+                                "strict tool {tool_name:?} schema {path}/properties missing in raw JSON"
+                            ))
+                        })
+                })
+                .transpose()?
+        };
         for (prop_name, prop_schema) in props {
             if prop_name.contains(['<', '>']) || prop_name.chars().any(char::is_whitespace) {
                 return Err(grammar_err(format!(
@@ -448,6 +556,15 @@ fn validate_strict_node(
                     "strict tool {tool_name:?} schema {path}/properties/{prop_name} must be an object"
                 ))
             })?;
+            let raw_prop = raw_props
+                .map(|raw_map| {
+                    raw_map.get(prop_name).ok_or_else(|| {
+                        grammar_err(format!(
+                            "strict tool {tool_name:?} schema {path}/properties/{prop_name} missing in raw JSON"
+                        ))
+                    })
+                })
+                .transpose()?;
             // Entering an object property guards recursive references.
             let mut child_unguarded = HashSet::new();
             validate_strict_node(
@@ -455,6 +572,8 @@ fn validate_strict_node(
                 tool_name,
                 prop_obj,
                 root_schema,
+                raw_root,
+                raw_prop,
                 &format!("{path}/properties/{prop_name}"),
                 depth + 1,
                 nodes,
@@ -491,18 +610,41 @@ fn validate_strict_node(
                         "strict tool {tool_name:?} schema {path}/prefixItems must be a nonempty array"
                     ))
                 })?;
+            let raw_prefix = raw_fields
+                .map(|fields| {
+                    fields
+                        .get("prefixItems")
+                        .and_then(RawJson::as_array)
+                        .ok_or_else(|| {
+                            grammar_err(format!(
+                                "strict tool {tool_name:?} schema {path}/prefixItems missing in raw JSON"
+                            ))
+                        })
+                })
+                .transpose()?;
             for (i, elem) in arr.iter().enumerate() {
                 let elem_obj = elem.as_object().ok_or_else(|| {
                     grammar_err(format!(
                         "strict tool {tool_name:?} schema {path}/prefixItems/{i} must be an object"
                     ))
                 })?;
+                let raw_elem = raw_prefix
+                    .map(|items| {
+                        items.get(i).ok_or_else(|| {
+                            grammar_err(format!(
+                                "strict tool {tool_name:?} schema {path}/prefixItems/{i} missing in raw JSON"
+                            ))
+                        })
+                    })
+                    .transpose()?;
                 let mut child_unguarded = HashSet::new();
                 validate_strict_node(
                     compiler,
                     tool_name,
                     elem_obj,
                     root_schema,
+                    raw_root,
+                    raw_elem,
                     &format!("{path}/prefixItems/{i}"),
                     depth + 1,
                     nodes,
@@ -523,12 +665,23 @@ fn validate_strict_node(
                         "strict tool {tool_name:?} schema {path}/items must be a schema object"
                     ))
                 })?;
+                let raw_item = raw_fields
+                    .map(|fields| {
+                        fields.get("items").ok_or_else(|| {
+                            grammar_err(format!(
+                                "strict tool {tool_name:?} schema {path}/items missing in raw JSON"
+                            ))
+                        })
+                    })
+                    .transpose()?;
                 let mut child_unguarded = HashSet::new();
                 validate_strict_node(
                     compiler,
                     tool_name,
                     item_obj,
                     root_schema,
+                    raw_root,
+                    raw_item,
                     &format!("{path}/items"),
                     depth + 1,
                     nodes,
@@ -573,15 +726,7 @@ fn validate_strict_node(
     }
 
     if kinds.contains(&"integer") || kinds.contains(&"number") {
-        for kw in ["minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum"] {
-            if let Some(v) = obj.get(kw)
-                && v.as_f64().is_none()
-            {
-                return Err(grammar_err(format!(
-                    "strict tool {tool_name:?} schema {path}/{kw} must be a finite number"
-                )));
-            }
-        }
+        validate_exact_numeric_bounds(tool_name, path, &kinds, obj, raw_fields)?;
         if let Some(v) = obj.get("multipleOf")
             && v.as_f64().filter(|m| *m > 0.0).is_none()
         {
@@ -594,6 +739,703 @@ fn validate_strict_node(
     Ok(())
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ExactDecimal {
+    negative: bool,
+    digits: String,
+    exp10: i128,
+}
+
+impl ExactDecimal {
+    fn parse(raw: &str) -> Option<Self> {
+        let s = raw.trim();
+        let bytes = s.as_bytes();
+        let mut i = 0usize;
+        let negative = if bytes.get(i) == Some(&b'-') {
+            i += 1;
+            true
+        } else {
+            false
+        };
+        let int_start = i;
+        match *bytes.get(i)? {
+            b'0' => i += 1,
+            b'1'..=b'9' => {
+                i += 1;
+                while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                    i += 1;
+                }
+            }
+            _ => return None,
+        }
+        let int_digits = &s[int_start..i];
+        let frac_digits = if bytes.get(i) == Some(&b'.') {
+            i += 1;
+            let frac_start = i;
+            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+            if i == frac_start {
+                return None;
+            }
+            &s[frac_start..i]
+        } else {
+            ""
+        };
+        let parsed_exp = if matches!(bytes.get(i), Some(b'e' | b'E')) {
+            i += 1;
+            let exp_neg = match bytes.get(i) {
+                Some(b'-') => {
+                    i += 1;
+                    true
+                }
+                Some(b'+') => {
+                    i += 1;
+                    false
+                }
+                _ => false,
+            };
+            let exp_start = i;
+            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                i += 1;
+            }
+            if i == exp_start {
+                return None;
+            }
+            let mut exp_mag: i128 = 0;
+            for &b in &bytes[exp_start..i] {
+                exp_mag = exp_mag.checked_mul(10)?.checked_add(i128::from(b - b'0'))?;
+            }
+            if exp_neg {
+                exp_mag.checked_neg()?
+            } else {
+                exp_mag
+            }
+        } else {
+            0i128
+        };
+        if i != bytes.len() {
+            return None;
+        }
+        let mut all_digits = String::with_capacity(int_digits.len() + frac_digits.len());
+        all_digits.push_str(int_digits);
+        all_digits.push_str(frac_digits);
+        let trimmed = all_digits.trim_start_matches('0');
+        if trimmed.is_empty() {
+            return Some(Self {
+                negative: false,
+                digits: String::new(),
+                exp10: 0,
+            });
+        }
+        let trimmed_end = trimmed.trim_end_matches('0');
+        let trailing_zeros = (trimmed.len() - trimmed_end.len()) as i128;
+        let exp10 = parsed_exp
+            .checked_sub(frac_digits.len() as i128)?
+            .checked_add(trailing_zeros)?;
+        Some(Self {
+            negative,
+            digits: trimmed_end.to_owned(),
+            exp10,
+        })
+    }
+
+    fn neg_u128_to_i128(mag: u128) -> Option<i128> {
+        if mag == (i128::MAX as u128) + 1 {
+            Some(i128::MIN)
+        } else {
+            i128::try_from(mag).ok().map(|v| -v)
+        }
+    }
+
+    fn exact_int_i128(&self) -> Option<i128> {
+        if self.digits.is_empty() {
+            return Some(0);
+        }
+        if self.exp10 < 0 || self.exp10 > 39 {
+            return None;
+        }
+        let mut mag: u128 = 0;
+        for b in self.digits.bytes() {
+            mag = mag.checked_mul(10)?.checked_add(u128::from(b - b'0'))?;
+        }
+        for _ in 0..self.exp10 {
+            mag = mag.checked_mul(10)?;
+        }
+        if self.negative {
+            Self::neg_u128_to_i128(mag)
+        } else {
+            i128::try_from(mag).ok()
+        }
+    }
+
+    fn floor_i128(&self) -> Option<i128> {
+        if self.digits.is_empty() || self.exp10 >= 0 {
+            return self.exact_int_i128();
+        }
+        let frac_len = self.exp10.unsigned_abs();
+        if frac_len >= self.digits.len() as u128 {
+            return Some(if self.negative { -1 } else { 0 });
+        }
+        let int_len = self.digits.len() - (frac_len as usize);
+        let mag: u128 = self.digits[..int_len].parse().ok()?;
+        if self.negative {
+            Self::neg_u128_to_i128(mag.checked_add(1)?)
+        } else {
+            i128::try_from(mag).ok()
+        }
+    }
+
+    fn ceil_i128(&self) -> Option<i128> {
+        if self.digits.is_empty() || self.exp10 >= 0 {
+            return self.exact_int_i128();
+        }
+        let frac_len = self.exp10.unsigned_abs();
+        if frac_len >= self.digits.len() as u128 {
+            return Some(if self.negative { 0 } else { 1 });
+        }
+        let int_len = self.digits.len() - (frac_len as usize);
+        let mag: u128 = self.digits[..int_len].parse().ok()?;
+        if self.negative {
+            Self::neg_u128_to_i128(mag)
+        } else {
+            i128::try_from(mag.checked_add(1)?).ok()
+        }
+    }
+}
+
+enum RawJson<'a> {
+    Object(HashMap<String, RawJson<'a>>),
+    Array(Vec<RawJson<'a>>),
+    Number(&'a str),
+    Other,
+}
+
+impl<'a> RawJson<'a> {
+    /// Single-pass iterative scan of `serde_json`-validated JSON text into a
+    /// structural tree preserving raw numeric tokens with last-key-wins object
+    /// semantics matching `serde_json::Value`.
+    fn parse(raw: &'a str) -> Option<Self> {
+        enum Frame<'a> {
+            Object {
+                map: HashMap<String, RawJson<'a>>,
+                key: Option<String>,
+            },
+            Array(Vec<RawJson<'a>>),
+        }
+
+        let bytes = raw.as_bytes();
+        let mut pos = skip_json_ws(bytes, 0);
+        let mut stack: Vec<Frame<'a>> = Vec::new();
+
+        loop {
+            pos = skip_json_ws(bytes, pos);
+            let mut value = match *bytes.get(pos)? {
+                b'{' => {
+                    pos = skip_json_ws(bytes, pos + 1);
+                    if bytes.get(pos) == Some(&b'}') {
+                        pos += 1;
+                        RawJson::Object(HashMap::new())
+                    } else {
+                        let key_end = skip_json_string(bytes, pos)?;
+                        let key: String = serde_json::from_str(&raw[pos..key_end]).ok()?;
+                        pos = skip_json_ws(bytes, key_end);
+                        if bytes.get(pos) != Some(&b':') {
+                            return None;
+                        }
+                        pos += 1;
+                        stack.push(Frame::Object {
+                            map: HashMap::new(),
+                            key: Some(key),
+                        });
+                        continue;
+                    }
+                }
+                b'[' => {
+                    pos = skip_json_ws(bytes, pos + 1);
+                    if bytes.get(pos) == Some(&b']') {
+                        pos += 1;
+                        RawJson::Array(Vec::new())
+                    } else {
+                        stack.push(Frame::Array(Vec::new()));
+                        continue;
+                    }
+                }
+                b'"' => {
+                    pos = skip_json_string(bytes, pos)?;
+                    RawJson::Other
+                }
+                b'-' | b'0'..=b'9' => {
+                    let start = pos;
+                    let end = skip_json_scalar(bytes, start)?;
+                    pos = end;
+                    RawJson::Number(&raw[start..end])
+                }
+                _ => {
+                    pos = skip_json_scalar(bytes, pos)?;
+                    RawJson::Other
+                }
+            };
+
+            loop {
+                let Some(top) = stack.last_mut() else {
+                    return (skip_json_ws(bytes, pos) == bytes.len()).then_some(value);
+                };
+                match top {
+                    Frame::Object { map, key } => {
+                        let k = key.take()?;
+                        map.insert(k, value);
+                        pos = skip_json_ws(bytes, pos);
+                        match *bytes.get(pos)? {
+                            b',' => {
+                                pos = skip_json_ws(bytes, pos + 1);
+                                let key_end = skip_json_string(bytes, pos)?;
+                                let next_key: String =
+                                    serde_json::from_str(&raw[pos..key_end]).ok()?;
+                                pos = skip_json_ws(bytes, key_end);
+                                if bytes.get(pos) != Some(&b':') {
+                                    return None;
+                                }
+                                pos += 1;
+                                *key = Some(next_key);
+                                break;
+                            }
+                            b'}' => {
+                                pos += 1;
+                                let Some(Frame::Object { map, .. }) = stack.pop() else {
+                                    return None;
+                                };
+                                value = RawJson::Object(map);
+                            }
+                            _ => return None,
+                        }
+                    }
+                    Frame::Array(items) => {
+                        items.push(value);
+                        pos = skip_json_ws(bytes, pos);
+                        match *bytes.get(pos)? {
+                            b',' => {
+                                pos += 1;
+                                break;
+                            }
+                            b']' => {
+                                pos += 1;
+                                let Some(Frame::Array(items)) = stack.pop() else {
+                                    return None;
+                                };
+                                value = RawJson::Array(items);
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn as_object(&self) -> Option<&HashMap<String, RawJson<'a>>> {
+        match self {
+            RawJson::Object(map) => Some(map),
+            _ => None,
+        }
+    }
+
+    fn as_array(&self) -> Option<&[RawJson<'a>]> {
+        match self {
+            RawJson::Array(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    fn as_number_token(&self) -> Option<&'a str> {
+        match self {
+            RawJson::Number(tok) => Some(tok),
+            _ => None,
+        }
+    }
+}
+
+fn skip_json_ws(bytes: &[u8], mut i: usize) -> usize {
+    while matches!(bytes.get(i), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+        i += 1;
+    }
+    i
+}
+
+fn skip_json_string(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    while let Some(&b) = bytes.get(i) {
+        match b {
+            b'"' => return Some(i + 1),
+            b'\\' => i = i.checked_add(2)?,
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn skip_json_scalar(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut pos = start;
+    while let Some(&b) = bytes.get(pos) {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}' | b']') {
+            break;
+        }
+        pos += 1;
+    }
+    (pos > start).then_some(pos)
+}
+
+fn skip_json_value(bytes: &[u8], start: usize) -> Option<usize> {
+    let i = skip_json_ws(bytes, start);
+    match *bytes.get(i)? {
+        b'"' => skip_json_string(bytes, i),
+        b'{' | b'[' => {
+            let mut depth = 1usize;
+            let mut pos = i + 1;
+            while depth > 0 {
+                match *bytes.get(pos)? {
+                    b'"' => pos = skip_json_string(bytes, pos)?,
+                    b'{' | b'[' => {
+                        depth += 1;
+                        pos += 1;
+                    }
+                    b'}' | b']' => {
+                        depth -= 1;
+                        pos += 1;
+                    }
+                    _ => pos += 1,
+                }
+            }
+            Some(pos)
+        }
+        _ => skip_json_scalar(bytes, i),
+    }
+}
+
+/// Scans top-level fields of a JSON object that has already been validated by
+/// `serde_json`, unescaping keys and keeping the last occurrence on duplicate
+/// keys to match `serde_json::Value`.
+pub(crate) fn raw_json_object_fields(raw: &str) -> Option<HashMap<String, &str>> {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'{') {
+        return None;
+    }
+    let mut map = HashMap::new();
+    let mut pos = skip_json_ws(bytes, 1);
+    if bytes.get(pos) == Some(&b'}') {
+        return (skip_json_ws(bytes, pos + 1) == bytes.len()).then_some(map);
+    }
+    loop {
+        let key_end = skip_json_string(bytes, pos)?;
+        let key: String = serde_json::from_str(&s[pos..key_end]).ok()?;
+        pos = skip_json_ws(bytes, key_end);
+        if bytes.get(pos) != Some(&b':') {
+            return None;
+        }
+        pos = skip_json_ws(bytes, pos + 1);
+        let val_start = pos;
+        let val_end = skip_json_value(bytes, val_start)?;
+        map.insert(key, s[val_start..val_end].trim());
+        pos = skip_json_ws(bytes, val_end);
+        match *bytes.get(pos)? {
+            b',' => pos = skip_json_ws(bytes, pos + 1),
+            b'}' => return (skip_json_ws(bytes, pos + 1) == bytes.len()).then_some(map),
+            _ => return None,
+        }
+    }
+}
+
+/// Scans top-level elements of a JSON array that has already been validated by
+/// `serde_json`.
+pub(crate) fn raw_json_array_elements(raw: &str) -> Option<Vec<&str>> {
+    let s = raw.trim();
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'[') {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut pos = skip_json_ws(bytes, 1);
+    if bytes.get(pos) == Some(&b']') {
+        return (skip_json_ws(bytes, pos + 1) == bytes.len()).then_some(out);
+    }
+    loop {
+        let val_start = pos;
+        let val_end = skip_json_value(bytes, val_start)?;
+        out.push(s[val_start..val_end].trim());
+        pos = skip_json_ws(bytes, val_end);
+        match *bytes.get(pos)? {
+            b',' => pos = skip_json_ws(bytes, pos + 1),
+            b']' => return (skip_json_ws(bytes, pos + 1) == bytes.len()).then_some(out),
+            _ => return None,
+        }
+    }
+}
+
+struct ParsedBound {
+    decimal: ExactDecimal,
+    f64_val: f64,
+}
+
+fn parse_numeric_bound(
+    tool_name: &str,
+    path: &str,
+    kw: &str,
+    obj: &Map<String, Value>,
+    raw_fields: Option<&HashMap<String, RawJson<'_>>>,
+) -> Result<Option<ParsedBound>> {
+    let Some(v) = obj.get(kw) else {
+        return Ok(None);
+    };
+    let Some(f64_val) = v.as_f64().filter(|x| x.is_finite()) else {
+        return Err(grammar_err(format!(
+            "strict tool {tool_name:?} schema {path}/{kw} must be a finite number"
+        )));
+    };
+    let raw_token_owned;
+    let raw_token = match raw_fields {
+        Some(fields) => fields
+            .get(kw)
+            .and_then(RawJson::as_number_token)
+            .ok_or_else(|| {
+                grammar_err(format!(
+                    "strict tool {tool_name:?} schema {path}/{kw} must be a finite number"
+                ))
+            })?,
+        None => {
+            raw_token_owned = v.to_string();
+            raw_token_owned.as_str()
+        }
+    };
+    let decimal = ExactDecimal::parse(raw_token).ok_or_else(|| {
+        grammar_err(format!(
+            "strict tool {tool_name:?} schema {path}/{kw} must be a finite number"
+        ))
+    })?;
+    Ok(Some(ParsedBound { decimal, f64_val }))
+}
+
+fn effective_f64_min(min: Option<f64>, excl_min: Option<f64>) -> (Option<f64>, bool) {
+    match (min, excl_min) {
+        (Some(mn), Some(xmn)) => {
+            if xmn >= mn {
+                (Some(xmn), true)
+            } else {
+                (Some(mn), false)
+            }
+        }
+        (Some(mn), None) => (Some(mn), false),
+        (None, Some(xmn)) => (Some(xmn), true),
+        (None, None) => (None, false),
+    }
+}
+
+fn effective_f64_max(max: Option<f64>, excl_max: Option<f64>) -> (Option<f64>, bool) {
+    match (max, excl_max) {
+        (Some(mx), Some(xmx)) => {
+            if xmx <= mx {
+                (Some(xmx), true)
+            } else {
+                (Some(mx), false)
+            }
+        }
+        (Some(mx), None) => (Some(mx), false),
+        (None, Some(xmx)) => (Some(xmx), true),
+        (None, None) => (None, false),
+    }
+}
+
+fn validate_exact_numeric_bounds(
+    tool_name: &str,
+    path: &str,
+    kinds: &[&str],
+    obj: &Map<String, Value>,
+    raw_fields: Option<&HashMap<String, RawJson<'_>>>,
+) -> Result<()> {
+    let min = parse_numeric_bound(tool_name, path, "minimum", obj, raw_fields)?;
+    let max = parse_numeric_bound(tool_name, path, "maximum", obj, raw_fields)?;
+    let excl_min = parse_numeric_bound(tool_name, path, "exclusiveMinimum", obj, raw_fields)?;
+    let excl_max = parse_numeric_bound(tool_name, path, "exclusiveMaximum", obj, raw_fields)?;
+
+    if min.is_none() && max.is_none() && excl_min.is_none() && excl_max.is_none() {
+        return Ok(());
+    }
+
+    let (llg_min_f, llg_min_excl) = effective_f64_min(
+        min.as_ref().map(|b| b.f64_val),
+        excl_min.as_ref().map(|b| b.f64_val),
+    );
+    let (llg_max_f, llg_max_excl) = effective_f64_max(
+        max.as_ref().map(|b| b.f64_val),
+        excl_max.as_ref().map(|b| b.f64_val),
+    );
+
+    if kinds.contains(&"integer") {
+        let min_incl = match &min {
+            Some(b) => Some(b.decimal.ceil_i128().ok_or_else(|| {
+                grammar_err(format!(
+                    "strict tool {tool_name:?} schema {path}/minimum cannot be represented exactly as an integer range bound"
+                ))
+            })?),
+            None => None,
+        };
+        let min_excl = match &excl_min {
+            Some(b) => Some(
+                b.decimal
+                    .floor_i128()
+                    .and_then(|v| v.checked_add(1))
+                    .ok_or_else(|| {
+                        grammar_err(format!(
+                            "strict tool {tool_name:?} schema {path}/exclusiveMinimum cannot be represented exactly as an integer range bound"
+                        ))
+                    })?,
+            ),
+            None => None,
+        };
+        let exact_min = match (min_incl, min_excl) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+
+        let max_incl = match &max {
+            Some(b) => Some(b.decimal.floor_i128().ok_or_else(|| {
+                grammar_err(format!(
+                    "strict tool {tool_name:?} schema {path}/maximum cannot be represented exactly as an integer range bound"
+                ))
+            })?),
+            None => None,
+        };
+        let max_excl = match &excl_max {
+            Some(b) => Some(
+                b.decimal
+                    .ceil_i128()
+                    .and_then(|v| v.checked_sub(1))
+                    .ok_or_else(|| {
+                        grammar_err(format!(
+                            "strict tool {tool_name:?} schema {path}/exclusiveMaximum cannot be represented exactly as an integer range bound"
+                        ))
+                    })?,
+            ),
+            None => None,
+        };
+        let exact_max = match (max_incl, max_excl) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+
+        // Mirror llguidance's binary64 integer bound normalization and reject
+        // whenever binary64 conversion, exclusive adjustment, or i64::MIN
+        // would alter the enforced integer interval.
+        let llg_int_min = llg_min_f.map(|v| {
+            let adj = if llg_min_excl {
+                if v.fract() != 0.0 { v.ceil() } else { v + 1.0 }
+            } else {
+                v.ceil()
+            };
+            adj as i64
+        });
+        let llg_int_max = llg_max_f.map(|v| {
+            let adj = if llg_max_excl {
+                if v.fract() != 0.0 { v.floor() } else { v - 1.0 }
+            } else {
+                v.floor()
+            };
+            adj as i64
+        });
+
+        let exact_int_empty = matches!((exact_min, exact_max), (Some(lo), Some(hi)) if lo > hi);
+        let llg_int_empty = matches!((llg_int_min, llg_int_max), (Some(lo), Some(hi)) if lo > hi)
+            || matches!(
+                (llg_min_f, llg_max_f),
+                (Some(mn), Some(mx)) if mn > mx || (mn == mx && (llg_min_excl || llg_max_excl))
+            );
+        if exact_int_empty != llg_int_empty {
+            return Err(grammar_err(format!(
+                "strict tool {tool_name:?} schema {path} integer range cannot be enforced at its exact decimal value"
+            )));
+        }
+        // When both exact arithmetic and llguidance agree the integer branch is
+        // empty, let llguidance decide satisfiability for the enclosing schema
+        // (rejecting standalone integer schemas while keeping satisfiable
+        // type-array or anyOf alternatives).
+        if !exact_int_empty {
+            if let Some(exact_lo) = exact_min
+                && !llg_int_min.is_some_and(|lo| lo != i64::MIN && i128::from(lo) == exact_lo)
+            {
+                return Err(grammar_err(format!(
+                    "strict tool {tool_name:?} schema {path} integer lower bound cannot be enforced at its exact decimal value"
+                )));
+            }
+            if let Some(exact_hi) = exact_max
+                && !llg_int_max.is_some_and(|hi| hi != i64::MIN && i128::from(hi) == exact_hi)
+            {
+                return Err(grammar_err(format!(
+                    "strict tool {tool_name:?} schema {path} integer upper bound cannot be enforced at its exact decimal value"
+                )));
+            }
+        }
+    }
+
+    if kinds.contains(&"number") {
+        for (kw, bound) in [
+            ("minimum", &min),
+            ("maximum", &max),
+            ("exclusiveMinimum", &excl_min),
+            ("exclusiveMaximum", &excl_max),
+        ] {
+            if let Some(b) = bound {
+                let formatted = format!("{}", b.f64_val);
+                if ExactDecimal::parse(&formatted).as_ref() != Some(&b.decimal) {
+                    return Err(grammar_err(format!(
+                        "strict tool {tool_name:?} schema {path}/{kw} cannot be enforced at its exact decimal value"
+                    )));
+                }
+            }
+        }
+
+        if let (Some(lo), Some(hi)) = (llg_min_f, llg_max_f) {
+            let num_empty = lo > hi || (lo == hi && (llg_min_excl || llg_max_excl));
+            if !num_empty {
+                // llguidance's rx_float_range emits `(-0)` for a singleton `-0.0`
+                // bound (rejecting `0`) and makes the fractional suffix optional
+                // when both endpoints share an integer part and the lower-magnitude
+                // bound is an exclusive integer (over-admitting the excluded integer
+                // endpoint or `-0`).
+                let neg_zero_singleton = lo == hi && lo == 0.0 && lo.is_sign_negative();
+                let same_pos_int_excl_lo = lo < hi
+                    && lo >= 0.0
+                    && llg_min_excl
+                    && lo.fract() == 0.0
+                    && lo.trunc() == hi.trunc();
+                let same_neg_int_excl_hi = lo < hi
+                    && hi < 0.0
+                    && llg_max_excl
+                    && hi.fract() == 0.0
+                    && (-lo).trunc() == (-hi).trunc();
+                let straddles_neg_unit_excl_zero =
+                    lo < 0.0 && hi == 0.0 && llg_max_excl && (-lo).trunc() == 0.0;
+                if neg_zero_singleton
+                    || same_pos_int_excl_lo
+                    || same_neg_int_excl_hi
+                    || straddles_neg_unit_excl_zero
+                {
+                    return Err(grammar_err(format!(
+                        "strict tool {tool_name:?} schema {path} numeric range cannot be enforced at its exact decimal boundary"
+                    )));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
 fn opt_u64(
     tool_name: &str,
     obj: &Map<String, Value>,
@@ -737,23 +1579,52 @@ fn check_unguarded_ref_cycles(tool_name: &str, root: &Value) -> Result<()> {
     Ok(())
 }
 
-fn resolve_ref_value<'a>(root_val: &'a Value, target: &str) -> Option<&'a Value> {
+enum LocalRef {
+    Root,
+    Def(&'static str, String),
+}
+
+fn parse_local_ref(target: &str) -> Option<LocalRef> {
     if target == "#" {
-        return Some(root_val);
+        return Some(LocalRef::Root);
     }
     let pointer = target.strip_prefix('#')?;
-    let name = pointer
+    let (defs_key, escaped) = pointer
         .strip_prefix("/$defs/")
-        .or_else(|| pointer.strip_prefix("/definitions/"))?;
-    if name.contains('/')
-        || name
+        .map(|name| ("$defs", name))
+        .or_else(|| {
+            pointer
+                .strip_prefix("/definitions/")
+                .map(|name| ("definitions", name))
+        })?;
+    if escaped.contains('/')
+        || escaped
             .split('~')
             .skip(1)
             .any(|part| !part.starts_with(['0', '1']))
     {
         return None;
     }
-    root_val.pointer(pointer)
+    Some(LocalRef::Def(
+        defs_key,
+        escaped.replace("~1", "/").replace("~0", "~"),
+    ))
+}
+
+fn resolve_ref_value<'a>(root_val: &'a Value, target: &str) -> Option<&'a Value> {
+    match parse_local_ref(target)? {
+        LocalRef::Root => Some(root_val),
+        LocalRef::Def(defs_key, name) => root_val.get(defs_key)?.as_object()?.get(&name),
+    }
+}
+
+fn resolve_raw_ref<'a>(raw_root: &'a RawJson<'a>, target: &str) -> Option<&'a RawJson<'a>> {
+    match parse_local_ref(target)? {
+        LocalRef::Root => Some(raw_root),
+        LocalRef::Def(defs_key, name) => {
+            raw_root.as_object()?.get(defs_key)?.as_object()?.get(&name)
+        }
+    }
 }
 
 fn unanchored_regex(pat: &str) -> String {
@@ -1836,7 +2707,7 @@ impl GrammarCompiler {
 
         if envelope.tool_body_start {
             rules.push_str("start: tool_after_open ws\n");
-        } else if let Some(end) = envelope.reasoning_end {
+        } else if let Some(end) = envelope.reasoning_end.as_deref() {
             let mut r_lark = self.region("reasoning", end);
             r_lark.push_str("start: reasoning\n");
             let mut rg = GrammarWithLexer::from_lark(r_lark);
@@ -1939,6 +2810,20 @@ impl GrammarCompiler {
              QWEN_PARAMETER_OPEN: /<[ \\t\\r\\n]*parameter[ \\t\\r\\n]*=[ \\t\\r\\n]*/\n\
              QWEN_MARKUP: (/<[^<>]*>/ & ~(/<\\s*parameter\\s*=\\s*[^<>]*>/) & ~(/<\\/function>/) & ~(/<\\/tool_call>/) & ~(/<function=[^<>]*>/) & ~(/<tool_call>/))\n"
         ));
+        // A text lexeme cannot end in a special token, so a transition into a special-token
+        // delimiter is a rule that ends at that token.
+        let mut transition = |terminal: &str, prefix: &str, marker: &str| {
+            let Some(id) = self.token_id(marker) else {
+                return terminal.to_owned();
+            };
+            let rule = terminal.to_ascii_lowercase();
+            rules.push_str(&format!("{rule}: <[{id}]> | /{prefix}{q_pre}*/ <[{id}]>\n"));
+            rule
+        };
+        let fn_to_tc = transition("QWEN_FN_TO_TC", &q_fn_pre, "<tool_call>");
+        let fn_to_close = transition("QWEN_FN_TO_CLOSE", &q_fn_pre, "</tool_call>");
+        let tc_to_tc = transition("QWEN_TC_TO_TC", &q_tc_pre, "<tool_call>");
+        let tc_to_close = transition("QWEN_TC_TO_CLOSE", &q_tc_pre, "</tool_call>");
         let mut subgrammars = Vec::new();
         let has_structured_answer =
             self.prepare_answer_subgrammar(answer_constraint, true, &mut subgrammars)?;
@@ -2076,12 +2961,16 @@ impl GrammarCompiler {
             func_alts.push("(@qwen_other_name /[ \\t\\r\\n]*/ QWEN_PARAMETER_OPEN @qwen_free_body) | (@qwen_other_name /[ \\t\\r\\n]*/ \"</function>\")".into());
         }
 
+        // A checkpoint may reserve the call delimiters as special tokens, which text
+        // literals cannot match.
         rules.push_str(&format!(
             "qwen_fn_tail: {}\n\
              qwen_invocation: \"<function=\" qwen_fn_tail\n\
-             tool_after_open: ws qwen_invocation ws \"</tool_call>\"\n\
-             tool: \"<tool_call>\" tool_after_open | qwen_invocation\n",
-            func_alts.join(" | ")
+             tool_after_open: ws qwen_invocation ws {}\n\
+             tool: {} tool_after_open | qwen_invocation\n",
+            func_alts.join(" | "),
+            self.marker("</tool_call>"),
+            self.marker("<tool_call>"),
         ));
         let tail_tools = if plan.single_call { "" } else { " (ws tool)*" };
         rules.push_str(&format!("tools: tool{tail_tools}\n"));
@@ -2089,30 +2978,26 @@ impl GrammarCompiler {
         let tools_entry = if has_structured_answer {
             "tools".to_owned()
         } else {
-            let pre_tc = GrammarWithLexer::from_lark(
-                "PRE: (/(?s:.*)/ & ~(/(?s:.*)/ (\"<tool_call>\" | \"</tool_call>\" | \"<function=\") /(?s:.*)/))\n\
-                 start[suffix=\"<tool_call>\"]: PRE\n"
-                    .to_owned(),
-            );
-            let mut g_tc = pre_tc;
-            g_tc.name = Some("qwen_pre_tc".into());
-            subgrammars.push(g_tc);
-            let pre_fn = GrammarWithLexer::from_lark(
-                "PRE: (/(?s:.*)/ & ~(/(?s:.*)/ (\"<tool_call>\" | \"</tool_call>\" | \"<function=\") /(?s:.*)/))\n\
-                 start[suffix=\"<function=\"]: PRE\n"
-                    .to_owned(),
-            );
-            let mut g_fn = pre_fn;
-            g_fn.name = Some("qwen_pre_fn".into());
-            subgrammars.push(g_fn);
-            let pre_close = GrammarWithLexer::from_lark(
-                "PRE: (/(?s:.*)/ & ~(/(?s:.*)/ (\"<tool_call>\" | \"</tool_call>\" | \"<function=\") /(?s:.*)/))\n\
-                 start[suffix=\"</tool_call>\"]: PRE\n"
-                    .to_owned(),
-            );
-            let mut g_close = pre_close;
-            g_close.name = Some("qwen_pre_close".into());
-            subgrammars.push(g_close);
+            // Prose up to and including one marker. Prose cannot contain a special
+            // token, so a special-token marker follows the prose as that token.
+            for (name, marker) in [
+                ("qwen_pre_tc", "<tool_call>"),
+                ("qwen_pre_fn", "<function="),
+                ("qwen_pre_close", "</tool_call>"),
+            ] {
+                let end = match self.token_id(marker) {
+                    Some(id) => format!("start: PRE <[{id}]>\n"),
+                    None => format!(
+                        "start[suffix={}]: PRE\n",
+                        serde_json::to_string(marker).unwrap()
+                    ),
+                };
+                let mut g = GrammarWithLexer::from_lark(format!(
+                    "PRE: (/(?s:.*)/ & ~(/(?s:.*)/ (\"<tool_call>\" | \"</tool_call>\" | \"<function=\") /(?s:.*)/))\n{end}"
+                ));
+                g.name = Some(name.into());
+                subgrammars.push(g);
+            }
             rules.push_str(&format!(
                 "tools_from_prose: @qwen_pre_tc tool_after_open{tail_tools} | @qwen_pre_fn qwen_fn_tail{tail_tools} | qwen_invocation{tail_tools}\n"
             ));
@@ -2126,23 +3011,27 @@ impl GrammarCompiler {
         } else {
             let tc_prose = |tc_self: &str, fn_self: &str, close_self: &str, tail: &str| {
                 format!(
-                    "ws /[^<\\s]/ {tail} | ws QWEN_NONCALL_TOOL_LT {tail} | ws QWEN_TC_TO_TC {tc_self} | ws QWEN_TC_TO_FN {fn_self} | ws QWEN_TC_TO_CLOSE {close_self}"
+                    "ws /[^<\\s]/ {tail} | ws QWEN_NONCALL_TOOL_LT {tail} | ws {tc_to_tc} {tc_self} | ws QWEN_TC_TO_FN {fn_self} | ws {tc_to_close} {close_self}"
                 )
             };
             let fn_prose = |tc_self: &str, fn_self: &str, close_self: &str, tail: &str| {
                 format!(
-                    "QWEN_MENTION_TEXT {tail} | QWEN_MENTION_HEADER QWEN_MARKUP {tail} | QWEN_MENTION_SPACE QWEN_MARKUP {tail} | QWEN_MENTION_HEADER QWEN_NONCALL_FUNCTION_LT {tail} | QWEN_MENTION_SPACE QWEN_NONCALL_FUNCTION_LT {tail} | QWEN_MENTION_HEADER QWEN_FN_TO_TC {tc_self} | QWEN_MENTION_SPACE QWEN_FN_TO_TC {tc_self} | QWEN_MENTION_HEADER QWEN_FN_TO_FN {fn_self} | QWEN_MENTION_SPACE QWEN_FN_TO_FN {fn_self} | QWEN_MENTION_HEADER QWEN_FN_TO_CLOSE {close_self} | QWEN_MENTION_SPACE QWEN_FN_TO_CLOSE {close_self} | \">\""
+                    "QWEN_MENTION_TEXT {tail} | QWEN_MENTION_HEADER QWEN_MARKUP {tail} | QWEN_MENTION_SPACE QWEN_MARKUP {tail} | QWEN_MENTION_HEADER QWEN_NONCALL_FUNCTION_LT {tail} | QWEN_MENTION_SPACE QWEN_NONCALL_FUNCTION_LT {tail} | QWEN_MENTION_HEADER {fn_to_tc} {tc_self} | QWEN_MENTION_SPACE {fn_to_tc} {tc_self} | QWEN_MENTION_HEADER QWEN_FN_TO_FN {fn_self} | QWEN_MENTION_SPACE QWEN_FN_TO_FN {fn_self} | QWEN_MENTION_HEADER {fn_to_close} {close_self} | QWEN_MENTION_SPACE {fn_to_close} {close_self} | \">\""
                 )
             };
             let close_prose = |tc_self: &str, fn_self: &str, close_self: &str, tail: &str| {
                 format!(
-                    "ws /[^<\\s]/ {tail} | ws QWEN_NONCALL_TOOL_LT {tail} | ws QWEN_TC_TO_TC {tc_self} | ws QWEN_CLOSE_TO_FN {fn_self} | ws QWEN_TC_TO_CLOSE {close_self} | /[ \\t\\r\\n]*/"
+                    "ws /[^<\\s]/ {tail} | ws QWEN_NONCALL_TOOL_LT {tail} | ws {tc_to_tc} {tc_self} | ws QWEN_CLOSE_TO_FN {fn_self} | ws {tc_to_close} {close_self} | /[ \\t\\r\\n]*/"
                 )
             };
             let post_call_tail = if plan.single_call {
-                "ws /[^<\\s]/ qwen_after | ws QWEN_NONCALL_TOOL_LT qwen_after | ws QWEN_TC_TO_TC qwen_after_tc | ws QWEN_CLOSE_TO_FN qwen_after_fn | ws QWEN_TC_TO_CLOSE qwen_after_close"
+                format!(
+                    "ws /[^<\\s]/ qwen_after | ws QWEN_NONCALL_TOOL_LT qwen_after | ws {tc_to_tc} qwen_after_tc | ws QWEN_CLOSE_TO_FN qwen_after_fn | ws {tc_to_close} qwen_after_close"
+                )
             } else {
-                "ws /[^<\\s]/ qwen_body | ws QWEN_NONCALL_TOOL_LT qwen_body | ws QWEN_TC_TO_TC qwen_body_tc | ws QWEN_CLOSE_TO_FN qwen_body_fn | ws QWEN_TC_TO_CLOSE qwen_body_close"
+                format!(
+                    "ws /[^<\\s]/ qwen_body | ws QWEN_NONCALL_TOOL_LT qwen_body | ws {tc_to_tc} qwen_body_tc | ws QWEN_CLOSE_TO_FN qwen_body_fn | ws {tc_to_close} qwen_body_close"
+                )
             };
             rules.push_str(&format!(
                 "qwen_post_call: {post_call_tail}\n\
@@ -2166,7 +3055,7 @@ impl GrammarCompiler {
 
         if envelope.tool_body_start {
             rules.push_str(&format!("start: tool_after_open{tail_tools} ws\n"));
-        } else if let Some(end) = envelope.reasoning_end {
+        } else if let Some(end) = envelope.reasoning_end.as_deref() {
             if envelope.tool_ends_reasoning {
                 let mut rd = GrammarWithLexer::from_lark(format!(
                     "{}start: reasoning_done\n",
@@ -2411,7 +3300,7 @@ impl GrammarCompiler {
 
         if envelope.tool_body_start {
             rules.push_str(&format!("start: tool_after_open{tail_tools} ws\n"));
-        } else if let Some(end) = envelope.reasoning_end {
+        } else if let Some(end) = envelope.reasoning_end.as_deref() {
             let mut rg = GrammarWithLexer::from_lark(format!(
                 "{}start: reasoning\n",
                 self.region("reasoning", end)
@@ -2458,7 +3347,7 @@ impl GrammarCompiler {
 mod tests {
     use super::*;
     use crate::{
-        grammar::tests::{byte_tokenizer, byte_tokenizer_with},
+        grammar::tests::{byte_tokenizer, byte_tokenizer_with, byte_tokenizer_with_special},
         model::contract::{ReasoningParser, ReasoningParserKind, ToolParser, ToolParserKind},
         output::{
             Event, Input, OutputConfig, OutputPipeline, Termination,
@@ -2571,6 +3460,8 @@ mod tests {
                 kind: ToolParserKind::QwenCoder,
                 wrapping_newlines: wrapping as u32,
                 tag_separator: String::new(),
+                open: String::new(),
+                close: String::new(),
             });
             let mut out_cfg = OutputConfig {
                 syntax,
@@ -2688,6 +3579,8 @@ mod tests {
             kind: ToolParserKind::GlmArgumentTags,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         let mut glm_cfg = OutputConfig {
             syntax: glm_syntax,
@@ -2821,6 +3714,8 @@ mod tests {
             kind: ToolParserKind::TmlJson,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         syntax.reasoning = Some(ReasoningParser {
             kind: ReasoningParserKind::ContentHeaders,
@@ -2935,7 +3830,7 @@ mod tests {
         let env = OutputEnvelope {
             recipient: None,
             reasoning_end: None,
-            tool: Some(("<tool>", "</tool>")),
+            tool: Some(("<tool>".into(), "</tool>".into())),
             function: None,
             tool_ends_reasoning: false,
             response: None,
@@ -2948,6 +3843,7 @@ mod tests {
             ToolParserKind::MiniMaxXml,
             ToolParserKind::GemmaCall,
             ToolParserKind::Atem,
+            ToolParserKind::TaggedJson,
         ] {
             let plan = ToolGrammarPlan {
                 tools: vec![StrictToolSpec {
@@ -3022,6 +3918,528 @@ mod tests {
             .validate(r#"{"big": 123456789012345678901234567890}"#)
             .unwrap();
         assert!(grammar.validate(r#"{"big": 0}"#).is_err());
+
+        for maximum in [1_000_000_000_000_000_000u64, i64::MAX as u64] {
+            let schema = json!({"type":"object","additionalProperties":false,
+                "required":["n"],
+                "properties":{"n":{"type":"integer","maximum":maximum}}});
+            let grammar = validate_strict_tool_schema(&compiler, "measure", &schema).unwrap();
+            grammar.validate(&json!({"n": maximum}).to_string()).unwrap();
+            assert!(grammar.validate(&json!({"n": maximum + 1}).to_string()).is_err());
+        }
+
+        // Bounds that binary64 conversion, integer adjustment, or llguidance
+        // cannot enforce at their exact decimal value must fail admission with
+        // AdmissionError::Grammar (HTTP 400).
+        let min_rounded = json!({"type":"object","additionalProperties":false,
+            "required":["n"],
+            "properties":{"n":{"type":"integer","minimum":9_007_199_254_740_993u64}}});
+        let err = validate_strict_tool_schema(&compiler, "measure", &min_rounded)
+            .err()
+            .expect("integer minimum 2^53 + 1 must fail admission");
+        assert!(
+            matches!(err, Error::Admission(AdmissionError::Grammar(_))),
+            "{err}"
+        );
+
+        let excl_min_boundary = json!({"type":"object","additionalProperties":false,
+            "required":["n"],
+            "properties":{"n":{"type":"integer","exclusiveMinimum":9_007_199_254_740_992u64}}});
+        let err = validate_strict_tool_schema(&compiler, "measure", &excl_min_boundary)
+            .err()
+            .expect("integer exclusiveMinimum 2^53 must fail admission");
+        assert!(
+            matches!(err, Error::Admission(AdmissionError::Grammar(_))),
+            "{err}"
+        );
+
+        let max_rounded = json!({"type":"object","additionalProperties":false,
+            "required":["n"],
+            "properties":{"n":{"type":"integer","maximum":9_007_199_254_740_993u64}}});
+        let err = validate_strict_tool_schema(&compiler, "measure", &max_rounded)
+            .err()
+            .expect("integer maximum 2^53 + 1 must fail admission");
+        assert!(
+            matches!(err, Error::Admission(AdmissionError::Grammar(_))),
+            "{err}"
+        );
+
+        let raw_frac_rounded = r#"{"type":"object","additionalProperties":false,"required":["x"],
+            "properties":{"x":{"type":"number","minimum":0.30000000000000001}}}"#;
+        let frac_rounded: Value = serde_json::from_str(raw_frac_rounded).unwrap();
+        let err = validate_strict_tool_schema_with_raw(
+            &compiler,
+            "measure",
+            &frac_rounded,
+            Some(raw_frac_rounded),
+        )
+        .err()
+        .expect("number minimum 0.30000000000000001 must fail admission");
+        assert!(
+            matches!(err, Error::Admission(AdmissionError::Grammar(_))),
+            "{err}"
+        );
+
+        let rejected_int_min = json!({"type":"object","additionalProperties":false,
+            "required":["n"],
+            "properties":{"n":{"type":"integer","minimum":i64::MIN}}});
+        let err = validate_strict_tool_schema(&compiler, "measure", &rejected_int_min)
+            .err()
+            .expect("integer minimum -2^63 should fail admission");
+        assert!(matches!(err, Error::Admission(AdmissionError::Grammar(_))), "{err}");
+
+        let rejected_num_min = json!({"type":"object","additionalProperties":false,
+            "required":["x"],
+            "properties":{"x":{"type":"number","minimum":1_152_921_504_606_846_976u64}}});
+        let err = validate_strict_tool_schema(&compiler, "measure", &rejected_num_min)
+            .err()
+            .expect("number minimum 2^60 should fail admission");
+        assert!(matches!(err, Error::Admission(AdmissionError::Grammar(_))), "{err}");
+    }
+
+    #[test]
+    fn strict_exact_decimal_bounds_both_signs_adjustments_and_nested_schemas() {
+        let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
+
+        let validate_raw = |raw: &str| {
+            let val: Value = serde_json::from_str(raw).unwrap();
+            validate_strict_tool_schema_with_raw(&compiler, "measure", &val, Some(raw))
+        };
+
+        // 1. Admitted exact integer bounds of both signs: verify both sides of every boundary.
+        for (raw, valid, invalid) in [
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["n"],"properties":{"n":{"type":"integer","minimum":9007199254740992}}}"#,
+                r#"{"n":9007199254740992}"#,
+                r#"{"n":9007199254740991}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["n"],"properties":{"n":{"type":"integer","minimum":-9007199254740992}}}"#,
+                r#"{"n":-9007199254740992}"#,
+                r#"{"n":-9007199254740993}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["n"],"properties":{"n":{"type":"integer","minimum":-1000000000000000000}}}"#,
+                r#"{"n":-1000000000000000000}"#,
+                r#"{"n":-1000000000000000001}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["n"],"properties":{"n":{"type":"integer","exclusiveMinimum":9007199254740991}}}"#,
+                r#"{"n":9007199254740992}"#,
+                r#"{"n":9007199254740991}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["n"],"properties":{"n":{"type":"integer","exclusiveMinimum":-9007199254740992}}}"#,
+                r#"{"n":-9007199254740991}"#,
+                r#"{"n":-9007199254740992}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["n"],"properties":{"n":{"type":"integer","exclusiveMaximum":9007199254740992}}}"#,
+                r#"{"n":9007199254740991}"#,
+                r#"{"n":9007199254740992}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["n"],"properties":{"n":{"type":"integer","exclusiveMaximum":-9007199254740991}}}"#,
+                r#"{"n":-9007199254740992}"#,
+                r#"{"n":-9007199254740991}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["n"],"properties":{"n":{"type":"integer","minimum":1.5}}}"#,
+                r#"{"n":2}"#,
+                r#"{"n":1}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["n"],"properties":{"n":{"type":"integer","maximum":-1.5}}}"#,
+                r#"{"n":-2}"#,
+                r#"{"n":-1}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["n"],"properties":{"n":{"type":"integer","exclusiveMinimum":1.5}}}"#,
+                r#"{"n":2}"#,
+                r#"{"n":1}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["n"],"properties":{"n":{"type":"integer","exclusiveMaximum":-1.5}}}"#,
+                r#"{"n":-2}"#,
+                r#"{"n":-1}"#,
+            ),
+        ] {
+            let g = validate_raw(raw)
+                .unwrap_or_else(|e| panic!("expected exact integer bound to admit ({raw}): {e}"));
+            g.validate(valid)
+                .unwrap_or_else(|e| panic!("expected {valid} valid for {raw}: {e}"));
+            assert!(
+                g.validate(invalid).is_err(),
+                "expected {invalid} invalid for {raw}"
+            );
+        }
+
+        // 2. Rejected integer bounds of both signs (rounding, adjustment, saturation, i64::MIN).
+        for raw in [
+            r#"{"type":"object","additionalProperties":false,"required":["n"],"properties":{"n":{"type":"integer","minimum":9007199254740993}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["n"],"properties":{"n":{"type":"integer","maximum":9007199254740993}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["n"],"properties":{"n":{"type":"integer","minimum":-9007199254740993}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["n"],"properties":{"n":{"type":"integer","maximum":-9007199254740993}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["n"],"properties":{"n":{"type":"integer","exclusiveMinimum":9007199254740992}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["n"],"properties":{"n":{"type":"integer","exclusiveMaximum":-9007199254740992}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["n"],"properties":{"n":{"type":"integer","maximum":9223372036854775806}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["n"],"properties":{"n":{"type":"integer","maximum":9223372036854775808}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["n"],"properties":{"n":{"type":"integer","minimum":-9223372036854775807}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["n"],"properties":{"n":{"type":"integer","minimum":-9223372036854775808}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["n"],"properties":{"n":{"type":"integer","maximum":-9223372036854775808}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["n"],"properties":{"n":{"type":"integer","minimum":9007199254740992.5}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["n"],"properties":{"n":{"type":"integer","maximum":-9007199254740992.5}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["n"],"properties":{"n":{"type":"integer","minimum":1.00000000000000001}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["n"],"properties":{"n":{"type":"integer","maximum":-1.00000000000000001}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["n"],"properties":{"n":{"type":"integer","exclusiveMaximum":1.00000000000000001}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["n"],"properties":{"n":{"type":"integer","exclusiveMinimum":-1.00000000000000001}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["n"],"properties":{"n":{"type":"integer","minimum":1.00000000000000001,"maximum":1.00000000000000002}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["n"],"properties":{"n":{"type":"integer","minimum":1e-325}}}"#,
+        ] {
+            let err = validate_raw(raw).err().unwrap_or_else(|| {
+                panic!("expected unrepresentable integer bound to fail admission: {raw}")
+            });
+            assert!(
+                matches!(err, Error::Admission(AdmissionError::Grammar(_))),
+                "{raw}: {err}"
+            );
+        }
+
+        // 3. Admitted exact number bounds of both signs (including equivalent decimal
+        // spellings, sign-asymmetric ranges, large fractional bounds, and neighbor
+        // classes adjacent to the rejected llguidance sub-unit shapes).
+        for (raw, valid, invalid) in [
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","minimum":0.30}}}"#,
+                r#"{"x":0.3}"#,
+                r#"{"x":0.29999999999999999}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","minimum":3e-1}}}"#,
+                r#"{"x":0.3}"#,
+                r#"{"x":0.29999999999999999}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","maximum":-3e-1}}}"#,
+                r#"{"x":-0.3}"#,
+                r#"{"x":-0.29999999999999999}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","minimum":0.30000000000000004}}}"#,
+                r#"{"x":0.30000000000000004}"#,
+                r#"{"x":0.3}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","maximum":-0.30000000000000004}}}"#,
+                r#"{"x":-0.30000000000000004}"#,
+                r#"{"x":-0.3}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","exclusiveMinimum":9007199254740992}}}"#,
+                r#"{"x":9007199254740992.1}"#,
+                r#"{"x":9007199254740992}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","exclusiveMaximum":-9007199254740992}}}"#,
+                r#"{"x":-9007199254740992.1}"#,
+                r#"{"x":-9007199254740992}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","exclusiveMinimum":-1,"maximum":-0.5}}}"#,
+                r#"{"x":-0.999}"#,
+                r#"{"x":-1}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","minimum":-1,"exclusiveMaximum":0}}}"#,
+                r#"{"x":-0.001}"#,
+                r#"{"x":-0}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","exclusiveMinimum":0}}}"#,
+                r#"{"x":0.001}"#,
+                r#"{"x":0}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","exclusiveMinimum":0,"maximum":1.5}}}"#,
+                r#"{"x":0.001}"#,
+                r#"{"x":0}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","minimum":-1.5,"exclusiveMaximum":0}}}"#,
+                r#"{"x":-0.001}"#,
+                r#"{"x":0}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","minimum":-5.5,"maximum":-0.5}}}"#,
+                r#"{"x":-5.5}"#,
+                r#"{"x":-5.5001}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","maximum":1000000000000000.5}}}"#,
+                r#"{"x":1000000000000000.5}"#,
+                r#"{"x":1000000000000000.6}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","minimum":100000000000000.1}}}"#,
+                r#"{"x":100000000000000.1}"#,
+                r#"{"x":100000000000000.0}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","minimum":0,"maximum":0.5}}}"#,
+                r#"{"x":0.5}"#,
+                r#"{"x":0.9}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","minimum":1,"maximum":1.5}}}"#,
+                r#"{"x":1.5}"#,
+                r#"{"x":1.9}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","minimum":-1.5,"maximum":-1}}}"#,
+                r#"{"x":-1.5}"#,
+                r#"{"x":-1.9}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","maximum":0.25}}}"#,
+                r#"{"x":0.20}"#,
+                r#"{"x":0.26}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","minimum":0.5,"maximum":0.55}}}"#,
+                r#"{"x":0.50}"#,
+                r#"{"x":0.56}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","exclusiveMaximum":0}}}"#,
+                r#"{"x":-0.001}"#,
+                r#"{"x":0}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","exclusiveMaximum":0}}}"#,
+                r#"{"x":-0.001}"#,
+                r#"{"x":-0}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","exclusiveMinimum":1,"maximum":2.5}}}"#,
+                r#"{"x":1.001}"#,
+                r#"{"x":1}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","minimum":-2.5,"exclusiveMaximum":-1}}}"#,
+                r#"{"x":-1.001}"#,
+                r#"{"x":-1}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","minimum":0.0,"maximum":-0.0}}}"#,
+                r#"{"x":0}"#,
+                r#"{"x":0.1}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","minimum":-0.0}}}"#,
+                r#"{"x":0}"#,
+                r#"{"x":-0.1}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","exclusiveMinimum":0,"maximum":1}}}"#,
+                r#"{"x":0.001}"#,
+                r#"{"x":0.0}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","exclusiveMinimum":0,"exclusiveMaximum":1}}}"#,
+                r#"{"x":0.5}"#,
+                r#"{"x":1.0}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","exclusiveMinimum":1,"exclusiveMaximum":2}}}"#,
+                r#"{"x":1.5}"#,
+                r#"{"x":1.0}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","exclusiveMinimum":-1,"exclusiveMaximum":0}}}"#,
+                r#"{"x":-0.5}"#,
+                r#"{"x":-0.0}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","minimum":0.5,"exclusiveMaximum":1}}}"#,
+                r#"{"x":0.99}"#,
+                r#"{"x":1.0}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","exclusiveMinimum":0}}}"#,
+                r#"{"x":0.001}"#,
+                r#"{"x":0.0}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","exclusiveMinimum":1}}}"#,
+                r#"{"x":1.001}"#,
+                r#"{"x":1.0}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","exclusiveMaximum":-1}}}"#,
+                r#"{"x":-1.001}"#,
+                r#"{"x":-1.0}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","minimum":0,"exclusiveMaximum":0.5}}}"#,
+                r#"{"x":0.49}"#,
+                r#"{"x":0.50}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","exclusiveMinimum":0.25}}}"#,
+                r#"{"x":0.251}"#,
+                r#"{"x":0.250}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","maximum":-0.0}}}"#,
+                r#"{"x":0}"#,
+                r#"{"x":0.1}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","minimum":-0.5,"maximum":-0.0}}}"#,
+                r#"{"x":0}"#,
+                r#"{"x":0.1}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","minimum":-0.0,"maximum":0.5}}}"#,
+                r#"{"x":0}"#,
+                r#"{"x":-0.1}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","exclusiveMinimum":-0.5,"maximum":0.5}}}"#,
+                r#"{"x":0}"#,
+                r#"{"x":-0.5}"#,
+            ),
+        ] {
+            let g = validate_raw(raw)
+                .unwrap_or_else(|e| panic!("expected exact number bound to admit ({raw}): {e}"));
+            g.validate(valid)
+                .unwrap_or_else(|e| panic!("expected {valid} valid for {raw}: {e}"));
+            assert!(
+                g.validate(invalid).is_err(),
+                "expected {invalid} invalid for {raw}"
+            );
+        }
+
+        // 4. Rejected number bounds (binary64 precision loss, large bounds, and llguidance boundary bugs).
+        for raw in [
+            r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","minimum":0.30000000000000001}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","maximum":0.30000000000000001}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","exclusiveMinimum":-0.30000000000000001}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","exclusiveMaximum":-0.30000000000000001}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","minimum":1.00000000000000001}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","maximum":-1.00000000000000001}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","minimum":9007199254740993}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","maximum":-9007199254740993}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","minimum":9007199254740992.5}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","maximum":-9007199254740992.5}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","minimum":100000000000000000001}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","exclusiveMinimum":0,"maximum":0.5}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","exclusiveMinimum":1,"maximum":1.5}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","minimum":-1.5,"exclusiveMaximum":-1}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","minimum":-0.5,"exclusiveMaximum":0}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","minimum":-0.0,"maximum":0.0}}}"#,
+        ] {
+            let err = validate_raw(raw).err().unwrap_or_else(|| {
+                panic!("expected unrepresentable number bound to fail admission: {raw}")
+            });
+            assert!(
+                matches!(err, Error::Admission(AdmissionError::Grammar(_))),
+                "{raw}: {err}"
+            );
+        }
+
+        // 5. Nested schemas ($defs/$ref incl. JSON-pointer escapes, definitions/$ref,
+        // anyOf, items, prefixItems, union types, escaped keys, and last-key-wins duplicates).
+        for raw in [
+            r##"{"type":"object","additionalProperties":false,"required":["x"],"$defs":{"Amt":{"type":"number","minimum":0.30000000000000001}},"properties":{"x":{"$ref":"#/$defs/Amt"}}}"##,
+            r##"{"type":"object","additionalProperties":false,"required":["x"],"$defs":{"a~b/c":{"type":"number","minimum":0.30000000000000001}},"properties":{"x":{"$ref":"#/$defs/a~0b~1c"}}}"##,
+            r##"{"type":"object","additionalProperties":false,"required":["x"],"definitions":{"Amt":{"type":"number","maximum":-0.30000000000000001}},"properties":{"x":{"$ref":"#/definitions/Amt"}}}"##,
+            r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"anyOf":[{"type":"null"},{"type":"number","minimum":0.30000000000000001}]}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"array","items":{"type":"number","minimum":0.30000000000000001}}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"array","prefixItems":[{"type":"integer","minimum":1.00000000000000001}],"items":false}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":["number","null"],"minimum":0.30000000000000001}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":["integer","number"],"minimum":0.30000000000000001}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","\u006dinimum":0.30000000000000001}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","minimum":0.3,"minimum":0.30000000000000001}}}"#,
+        ] {
+            let err = validate_raw(raw).err().unwrap_or_else(|| {
+                panic!("expected nested unrepresentable bound to fail admission: {raw}")
+            });
+            assert!(
+                matches!(err, Error::Admission(AdmissionError::Grammar(_))),
+                "{raw}: {err}"
+            );
+        }
+
+        // Multi-type unions where exact and compiled integer intervals agree the
+        // integer branch is empty must stay satisfiable via their other branch,
+        // while an integer-only schema or a rounding-corrupted empty interval fails.
+        for (raw, valid, invalid) in [
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":["integer","number"],"exclusiveMinimum":0,"exclusiveMaximum":1}}}"#,
+                r#"{"x":0.5}"#,
+                r#"{"x":1}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":["integer","null"],"exclusiveMinimum":0,"exclusiveMaximum":1}}}"#,
+                r#"{"x":null}"#,
+                r#"{"x":0}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":["integer","null"],"minimum":0.25,"maximum":0.75}}}"#,
+                r#"{"x":null}"#,
+                r#"{"x":0}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"anyOf":[{"type":"integer","minimum":0.25,"maximum":0.75},{"type":"null"}]}}}"#,
+                r#"{"x":null}"#,
+                r#"{"x":1}"#,
+            ),
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"anyOf":[{"type":"number","minimum":5,"maximum":3},{"type":"null"}]}}}"#,
+                r#"{"x":null}"#,
+                r#"{"x":4}"#,
+            ),
+        ] {
+            let g = validate_raw(raw).unwrap_or_else(|e| {
+                panic!("expected satisfiable union schema to admit ({raw}): {e}")
+            });
+            g.validate(valid).unwrap();
+            assert!(g.validate(invalid).is_err());
+        }
+        for raw in [
+            r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"integer","exclusiveMinimum":0,"exclusiveMaximum":1}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"integer","minimum":0.25,"maximum":0.75}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":["integer","null"],"minimum":1.00000000000000001,"maximum":1.00000000000000002}}}"#,
+            r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":["integer","null"],"minimum":18014398509481984,"exclusiveMaximum":18014398509481985}}}"#,
+        ] {
+            let err = validate_raw(raw).err().unwrap_or_else(|| {
+                panic!("expected empty/rounded integer schema to fail admission: {raw}")
+            });
+            assert!(
+                matches!(err, Error::Admission(AdmissionError::Grammar(_))),
+                "{raw}: {err}"
+            );
+        }
+
+        // Duplicate key where the winning last key is exact must be admitted, and
+        // JSON-pointer escaped `$defs` entries with exact bounds must admit cleanly.
+        for (raw, valid, invalid) in [
+            (
+                r#"{"type":"object","additionalProperties":false,"required":["x"],"properties":{"x":{"type":"number","minimum":0.30000000000000001,"minimum":0.3}}}"#,
+                r#"{"x":0.3}"#,
+                r#"{"x":0.29}"#,
+            ),
+            (
+                r##"{"type":"object","additionalProperties":false,"required":["x"],"$defs":{"a~b/c":{"type":"number","minimum":0.3}},"properties":{"x":{"$ref":"#/$defs/a~0b~1c"}}}"##,
+                r#"{"x":0.3}"#,
+                r#"{"x":0.29}"#,
+            ),
+        ] {
+            let g = validate_raw(raw).unwrap();
+            g.validate(valid).unwrap();
+            assert!(g.validate(invalid).is_err());
+        }
     }
 
     #[test]
@@ -3057,7 +4475,7 @@ mod tests {
         let env = OutputEnvelope {
             recipient: None,
             reasoning_end: None,
-            tool: Some(("<tool_call>", "</tool_call>")),
+            tool: Some(("<tool_call>".into(), "</tool_call>".into())),
             function: None,
             tool_ends_reasoning: false,
             response: None,
@@ -3166,6 +4584,8 @@ mod tests {
             kind: ToolParserKind::QwenCoder,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         let mut out_cfg = OutputConfig {
             syntax,
@@ -3288,6 +4708,8 @@ mod tests {
             kind: ToolParserKind::QwenCoder,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         let mut out_cfg = OutputConfig {
             syntax,
@@ -3357,6 +4779,8 @@ mod tests {
             kind: ToolParserKind::QwenCoder,
             wrapping_newlines: 1,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         let mut out_cfg = OutputConfig {
             syntax,
@@ -3412,6 +4836,8 @@ mod tests {
             kind: ToolParserKind::QwenCoder,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         let mut out_cfg = OutputConfig {
             syntax,
@@ -3449,6 +4875,265 @@ mod tests {
         }
     }
 
+    /// Qwen4 tokenizers mark these markers special. Bytes 1, 2, and 3 in test text stand for them.
+    const QWEN_SPECIAL_MARKERS: [&str; 3] = ["<tool_call>", "</tool_call>", "</think>"];
+
+    fn qwen_special_ids(tokenizer: &tokenizers::Tokenizer, text: &str) -> Vec<u32> {
+        text.bytes()
+            .map(|byte| match byte {
+                1..=3 => tokenizer
+                    .token_to_id(QWEN_SPECIAL_MARKERS[usize::from(byte) - 1])
+                    .unwrap(),
+                byte => u32::from(byte),
+            })
+            .collect()
+    }
+
+    fn qwen_special_config(
+        schema: &Value,
+        wrapping_newlines: u32,
+        reasoning: bool,
+    ) -> OutputConfig {
+        let mut syntax = crate::model::testing::metadata().frontend;
+        syntax.reasoning = reasoning.then(|| ReasoningParser {
+            kind: ReasoningParserKind::ThinkTags,
+            open: "<think>".into(),
+            close: "</think>".into(),
+            wrapping_newlines,
+            terminal_markers: vec!["<tool_call>".into()],
+        });
+        syntax.tools = Some(ToolParser {
+            kind: ToolParserKind::QwenCoder,
+            wrapping_newlines,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+        });
+        OutputConfig {
+            syntax,
+            control_tokens: vec![],
+            content: TaggedConfig {
+                structured: false,
+                start: if reasoning {
+                    OutputStart::Reasoning
+                } else {
+                    OutputStart::Content
+                },
+                tools: vec![json!({"type":"function","function":{
+                    "name":"weather","strict":true,"parameters":schema
+                }})],
+            },
+        }
+    }
+
+    fn qwen_special_plan(
+        schema: &Value,
+        wrapping_newlines: u32,
+        require_call: bool,
+        single_call: bool,
+    ) -> ToolGrammarPlan<'_> {
+        ToolGrammarPlan {
+            tools: vec![StrictToolSpec {
+                name: "weather".into(),
+                strict_schema: Some(schema),
+            }],
+            syntax: Some((
+                ToolParserKind::QwenCoder,
+                wrapping_newlines as usize,
+                String::new(),
+            )),
+            dsml_token: None,
+            allow_undeclared: !require_call,
+            require_call,
+            single_call,
+        }
+    }
+
+    fn qwen_special_call(wrapping_newlines: u32) -> &'static str {
+        if wrapping_newlines == 0 {
+            "\x01<function=weather><parameter=city>Berlin</parameter></function>\x02"
+        } else {
+            "\x01\n<function=weather>\n<parameter=city>\nBerlin\n</parameter>\n</function>\n\x02"
+        }
+    }
+
+    fn qwen_special_accepts(
+        compiler: &GrammarCompiler,
+        env: &OutputEnvelope,
+        plan: &ToolGrammarPlan,
+        tokenizer: &tokenizers::Tokenizer,
+        text: &str,
+    ) -> bool {
+        let mut grammar = compiler
+            .compile_with_strict_tools(None, Some(env), plan)
+            .unwrap();
+        qwen_special_ids(tokenizer, text)
+            .into_iter()
+            .chain([256])
+            .all(|id| grammar.advance(id).is_ok())
+    }
+
+    fn qwen_special_args(
+        tokenizer: &tokenizers::Tokenizer,
+        config: OutputConfig,
+        text: &str,
+    ) -> Value {
+        let mut parser = OutputPipeline::new(config);
+        let mut events = Vec::new();
+        for id in qwen_special_ids(tokenizer, text) {
+            events.extend(parser.push(Input::Token(id)).unwrap());
+            let decoded = tokenizer.decode(&[id], false).unwrap();
+            events.extend(parser.push(Input::Text(&decoded)).unwrap());
+        }
+        events.extend(parser.finish(Termination::Eos).unwrap());
+        let arguments: String = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::ToolArguments { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        serde_json::from_str(&arguments).unwrap()
+    }
+
+    #[test]
+    fn qwen_special_token_call_delimiters_start_and_close_strict_calls() {
+        let tokenizer = byte_tokenizer_with_special(&QWEN_SPECIAL_MARKERS);
+        let open = tokenizer.token_to_id("<tool_call>").unwrap();
+        let compiler = GrammarCompiler::new(&tokenizer, 320, &[256, 257], &[]).unwrap();
+        let schema = json!({"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false});
+        for wrapping_newlines in [0, 1] {
+            let config = qwen_special_config(&schema, wrapping_newlines, false);
+            let env = OutputPipeline::grammar_envelope(&config).unwrap();
+            let call = qwen_special_call(wrapping_newlines);
+            for (require_call, single_call) in [(false, true), (false, false), (true, true)] {
+                let plan = qwen_special_plan(&schema, wrapping_newlines, require_call, single_call);
+                let grammar = compiler
+                    .compile_with_strict_tools(None, Some(&env), &plan)
+                    .unwrap();
+                assert_ne!(
+                    grammar.mask()[open as usize / 32] & (1 << (open % 32)),
+                    0,
+                    "{wrapping_newlines} {require_call} {single_call}"
+                );
+                for (text, accepted) in [
+                    (call.to_owned(), true),
+                    (format!("Checking. {call}"), true),
+                    (format!("{call}\n{call}"), !single_call),
+                    (format!("{call}{call}"), !single_call),
+                    (format!("{call} Done."), !require_call),
+                    (format!("{call}\n{call}\nDone."), !single_call),
+                    (
+                        format!("{call}\n{}", call.replace('\x01', "<tool_call>")),
+                        false,
+                    ),
+                    (call.replace("</parameter>", ""), false),
+                    (
+                        call.replace('\x01', "<tool_call>")
+                            .replace('\x02', "</tool_call>"),
+                        false,
+                    ),
+                ] {
+                    assert_eq!(
+                        qwen_special_accepts(&compiler, &env, &plan, &tokenizer, &text),
+                        accepted,
+                        "{text:?} {wrapping_newlines} {require_call} {single_call}"
+                    );
+                }
+            }
+            assert_eq!(
+                qwen_special_args(&tokenizer, config, call),
+                json!({"city":"Berlin"})
+            );
+        }
+    }
+
+    #[test]
+    fn qwen_special_token_call_delimiters_follow_or_end_reasoning() {
+        let tokenizer = byte_tokenizer_with_special(&QWEN_SPECIAL_MARKERS);
+        let compiler = GrammarCompiler::new(&tokenizer, 320, &[256, 257], &[]).unwrap();
+        let schema = json!({"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false});
+        for wrapping_newlines in [0, 1] {
+            let config = qwen_special_config(&schema, wrapping_newlines, true);
+            let env = OutputPipeline::grammar_envelope(&config).unwrap();
+            assert!(env.tool_ends_reasoning);
+            let call = qwen_special_call(wrapping_newlines);
+            for require_call in [false, true] {
+                let plan = qwen_special_plan(&schema, wrapping_newlines, require_call, true);
+                for (text, accepted) in [
+                    (format!("Plan.\x03{call}"), true),
+                    (format!("Plan.\x03Checking. {call}"), true),
+                    (format!("Plan.{call}"), true),
+                    ("Plan.\x03Hello.".to_owned(), !require_call),
+                    (
+                        format!(
+                            "Plan.{}",
+                            call.replace('\x01', "<tool_call>")
+                                .replace('\x02', "</tool_call>")
+                        ),
+                        false,
+                    ),
+                ] {
+                    assert_eq!(
+                        qwen_special_accepts(&compiler, &env, &plan, &tokenizer, &text),
+                        accepted,
+                        "{text:?} {wrapping_newlines} {require_call}"
+                    );
+                }
+            }
+            assert_eq!(
+                qwen_special_args(&tokenizer, config, &format!("Plan.{call}")),
+                json!({"city":"Berlin"})
+            );
+        }
+    }
+
+    #[test]
+    fn qwen_special_token_delimiters_keep_prose_mentions_and_inline_calls() {
+        let tokenizer = byte_tokenizer_with_special(&QWEN_SPECIAL_MARKERS);
+        let compiler = GrammarCompiler::new(&tokenizer, 320, &[256, 257], &[]).unwrap();
+        let schema = json!({"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false});
+        let config = qwen_special_config(&schema, 0, false);
+        let env = OutputPipeline::grammar_envelope(&config).unwrap();
+        let plan = qwen_special_plan(&schema, 0, false, true);
+        let accepts = |text: &str| qwen_special_accepts(&compiler, &env, &plan, &tokenizer, text);
+        for text in [
+            "Use \x01<3",
+            "Use \x01<foo> literally.",
+            "Use \x01<tool_<b> literally.",
+            "Use \x01<<3 in prose.",
+            "Use `\x01` to mark a call.",
+            "Close with \x02.",
+            "Avoid \x02",
+            "Use \x01\x02<b> literally.",
+            "Use \x02<b> literally.",
+            "Use <function=weather> \x02 literally.",
+        ] {
+            assert!(accepts(text), "{text:?}");
+        }
+        for inline_call in [
+            "Use `\x01<function=weather><parameter=city>NYC</parameter></function>\x02` to call.",
+            "Use \x01<\x01<function=weather><parameter=city>NYC</parameter></function>\x02",
+            "Use <function=weather>\x01<function=weather><parameter=city>NYC</parameter></function>\x02",
+            "Use <function=weather> <\x01<function=weather><parameter=city>NYC</parameter></function>\x02",
+        ] {
+            assert!(accepts(inline_call), "{inline_call:?}");
+            assert_eq!(
+                qwen_special_args(&tokenizer, config.clone(), inline_call),
+                json!({"city":"NYC"})
+            );
+        }
+        for text in [
+            "Avoid \x01",
+            "Avoid \x01   ",
+            "Avoid \x01<\x01",
+            "Avoid <function=weather><\x01",
+            "Use <function=weather> <tool_call><function=weather><parameter=city>NYC</parameter></function>\x02",
+        ] {
+            assert!(!accepts(text), "{text:?}");
+        }
+    }
+
     #[test]
     fn qwen_prose_may_mention_the_function_tag() {
         let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
@@ -3459,6 +5144,8 @@ mod tests {
             kind: ToolParserKind::QwenCoder,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         let mut out_cfg = OutputConfig {
             syntax,
@@ -3603,6 +5290,8 @@ mod tests {
             kind: ToolParserKind::GlmArgumentTags,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         let mut out_cfg = OutputConfig {
             syntax,
@@ -3765,6 +5454,8 @@ mod tests {
                 kind,
                 wrapping_newlines: 0,
                 tag_separator: String::new(),
+                open: String::new(),
+                close: String::new(),
             });
             let mut cfg = OutputConfig {
                 syntax: syn,
@@ -3817,6 +5508,113 @@ mod tests {
     }
 
     #[test]
+    fn tml_strict_parser_preserves_30_digit_integers() {
+        let tokenizer = byte_tokenizer_with(&CONTROL_MARKERS);
+        let controls: Vec<_> = CONTROL_MARKERS
+            .iter()
+            .map(|marker| (tokenizer.token_to_id(marker).unwrap(), (*marker).to_owned()))
+            .collect();
+        let compiler = GrammarCompiler::new(&tokenizer, 320, &[256, 257], &controls).unwrap();
+        let big = "123456789012345678901234567890";
+        let big_schema = json!({
+            "type": "object",
+            "$defs": {"BigInt": {"type": "integer"}},
+            "properties": {
+                "top": {"type": "integer"},
+                "via_any": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+                "via_ref": {"$ref": "#/$defs/BigInt"},
+                "nested": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "integer"},
+                        "arr": {"type": "array", "items": {"type": "integer"}}
+                    },
+                    "required": ["id", "arr"],
+                    "additionalProperties": false
+                }
+            },
+            "required": ["top", "via_any", "via_ref", "nested"],
+            "additionalProperties": false
+        });
+        let validator = validate_strict_tool_schema(&compiler, "audit", &big_schema).unwrap();
+        let mut syn = crate::model::testing::metadata().frontend;
+        syn.reasoning = None;
+        syn.tools = Some(ToolParser {
+            kind: ToolParserKind::TmlJson,
+            wrapping_newlines: 0,
+            tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
+        });
+        let mut cfg = OutputConfig {
+            syntax: syn,
+            control_tokens: controls.clone(),
+            content: TaggedConfig {
+                structured: false,
+                start: OutputStart::RecipientHeader,
+                tools: vec![json!({
+                    "type": "function",
+                    "function": {"name": "audit", "strict": true, "parameters": big_schema}
+                })],
+            },
+        };
+        let env = OutputPipeline::grammar_envelope(&cfg).unwrap();
+        let plan = ToolGrammarPlan {
+            tools: vec![StrictToolSpec {
+                name: "audit".into(),
+                strict_schema: Some(&big_schema),
+            }],
+            syntax: Some((ToolParserKind::TmlJson, 0, String::new())),
+            dsml_token: None,
+            allow_undeclared: false,
+            require_call: true,
+            single_call: true,
+        };
+        let mut grammar = compiler
+            .compile_presented_strict_tools(None, Some(&env), &plan, Some(&mut cfg.content))
+            .unwrap();
+        let invoke_id = tokenizer.token_to_id("<|content_invoke_tool_json|>").unwrap();
+        let end_id = tokenizer.token_to_id("<|end_message|>").unwrap();
+        let payload = format!(
+            r#"{{"name":"audit","args":{{"top":{big},"via_any":{big},"via_ref":{big},"nested":{{"id":{big},"arr":[{big}]}}}}}}"#
+        );
+        for token in b"audit"
+            .iter()
+            .copied()
+            .map(u32::from)
+            .chain([invoke_id])
+            .chain(payload.bytes().map(u32::from))
+            .chain([end_id, 256])
+        {
+            grammar.advance(token).unwrap();
+        }
+        assert!(grammar.is_stopped());
+
+        let mut pipe = OutputPipeline::new(cfg);
+        let mut evs = pipe.push(Input::Text("audit")).unwrap();
+        evs.extend(pipe.push(Input::Token(invoke_id)).unwrap());
+        evs.extend(pipe.push(Input::Text("<|content_invoke_tool_json|>")).unwrap());
+        evs.extend(pipe.push(Input::Text(&payload)).unwrap());
+        evs.extend(pipe.push(Input::Token(end_id)).unwrap());
+        evs.extend(pipe.push(Input::Text("<|end_message|>")).unwrap());
+        evs.extend(pipe.finish(Termination::Eos).unwrap());
+
+        let raw_args = evs
+            .into_iter()
+            .find_map(|ev| match ev {
+                Event::ToolArguments { text, .. } => Some(text),
+                _ => None,
+            })
+            .expect("expected TML strict tool arguments");
+        validator.validate(&raw_args).unwrap();
+        assert_eq!(
+            raw_args.matches(big).count(),
+            5,
+            "TmlJson lost 30-digit precision: {raw_args}"
+        );
+    }
+
+    #[test]
     fn glm_required_parallel_grammar_rejects_prose_and_accepts_multiple_calls() {
         let compiler = GrammarCompiler::new(&byte_tokenizer(), 320, &[256, 257], &[]).unwrap();
         let zero_schema =
@@ -3827,6 +5625,8 @@ mod tests {
             kind: ToolParserKind::GlmArgumentTags,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         let mut out_cfg = OutputConfig {
             syntax,
@@ -3984,6 +5784,8 @@ mod tests {
             kind: ToolParserKind::QwenCoder,
             wrapping_newlines: 0,
             tag_separator: String::new(),
+            open: String::new(),
+            close: String::new(),
         });
         let mut out_cfg = OutputConfig {
             syntax,
@@ -4152,6 +5954,8 @@ mod tests {
                 kind: case.kind,
                 wrapping_newlines: 0,
                 tag_separator: case.separator.into(),
+                open: String::new(),
+                close: String::new(),
             });
             let config = OutputConfig {
                 syntax,
@@ -4246,6 +6050,8 @@ mod tests {
             kind: ToolParserKind::Dsml,
             wrapping_newlines: 0,
             tag_separator: " ".into(),
+            open: String::new(),
+            close: String::new(),
         });
         let config = OutputConfig {
             syntax,
@@ -4420,7 +6226,7 @@ mod tests {
         let envelope = OutputEnvelope {
             recipient: None,
             reasoning_end: None,
-            tool: Some(("<｜DSML｜ calls>", "</｜DSML｜ calls>")),
+            tool: Some(("<｜DSML｜ calls>".into(), "</｜DSML｜ calls>".into())),
             function: None,
             tool_ends_reasoning: false,
             tool_body_start: true,

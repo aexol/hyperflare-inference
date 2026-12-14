@@ -4,10 +4,13 @@
 
 """Physical-memory budgets for preparation workers and kernel tuning."""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import ctypes
 import gc
 import os
 import re
+import sys
 from pathlib import Path
 
 _WORKER_BYTES = 2 << 30
@@ -16,10 +19,86 @@ FORWARD_WORKER_BYTES = 32 << 30
 _HEADROOM_BYTES = 8 << 30
 # Kernel modules and temporary compiler objects retained by each tuning rank.
 _TUNING_GROWTH_BYTES = 1 << 30
+_TUNING_GROWTH_BYTES_OVERRIDE: ContextVar[int | None] = ContextVar(
+    "flare_tuning_growth_bytes_override", default=None
+)
+# Linux unified-memory SoCs with <= 16 GiB DRAM (e.g. 8-16 GiB Jetson Orin) use scaled host
+# budgets; > 16 GiB integrated hosts, Windows WDDM iGPUs, and discrete GPUs use the full budgets
+# above. On 8 GiB Orin Nano (7.37 GiB MemTotal), a spawned PyTorch+CUDA worker used 605 MiB RSS
+# (485 MiB torch import + 120 MiB CUDA context) and 1000 MiB VmHWM (930 MiB MemAvailable delta)
+# on a single-op Inductor compile.
+SMALL_INTEGRATED_MEMORY_BYTES = 16 << 30
+_SMALL_INTEGRATED_HEADROOM_BYTES = 128 << 20
+_SMALL_INTEGRATED_TUNING_GROWTH_BYTES = 128 << 20
+_SMALL_INTEGRATED_WORKER_BYTES = 1 << 30
 # Host memory a preparing process holds for each compiled forward it restores to warm and capture:
 # its generated module and kernel launchers. On GB10, both GLM TP2 ranks grew 3.47-3.50 GB (62 MiB
 # per forward) from KV allocation through loading 56 forwards, warmup and capturing 80 graphs.
 COMPILED_FORWARD_BYTES = 80 << 20
+_MIN_FREE_KBYTES_DIAGNOSTIC_BYTES = 256 << 20
+
+
+def _min_free_reservation_bytes(path: Path = Path("/proc/sys/vm/min_free_kbytes")) -> int | None:
+    """Read the Linux kernel's free-memory reservation without making tuning depend on procfs."""
+    try:
+        value = path.read_text().strip()
+        if not value.isascii() or not value.isdecimal():
+            return None
+        kbytes = int(value)
+    except (OSError, ValueError):
+        return None
+    # The kernel exposes this sysctl as a signed int in KiB.
+    return kbytes * 1024 if kbytes < 1 << 31 else None
+
+
+def _format_mib(nbytes: int) -> str:
+    return str(nbytes / (1 << 20)).removesuffix(".0")
+
+
+@contextmanager
+def tuning_growth_bytes_override(nbytes: int | None):
+    """Temporarily scope the default tuning-growth reservation for a preparation block."""
+    if nbytes is not None and (type(nbytes) is not int or nbytes < 0):
+        raise ValueError("tuning_growth_bytes_override must be None or a nonnegative integer")
+    if nbytes is None:
+        yield
+        return
+    token = _TUNING_GROWTH_BYTES_OVERRIDE.set(nbytes)
+    try:
+        yield
+    finally:
+        _TUNING_GROWTH_BYTES_OVERRIDE.reset(token)
+
+
+def is_small_integrated_memory(total_bytes: int) -> bool:
+    """Whether a Linux integrated GPU's total DRAM falls in the <= 16 GiB small-SoC tier."""
+    # Windows WDDM reports ~50% of system RAM as GPU total, so a 32 GiB laptop can report <= 16 GiB.
+    return os.name != "nt" and total_bytes <= SMALL_INTEGRATED_MEMORY_BYTES
+
+
+def _resolve_tuning_growth_bytes(tuning_growth_bytes: int | None) -> int | None:
+    if tuning_growth_bytes is not None:
+        if type(tuning_growth_bytes) is not int or tuning_growth_bytes < 0:
+            raise ValueError("tuning_growth_bytes must be None or a nonnegative integer")
+        return tuning_growth_bytes
+    return _TUNING_GROWTH_BYTES_OVERRIDE.get()
+
+
+def _integrated_tuning_budget(total_bytes: int, *, tuning_growth_bytes: int | None = None) -> tuple[int, int, int]:
+    """Return (os_headroom, tuning_growth, worker_bytes) for an integrated GPU of total_bytes."""
+    if is_small_integrated_memory(total_bytes):
+        growth = (
+            _SMALL_INTEGRATED_TUNING_GROWTH_BYTES
+            if tuning_growth_bytes is None
+            else tuning_growth_bytes
+        )
+        return (
+            _SMALL_INTEGRATED_HEADROOM_BYTES,
+            growth,
+            _SMALL_INTEGRATED_WORKER_BYTES,
+        )
+    growth = _TUNING_GROWTH_BYTES if tuning_growth_bytes is None else tuning_growth_bytes
+    return (_HEADROOM_BYTES, growth, _WORKER_BYTES)
 
 
 def cpu_workers(requested=None, *, pools=1):
@@ -37,6 +116,8 @@ def cpu_workers(requested=None, *, pools=1):
 
 def release_unused(*, generation=2):
     """Collect preparation temporaries and release unused glibc arenas on Linux."""
+    # Keep the 8 GiB threshold so <= 16 GiB integrated hosts escalate to gen-2 GC whenever
+    # available memory is below 8 GiB (always on 8 GiB SoCs) against promoted tensor cycles.
     if generation == 0 and available_bytes() < _HEADROOM_BYTES:
         generation = 2
     gc.collect(generation)
@@ -147,45 +228,63 @@ def worker_limit(limit, *, pools=1, available=None, device_bytes=0, headroom_byt
     return min(limit, max(1, capacity))
 
 
-def candidate_scratch_limit(device, *, pools=1, headroom_bytes=0, pending_persistent_bytes=0):
+def candidate_scratch_limit(device, *, pools=1, headroom_bytes=0, pending_persistent_bytes=0,
+                            tuning_growth_bytes=None):
     """Leave physical memory for tuning fixtures, modules, and pending plan storage."""
     import torch
 
-    available = device_memory_info(device)[0]
+    override_growth = _resolve_tuning_growth_bytes(tuning_growth_bytes)
+    available, total = device_memory_info(device)
     if torch.cuda.get_device_properties(device).is_integrated:
         if os.name == "nt":
             available = min(available, available_bytes())
-        available = (available - max(_HEADROOM_BYTES, headroom_bytes)) // pools
+        os_headroom, growth, _ = _integrated_tuning_budget(total, tuning_growth_bytes=override_growth)
+        available = (available - max(os_headroom, headroom_bytes)) // pools
     else:
+        growth = _TUNING_GROWTH_BYTES if override_growth is None else override_growth
         available -= headroom_bytes
-    return max(0, available - _TUNING_GROWTH_BYTES - pending_persistent_bytes)
+    return max(0, available - growth - pending_persistent_bytes)
 
 
-def tuning_limits(device, workers, *, pools=1, headroom_bytes=0, race_budget=None):
+def tuning_limits(device, workers, *, pools=1, headroom_bytes=0, race_budget=None,
+                  tuning_growth_bytes=None):
     """Size compiler pools and candidate races against their physical memory supply."""
     import torch
 
+    override_growth = _resolve_tuning_growth_bytes(tuning_growth_bytes)
     if not torch.cuda.get_device_properties(device).is_integrated:
         free = device_memory_info(device)[0]
         # Candidate fixtures and loaded modules grow after reserving the kernel scratch arena.
         # Bound each device independently; compiler processes still share the host RAM budget.
-        usable = free - headroom_bytes - _TUNING_GROWTH_BYTES
+        growth = _TUNING_GROWTH_BYTES if override_growth is None else override_growth
+        usable = free - headroom_bytes - growth
         race = max(1, usable // 4)
         if race_budget is not None:
             race = min(race, race_budget)
         return worker_limit(workers, pools=pools) if workers else 0, race
-    available = device_memory_info(device)[0]
+    available, total = device_memory_info(device)
     if os.name == "nt":
         available = min(available, available_bytes())
-    headroom = max(_HEADROOM_BYTES, headroom_bytes)
-    usable = (available - headroom) // pools - _TUNING_GROWTH_BYTES
+    os_headroom, growth, worker_bytes = _integrated_tuning_budget(total, tuning_growth_bytes=override_growth)
+    headroom = max(os_headroom, headroom_bytes)
+    usable = (available - headroom) // pools - growth
     if usable <= 0:
-        raise MemoryError(f"kernel tuning needs more than {(headroom + pools * _TUNING_GROWTH_BYTES) >> 20} MiB "
-                          f"available shared memory; found {available >> 20} MiB")
+        needed = headroom + pools * growth
+        needed_mib, available_mib = needed >> 20, available >> 20
+        hint = ""
+        if sys.platform.startswith("linux") and os.name != "nt":
+            reserved = _min_free_reservation_bytes()
+            if reserved is not None and reserved >= _MIN_FREE_KBYTES_DIAGNOSTIC_BYTES:
+                needed_mib, available_mib = _format_mib(needed), _format_mib(available)
+                hint = (f"; vm.min_free_kbytes is set to {_format_mib(reserved)} MiB. "
+                        "Check `sysctl vm.min_free_kbytes` and review whether the reservation "
+                        "can safely be reduced during preparation.")
+        raise MemoryError(f"kernel tuning needs more than {needed_mib} MiB "
+                          f"available shared memory; found {available_mib} MiB{hint}")
     race = max(1, usable // 4)
     if race_budget is not None:
         race = min(race, race_budget)
-    return min(workers, (usable - race) // _WORKER_BYTES), race
+    return min(workers, (usable - race) // worker_bytes), race
 
 
 def release_page_cache(paths) -> None:

@@ -349,6 +349,41 @@ fn complete_calls_reject_empty_names_and_retain_values_that_are_not_json() {
 }
 
 #[test]
+fn malformed_untyped_parameter_tag_does_not_absorb_the_typed_tag() {
+    for spaced in [false, true] {
+        let (open, _, close) = block(spaced);
+        let s = if spaced { " " } else { "" };
+        let text = format!(
+            "{open}\n<｜DSML｜{s}invoke name=\"lookup\">\n\
+             <｜DSML｜{s}parameter name=\"keys\">\n\
+             <｜DSML｜{s}parameter name=\"keys\" string=\"true\">h</｜DSML｜{s}parameter>\n\
+             <｜DSML｜{s}parameter name=\"paneId\" string=\"true\">%23</｜DSML｜{s}parameter>\n\
+             <｜DSML｜{s}parameter name=\"enter\" string=\"false\">false</｜DSML｜{s}parameter>\n\
+             </｜DSML｜{s}invoke>{close}"
+        );
+        for chunks in [
+            vec![text.as_str()],
+            text.char_indices()
+                .map(|(i, c)| &text[i..i + c.len_utf8()])
+                .collect(),
+        ] {
+            let parsed = actual(
+                &chunks,
+                spaced,
+                OutputStart::Content,
+                false,
+                Termination::Eos,
+            )
+            .unwrap();
+            assert_eq!(
+                parsed.arguments(),
+                vec![json!({"keys": "h", "paneId": "%23", "enter": false})]
+            );
+        }
+    }
+}
+
+#[test]
 fn incomplete_calls_do_not_finish_on_eos_and_can_be_cancelled_or_truncated() {
     for spaced in [false, true] {
         let (open, _, _) = block(spaced);
@@ -461,11 +496,15 @@ fn empty_and_duplicate_top_level_parameter_names_are_rejected() {
                     .collect(),
             ] {
                 let mut output = pipeline(spaced, OutputStart::Content, false);
-                let mut published = vec![];
+                let mut parsed = Parsed::default();
                 let mut error = None;
                 for chunk in chunks {
                     match output.push(Input::Text(chunk)) {
-                        Ok(events) => published.extend(events),
+                        Ok(events) => {
+                            for event in events {
+                                parsed.event(event);
+                            }
+                        }
                         Err(failure) => {
                             error = Some(failure);
                             break;
@@ -473,7 +512,7 @@ fn empty_and_duplicate_top_level_parameter_names_are_rejected() {
                     }
                 }
                 assert!(error.unwrap().to_string().contains("nonempty and unique"));
-                assert!(published.is_empty());
+                assert_eq!(parsed.ended, 0, "a rejected call reported an end");
             }
         }
         let nested = parameter("object", "{\"x\":1,\"x\":2}");
@@ -537,16 +576,20 @@ fn parse_literal_parameters(
     let (open, _, close) = block(spaced);
     let s = if spaced { " " } else { "" };
     let mut output = pipeline(spaced, OutputStart::Content, false);
+    let mut parsed = Parsed::default();
     let header = format!("{open}<｜DSML｜{s}invoke name=\"lookup\">");
-    assert!(output.push(Input::Text(&header))?.is_empty());
+    for event in output.push(Input::Text(&header))? {
+        parsed.event(event);
+    }
     for (name, value) in parameters {
         let parameter = format!(
             "<｜DSML｜{s}parameter name=\"{name}\" string=\"false\">{value}</｜DSML｜{s}parameter>"
         );
-        assert!(output.push(Input::Text(&parameter))?.is_empty());
+        for event in output.push(Input::Text(&parameter))? {
+            parsed.event(event);
+        }
     }
     let end = format!("</｜DSML｜{s}invoke>{close}");
-    let mut parsed = Parsed::default();
     for event in output.push(Input::Text(&end))? {
         parsed.event(event);
     }

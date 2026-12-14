@@ -21,6 +21,7 @@ pub struct StartupProgress {
     terminal: bool,
     output: Arc<Mutex<Output>>,
     observation: Option<StartupObservation>,
+    started: Instant,
 }
 
 /// Stable identifiers for core loading stages; labels are presentation text.
@@ -108,10 +109,7 @@ pub struct StartupSnapshot {
 #[derive(Clone, Default)]
 pub struct StartupObservation {
     latest: Arc<Mutex<Option<StartupSnapshot>>>,
-    /// The final snapshot of every phase that completed, oldest first. Only
-    /// unit tests record and read these, to check each phase's reported text
-    /// and counters; other builds retain the latest snapshot alone.
-    #[cfg(test)]
+    /// The final snapshot of every phase that completed, oldest first.
     completed: Arc<Mutex<Vec<StartupSnapshot>>>,
 }
 
@@ -123,8 +121,7 @@ impl StartupObservation {
     /// The final snapshots of the phases that completed, in completion order.
     /// A phase dropped without finishing is absent; `snapshot` shows it as a
     /// failure.
-    #[cfg(test)]
-    pub fn completed_phases(&self) -> Vec<StartupSnapshot> {
+    pub(crate) fn completed_phases(&self) -> Vec<StartupSnapshot> {
         self.completed.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
@@ -135,9 +132,8 @@ impl StartupObservation {
             sequence, stage: state.stage, status,
             label: state.label.chars().take(512).collect(),
             detail: state.detail.chars().take(512).collect(),
-            completed: state.completed, total: state.total, elapsed: state.started.elapsed(),
+            completed: state.completed, total: state.total, elapsed: state.elapsed.unwrap_or_else(|| state.started.elapsed()),
         };
-        #[cfg(test)]
         if status == StartupStatus::Complete {
             self.completed.lock().unwrap_or_else(|e| e.into_inner()).push(snapshot.clone());
         }
@@ -156,9 +152,11 @@ impl StartupProgress {
     pub fn stderr_rows() -> Self {
         Self {
             enabled: true,
-            terminal: std::io::stderr().is_terminal(),
+            terminal: std::io::stderr().is_terminal()
+                && !std::env::var("TERM").is_ok_and(|term| term == "dumb"),
             output: Arc::new(Mutex::new(Output)),
             observation: None,
+            started: Instant::now(),
         }
     }
 
@@ -168,6 +166,7 @@ impl StartupProgress {
             terminal: false,
             output: Arc::new(Mutex::new(Output)),
             observation: None,
+            started: Instant::now(),
         }
     }
 
@@ -177,6 +176,60 @@ impl StartupProgress {
         let mut progress = Self::silent();
         progress.observation = Some(observation.clone());
         (progress, observation)
+    }
+
+    /// Replay phases completed in a background overlapped worker onto this progress sink.
+    pub(crate) fn replay_completed(&self, snapshots: &[StartupSnapshot]) {
+        for snapshot in snapshots {
+            let state = State {
+                stage: snapshot.stage,
+                label: snapshot.label.clone(),
+                detail: if snapshot.detail.is_empty() {
+                    "overlapped".to_owned()
+                } else {
+                    format!("{} · overlapped", snapshot.detail)
+                },
+                started: Instant::now(),
+                elapsed: Some(snapshot.elapsed),
+                completed: snapshot.completed,
+                total: snapshot.total,
+            };
+            if let Some(observation) = &self.observation {
+                observation.publish(&state, StartupStatus::Complete);
+            }
+            if self.enabled {
+                self.output
+                    .lock()
+                    .unwrap()
+                    .write(&state, self.terminal, Status::Ok);
+            }
+        }
+    }
+
+    /// Replay a failed phase from a background overlapped worker onto this progress sink.
+    pub(crate) fn replay_failed(&self, snapshot: &StartupSnapshot) {
+        let state = State {
+            stage: snapshot.stage,
+            label: snapshot.label.clone(),
+            detail: if snapshot.detail.is_empty() {
+                "overlapped".to_owned()
+            } else {
+                format!("{} · overlapped", snapshot.detail)
+            },
+            started: Instant::now(),
+            elapsed: Some(snapshot.elapsed),
+            completed: snapshot.completed,
+            total: snapshot.total,
+        };
+        if let Some(observation) = &self.observation {
+            observation.publish(&state, StartupStatus::Failed);
+        }
+        if self.enabled {
+            self.output
+                .lock()
+                .unwrap()
+                .write(&state, self.terminal, Status::Failed);
+        }
     }
 
     /// Whether phases write anything at all.
@@ -190,7 +243,7 @@ impl StartupProgress {
     }
 
     fn show_banner(&self) {
-        if !self.terminal || std::env::var("TERM").is_ok_and(|term| term == "dumb") {
+        if !self.terminal {
             return;
         }
         let (width, _) = terminal_size();
@@ -208,6 +261,29 @@ impl StartupProgress {
     ///
     /// The startup banner is static, so no background worker needs to settle.
     pub fn finish_animation(&mut self) {}
+
+    /// Emit the final wall-clock startup row after the server is ready.
+    pub fn complete(&self) {
+        let elapsed = self.started.elapsed();
+        let state = State {
+            stage: StartupStage::Other,
+            label: "Startup complete".into(),
+            detail: String::new(),
+            started: self.started,
+            elapsed: Some(elapsed),
+            completed: 0,
+            total: None,
+        };
+        if let Some(observation) = &self.observation {
+            observation.publish(&state, StartupStatus::Complete);
+        }
+        if self.enabled {
+            self.output
+                .lock()
+                .unwrap()
+                .write(&state, self.terminal, Status::Ok);
+        }
+    }
 
     pub fn phase(&self, label: &str, total: Option<u64>) -> Phase {
         self.phase_named(StartupStage::from_label(label), label, total)
@@ -322,14 +398,72 @@ impl Phase {
         self.publish(StartupStatus::Running);
     }
 
+    pub(crate) fn completed(&self) -> u64 {
+        self.state.lock().unwrap().completed
+    }
+
     pub fn detail(&self, detail: impl Into<String>) {
         self.state.lock().unwrap().detail = detail.into();
         self.publish(StartupStatus::Running);
     }
 
+    /// Returns a `Send + Sync` progress handle for reporting sub-steps and
+    /// counted progress from worker threads while this phase is active.
+    pub fn reporter(&self) -> PhaseReporter {
+        PhaseReporter {
+            state: self.state.clone(),
+            observation: self.observation.clone(),
+        }
+    }
+
     pub fn finish(mut self, detail: impl Into<String>) {
         self.detail(detail);
         self.finished = true;
+    }
+}
+
+/// Thread-safe handle for updating an active [`Phase`] from worker threads.
+#[derive(Clone)]
+pub struct PhaseReporter {
+    state: Arc<Mutex<State>>,
+    observation: Option<StartupObservation>,
+}
+
+impl PhaseReporter {
+    fn publish(&self, state: &State) {
+        if let Some(observation) = &self.observation {
+            observation.publish(state, StartupStatus::Running);
+        }
+    }
+
+    /// Switches the phase to an indeterminate sub-step with `detail`.
+    pub fn step(&self, detail: impl Into<String>) {
+        let mut state = self.state.lock().unwrap();
+        state.completed = 0;
+        state.total = None;
+        state.detail = detail.into();
+        self.publish(&state);
+    }
+
+    /// Starts a determinate counted sub-step with `total` items and initial `detail`.
+    pub fn start_progress(&self, total: u64, detail: impl Into<String>) {
+        let mut state = self.state.lock().unwrap();
+        state.completed = 0;
+        state.total = Some(total);
+        state.detail = detail.into();
+        self.publish(&state);
+    }
+
+    /// Monotonically advances the current counted sub-step by `delta` items
+    /// and formats its updated detail text from `(completed, total)`.
+    pub fn advance_progress(&self, delta: u64, detail: impl FnOnce(u64, u64) -> String) {
+        let mut state = self.state.lock().unwrap();
+        state.completed = state.completed.saturating_add(delta);
+        let total = state.total.unwrap_or(state.completed);
+        let completed = state.completed.min(total);
+        state.completed = completed;
+        state.detail = detail(completed, total);
+        self.publish(&state);
     }
 }
 
@@ -535,6 +669,56 @@ mod observation_tests {
         assert_eq!(snapshot.label.chars().count(), 512);
         assert_eq!(snapshot.detail.chars().count(), 512);
         assert_eq!(snapshot.completed, 100);
+    }
+
+    #[test]
+    fn phase_reporter_tracks_counted_progress_monotonically_across_threads() {
+        let (progress, observation) = StartupProgress::observed();
+        let phase = progress.phase("Prepare host prefix cache", None);
+        let reporter = phase.reporter();
+        reporter.step("scanning disk records");
+        let s0 = observation.snapshot().unwrap();
+        assert_eq!(s0.total, None);
+        assert_eq!(s0.detail, "scanning disk records");
+
+        reporter.start_progress(64, "scanning disk records (0/64)");
+        let s1 = observation.snapshot().unwrap();
+        assert_eq!(s1.completed, 0);
+        assert_eq!(s1.total, Some(64));
+
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let rep = reporter.clone();
+                scope.spawn(move || {
+                    rep.advance_progress(8, |done, total| {
+                        format!("scanning disk records ({done}/{total})")
+                    });
+                });
+            }
+        });
+        let s2 = observation.snapshot().unwrap();
+        assert_eq!(s2.completed, 64);
+        assert_eq!(s2.total, Some(64));
+        assert_eq!(s2.detail, "scanning disk records (64/64)");
+
+        reporter.step("attaching store");
+        let s3 = observation.snapshot().unwrap();
+        assert_eq!(s3.completed, 0);
+        assert_eq!(s3.total, None);
+        assert_eq!(s3.detail, "attaching store");
+        phase.finish("ready");
+    }
+
+    #[test]
+    fn complete_publishes_the_final_startup_total() {
+        let (progress, observation) = StartupProgress::observed();
+        progress.phase("Start server", None).finish("ready");
+        progress.complete();
+        let snapshot = observation.snapshot().unwrap();
+        assert_eq!(snapshot.stage, StartupStage::Other);
+        assert_eq!(snapshot.status, StartupStatus::Complete);
+        assert_eq!(snapshot.label, "Startup complete");
+        assert!(snapshot.detail.is_empty());
     }
 }
 

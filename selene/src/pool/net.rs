@@ -61,7 +61,7 @@ pub(crate) struct Staging {
     /// Registrations by local data socket address. Declared first so staging is
     /// unregistered before the region is unmapped.
     rdma: Mutex<HashMap<IpAddr, Option<Arc<rdma::Device>>>>,
-    region: Region,
+    region: Arc<Region>,
     slot_bytes: u64,
     free: Mutex<Vec<u32>>,
     permits: Semaphore,
@@ -71,7 +71,10 @@ pub(crate) struct Staging {
 impl Staging {
     /// The bytes `Staging::new(.., slots, slot_bytes)` maps.
     pub(crate) fn planned_bytes(slots: u32, slot_bytes: u64) -> u64 {
-        slot_bytes.div_ceil(ALIGN) * ALIGN * u64::from(slots)
+        slot_bytes
+            .checked_next_multiple_of(ALIGN)
+            .and_then(|aligned| aligned.checked_mul(u64::from(slots)))
+            .unwrap_or(u64::MAX)
     }
 
     /// `slots` windows of up to `slot_bytes` each, mapped and registered with
@@ -82,14 +85,18 @@ impl Staging {
         slots: u32,
         slot_bytes: u64,
     ) -> Result<Self> {
-        let slot_bytes = slot_bytes.div_ceil(ALIGN) * ALIGN;
-        let total = usize::try_from(slot_bytes * u64::from(slots))
-            .map_err(|_| Error::new("the data channel's staging is too large"))?;
+        let slot_bytes = slot_bytes
+            .checked_next_multiple_of(ALIGN)
+            .ok_or_else(|| Error::new("the data channel's slot size overflows"))?;
+        let total = slot_bytes
+            .checked_mul(u64::from(slots))
+            .and_then(|bytes| usize::try_from(bytes).ok())
+            .ok_or_else(|| Error::new("the data channel's staging is too large"))?;
         let mut region = Region::anonymous(total)?;
         region.register(registrar, context)?;
         Ok(Self {
             rdma: Mutex::new(HashMap::new()),
-            region,
+            region: Arc::new(region),
             slot_bytes,
             free: Mutex::new((0..slots).rev().collect()),
             permits: Semaphore::new(slots as usize),
@@ -111,11 +118,7 @@ impl Staging {
             .unwrap()
             .entry(local_address)
             .or_insert_with(|| {
-                // SAFETY: the region stays mapped at this address for as long as `self`
-                // lives, and the device is dropped first (field order).
-                match unsafe {
-                    rdma::Device::open(self.region.base() as *mut u8, self.region.len(), local_address)
-                } {
+                match rdma::Device::open(self.region.clone(), local_address) {
                     Ok(device) => Some(device),
                     Err(error) => {
                         eprintln!(
@@ -159,7 +162,10 @@ impl Staging {
     /// Give a slot back. The caller guarantees nothing reads or writes it.
     pub(crate) fn release(&self, slot: u32) {
         debug_assert!(slot < self.slots);
-        self.free.lock().unwrap().push(slot);
+        let mut free = self.free.lock().unwrap();
+        debug_assert!(!free.contains(&slot), "staging slot {slot} released twice");
+        free.push(slot);
+        drop(free);
         self.permits.add_permits(1);
     }
 
@@ -851,7 +857,9 @@ async fn fill(target: &Target, id: Id, filled: mpsc::UnboundedReceiver<Filled>) 
             match frame {
                 ToInstance::Grant(shape) => {
                     let length = shape.length;
-                    if !fits_slot(target, length) {
+                    // Packed replica-only legs legitimately grant zero bytes; raw zero-byte
+                    // grants are still rejected by `Coverage::accept`.
+                    if length > target.staging.slot_bytes() {
                         return Err(invalid(format!(
                             "window {} has an unusable length ({length})",
                             shape.index
@@ -1604,6 +1612,68 @@ mod tests {
         assert_eq!(staging.take_now(), Some(taken[1]));
         assert_eq!(staging.slot_bytes(), 4 * PAGE as u64);
         assert_eq!(staging.offset(2), 2 * 4 * PAGE as u64);
+    }
+
+    #[tokio::test]
+    async fn a_put_accepts_zero_byte_packed_replica_grant_and_sends_empty_filled() {
+        let rig = rig(2, None);
+        let channel = rig
+            .dial
+            .open(Open {
+                id: Id::Put(7),
+                reference: rig.reference(11),
+            })
+            .unwrap();
+        let (mut stream, token) = rig.accept().await;
+        assert_eq!(token, [11; TOKEN_BYTES]);
+        let replica_only = Shape {
+            index: 0,
+            record: 0,
+            first_page: 0,
+            page_count: 0,
+            row: true,
+            length: 0,
+        };
+        ToInstance::Grant(replica_only.clone())
+            .write(&mut stream)
+            .await
+            .unwrap();
+        let events = rig.until(|e| matches!(e, Event::Granted { .. })).await;
+        let Some(Event::Granted {
+            id: Id::Put(7),
+            shape: granted,
+            slot,
+        }) = events.into_iter().last()
+        else {
+            panic!("expected zero-byte packed grant");
+        };
+        assert_eq!(granted, replica_only);
+        assert!(channel.send(Filled {
+            index: 0,
+            row_xxh3: None,
+            page_xxh3: Vec::new(),
+            slot,
+            length: 0,
+        }));
+        let frame = ToManager::read(&mut stream, MAX_WINDOW_PAGES)
+            .await
+            .unwrap();
+        assert_eq!(
+            frame,
+            ToManager::Filled {
+                index: 0,
+                row_xxh3: None,
+                page_xxh3: Vec::new(),
+            }
+        );
+        let events = rig.until(|e| matches!(e, Event::Sent { .. })).await;
+        assert!(matches!(
+            events.last(),
+            Some(Event::Sent { id: Id::Put(7), index: 0, slot: sent }) if *sent == slot
+        ));
+        ToInstance::End.write(&mut stream).await.unwrap();
+        let _ = rig.until(|e| matches!(e, Event::Closed { .. })).await;
+        drop(channel);
     }
 
     #[test]

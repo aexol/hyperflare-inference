@@ -12,7 +12,10 @@ use crate::{
     cuda::{BATCH_BYTES, BATCH_ENTRIES, Event, PinnedHost, Stream},
 };
 
-use super::{ExecutionManifest, GraphKind, DEFAULT_COMPLETION_TOKEN_CAPACITY, REQUEST_LANES, COMPLETION_METADATA_FIELDS, ReadinessIntervals};
+use super::{
+    COMPLETION_METADATA_FIELDS, CollectiveHandle, DEFAULT_COMPLETION_TOKEN_CAPACITY, Dtype,
+    ExecutionManifest, GraphDescriptor, GraphKind, REQUEST_LANES, ReadinessIntervals,
+};
 
 /// Frame-completion wake for integrated GPUs whose CPU and GPU share a SoC power budget.
 /// Discrete GPUs keep the lowest-latency spin-yield loop without parking. On Linux integrated
@@ -32,85 +35,7 @@ struct CompletionWake {
 }
 
 #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
-mod host_wait {
-    use std::sync::OnceLock;
-
-    const HWCAP_EVTSTRM: libc::c_ulong = 1 << 11;
-    const HWCAP2_WFXT: libc::c_ulong = 1 << 31;
-
-    pub(super) fn wfxt_available() -> bool {
-        static AVAILABLE: OnceLock<bool> = OnceLock::new();
-        // SAFETY: getauxval reads the process auxiliary vector and has no preconditions.
-        *AVAILABLE.get_or_init(|| unsafe { libc::getauxval(libc::AT_HWCAP2) } & HWCAP2_WFXT != 0)
-    }
-
-    pub(super) fn evtstrm_available() -> bool {
-        static AVAILABLE: OnceLock<bool> = OnceLock::new();
-        // SAFETY: getauxval reads the process auxiliary vector and has no preconditions.
-        *AVAILABLE.get_or_init(|| unsafe { libc::getauxval(libc::AT_HWCAP) } & HWCAP_EVTSTRM != 0)
-    }
-
-    pub(super) fn ticks() -> u64 {
-        let ticks: u64;
-        // SAFETY: CNTVCT_EL0 is readable at EL0 on Linux; the ISB orders the read after earlier loads.
-        unsafe { std::arch::asm!("isb", "mrs {t}, cntvct_el0", t = out(reg) ticks, options(nostack)) };
-        ticks
-    }
-
-    pub(super) fn frequency() -> u64 {
-        let hz: u64;
-        // SAFETY: CNTFRQ_EL0 is readable at EL0 on Linux.
-        unsafe { std::arch::asm!("mrs {f}, cntfrq_el0", f = out(reg) hz, options(nomem, nostack)) };
-        hz
-    }
-
-    /// Park until `word` may differ from `old` or CNTVCT reaches `deadline`, whichever is first.
-    /// Same sequence as Linux `__cmpwait_case_32`, with WFET bounded by an absolute deadline.
-    ///
-    /// # Safety
-    /// `word` must point to a live, 4-byte aligned u32 in coherent memory, and WFxT must be available.
-    pub(super) unsafe fn wait_change_wfet(word: *const u32, old: u32, deadline: u64) {
-        unsafe {
-            std::arch::asm!(
-                "sevl",
-                "wfe",
-                "ldxr {tmp:w}, [{word}]",
-                "eor {tmp:w}, {tmp:w}, {old:w}",
-                "cbnz {tmp:w}, 2f",
-                ".inst 0xd5031009", // wfet x9
-                "2:",
-                word = in(reg) word,
-                old = in(reg) old,
-                tmp = out(reg) _,
-                in("x9") deadline,
-                options(nostack),
-            );
-        }
-    }
-
-    /// Park until `word` may differ from `old` or the architectural event stream wakes the core.
-    ///
-    /// # Safety
-    /// `word` must point to a live, 4-byte aligned u32 in coherent memory, and EVTSTRM must be
-    /// available so WFE wakes periodically even if a store does not clear the local monitor.
-    pub(super) unsafe fn wait_change_wfe(word: *const u32, old: u32) {
-        unsafe {
-            std::arch::asm!(
-                "sevl",
-                "wfe",
-                "ldxr {tmp:w}, [{word}]",
-                "eor {tmp:w}, {tmp:w}, {old:w}",
-                "cbnz {tmp:w}, 2f",
-                "wfe",
-                "2:",
-                word = in(reg) word,
-                old = in(reg) old,
-                tmp = out(reg) _,
-                options(nostack),
-            );
-        }
-    }
-}
+use super::host_wait;
 
 /// Longest intentional wait per park in WFET on FEAT_WFxT cores (DGX Spark / GB10).
 /// Anything that cannot touch the wake word (a peer's socket message, a new request, a deadline
@@ -197,6 +122,22 @@ enum ParkMode {
 }
 
 impl ParkMode {
+    #[cfg(target_os = "linux")]
+    fn predicted_wait(
+        &self,
+        durations_ns: &[u64],
+        frame: &Pending,
+        last_completion: Option<Instant>,
+    ) -> ParkAction {
+        if !matches!(self, Self::Predictive { .. }) {
+            return ParkAction::Land;
+        }
+        // A pipelined frame cannot start before the preceding frame completes.
+        let start = frame.dispatched.max(last_completion.unwrap_or(frame.dispatched));
+        let elapsed_us = start.elapsed().as_micros().min(u64::MAX as u128) as u64;
+        decide_park(elapsed_us, durations_ns[frame.graph_index] / 1_000)
+    }
+
     fn wake(&self) -> Option<&CompletionWake> {
         match self {
             Self::Spin => None,
@@ -364,6 +305,15 @@ pub struct PromptLogprobs {
     pub rank: u32,
 }
 
+/// Host-copied payload for one declared graph output buffer readback.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BufferReadback {
+    pub buffer_name: String,
+    pub dtype: Dtype,
+    pub shape: Vec<usize>,
+    pub bytes: Vec<u8>,
+}
+
 #[derive(Debug)]
 pub struct FrameCompletion {
     pub fence: Fence,
@@ -376,6 +326,8 @@ pub struct FrameCompletion {
     pub proposal_confidence: Option<Vec<Vec<f32>>>,
     /// Verification prefix survival by physical slot; -1 marks an unobserved prefix.
     pub speculative_survival: Option<Vec<Vec<f32>>>,
+    /// Host copies of declared `output_bindings` produced by this graph on participating ranks.
+    pub outputs: Vec<BufferReadback>,
 }
 
 pub(crate) fn validate_speculative_survival(rows: &[Vec<f32>], records: &[CompletionRecord]) -> Result<()> {
@@ -405,7 +357,7 @@ pub(crate) fn validate_speculative_survival(rows: &[Vec<f32>], records: &[Comple
     Ok(())
 }
 
-fn reads_speculative_survival(graph: &super::GraphDescriptor) -> bool {
+fn reads_speculative_survival(graph: &GraphDescriptor) -> bool {
     graph.token_capacity > 1 && matches!(graph.kind, GraphKind::Speculative | GraphKind::Mixed)
 }
 
@@ -433,6 +385,15 @@ impl ExecutionTiming {
     }
 }
 
+struct ResolvedOutputReadback {
+    buffer_name: String,
+    dtype: Dtype,
+    shape: Vec<usize>,
+    device_address: u64,
+    host_offset: usize,
+    nbytes: usize,
+}
+
 struct Pending {
     logprobs: u64,
     logprob_width: usize,
@@ -440,14 +401,15 @@ struct Pending {
     prompt_rows: usize,
     fence: Fence,
     graph_index: usize,
-    grammar: bool,
+    blocks_following: bool,
     dispatched: Instant,
     queued: bool,
 }
 
 struct Frame {
     input: PinnedHost,
-    output: PinnedHost,
+    mapped_input: usize,
+    output: Readback,
     confidence: Option<Readback>,
     survival: Option<Readback>,
     readiness: Option<Readback>,
@@ -472,12 +434,10 @@ impl Readback {
         })
     }
 
-    unsafe fn enqueue_copy(&self, stream: &Stream, source: usize, nbytes: usize) -> Result<()> {
+    fn device_copy_destination(&self) -> Option<u64> {
         match self {
-            Self::MappedHost { .. } => Ok(()),
-            // SAFETY: The caller retains the device source and this pinned
-            // destination until the transfer stream completes.
-            Self::DeviceCopy(host) => unsafe { stream.download(host, source, nbytes) },
+            Self::MappedHost { .. } => None,
+            Self::DeviceCopy(host) => Some(host.address() as u64),
         }
     }
 
@@ -499,7 +459,7 @@ impl Readback {
     }
 
     /// The caller has observed the frame's transfer event and retains the source
-    /// allocation; proposal feedback prevents another graph from overwriting it.
+    /// allocation. The caller must prevent writes to this range while the slice is live.
     unsafe fn bytes(&self) -> &[u8] {
         match self {
             Self::MappedHost { address, nbytes } => {
@@ -509,6 +469,87 @@ impl Readback {
             }
             Self::DeviceCopy(host) => host.bytes(),
         }
+    }
+}
+
+/// Stack-allocated batcher coalescing linear per-frame DtoH telemetry readbacks
+/// (`completion_records`, `prompt_logprobs`, `proposal_confidence`,
+/// `completion_speculative_survival`, `readiness_timestamps`) into one
+/// `cuMemcpyBatchAsync_v2` call with automatic `BATCH_BYTES` chunking and zero
+/// heap allocation.
+struct ReadbackCopyBatch {
+    destinations: [u64; 8],
+    sources: [u64; 8],
+    sizes: [usize; 8],
+    len: usize,
+    bytes: usize,
+}
+
+impl ReadbackCopyBatch {
+    fn new() -> Self {
+        Self {
+            destinations: [0; 8],
+            sources: [0; 8],
+            sizes: [0; 8],
+            len: 0,
+            bytes: 0,
+        }
+    }
+
+    fn push_and_flush(
+        &mut self,
+        destination: u64,
+        source: u64,
+        nbytes: usize,
+        submit: &mut impl FnMut(&[u64], &[u64], &[usize]) -> Result<()>,
+    ) -> Result<()> {
+        if nbytes == 0 {
+            return Ok(());
+        }
+        let mut offset = 0usize;
+        while offset < nbytes {
+            if self.len == self.sizes.len() || self.bytes == BATCH_BYTES {
+                self.flush(submit)?;
+            }
+            let chunk = (nbytes - offset).min(BATCH_BYTES - self.bytes);
+            self.destinations[self.len] = destination + offset as u64;
+            self.sources[self.len] = source + offset as u64;
+            self.sizes[self.len] = chunk;
+            self.len += 1;
+            self.bytes += chunk;
+            offset += chunk;
+        }
+        Ok(())
+    }
+
+    fn push_readback(
+        &mut self,
+        readback: &Readback,
+        source: usize,
+        nbytes: usize,
+        submit: &mut impl FnMut(&[u64], &[u64], &[usize]) -> Result<()>,
+    ) -> Result<()> {
+        if let Some(dst) = readback.device_copy_destination() {
+            self.push_and_flush(dst, source as u64, nbytes, submit)?;
+        }
+        Ok(())
+    }
+
+    fn flush(
+        &mut self,
+        submit: &mut impl FnMut(&[u64], &[u64], &[usize]) -> Result<()>,
+    ) -> Result<()> {
+        if self.len == 0 {
+            return Ok(());
+        }
+        let count = self.len;
+        self.len = 0;
+        self.bytes = 0;
+        submit(
+            &self.destinations[..count],
+            &self.sources[..count],
+            &self.sizes[..count],
+        )
     }
 }
 
@@ -571,14 +612,17 @@ struct Resources {
     model: Stream,
     copy: Stream,
     frames: [Frame; 2],
+    output_readback: Option<PinnedHost>,
     engram: Option<crate::engram::Transfers>,
     input_copies: InputCopyBatches,
+    queued_copy: Option<crate::queued_copy::QueuedCopy>,
     park_mode: ParkMode,
 }
 
 /// Thread-bound executor over one borrowed prepared model and its CUDA context.
 pub struct GraphExecutor {
     manifest: ExecutionManifest,
+    output_readbacks: Vec<Vec<ResolvedOutputReadback>>,
     pub(super) copy_logprobs: bool,
     resources: Option<Resources>,
     resolved_uploads: Vec<ResolvedUpload>,
@@ -612,7 +656,47 @@ impl GraphExecutor {
 
     /// Construct rank-local streams without launching any collective graphs.
     pub(super) unsafe fn new_unstarted(manifest: ExecutionManifest) -> Result<Self> {
+        unsafe { Self::new_unstarted_for_rank(manifest, true) }
+    }
+
+    /// Construct peer rank streams without allocating rank-0-only readback storage.
+    pub(super) unsafe fn new_unstarted_peer(manifest: ExecutionManifest) -> Result<Self> {
+        unsafe { Self::new_unstarted_for_rank(manifest, false) }
+    }
+
+    unsafe fn new_unstarted_for_rank(
+        manifest: ExecutionManifest,
+        rank_zero: bool,
+    ) -> Result<Self> {
         manifest.validate()?;
+        let mut max_output_bytes = 0usize;
+        let mut output_readbacks = Vec::with_capacity(manifest.graphs.len());
+        for graph in &manifest.graphs {
+            let mut graph_readbacks = Vec::new();
+            let mut host_offset = 0usize;
+            for binding in &graph.output_bindings {
+                if !rank_zero && binding.rank_zero_only {
+                    continue;
+                }
+                let buffer = manifest.buffer(&binding.buffer_name)?;
+                graph_readbacks.push(ResolvedOutputReadback {
+                    buffer_name: binding.buffer_name.clone(),
+                    dtype: buffer.dtype,
+                    shape: buffer.shape.clone(),
+                    device_address: buffer.address as u64,
+                    host_offset,
+                    nbytes: buffer.nbytes,
+                });
+                host_offset = host_offset.checked_add(buffer.nbytes).ok_or_else(|| {
+                    Error::execution(
+                        ExecutionError::Manifest,
+                        "output readback byte size overflow",
+                    )
+                })?;
+            }
+            max_output_bytes = max_output_bytes.max(host_offset);
+            output_readbacks.push(graph_readbacks);
+        }
         let upload_capacity = manifest
             .graphs
             .iter()
@@ -622,13 +706,42 @@ impl GraphExecutor {
             .saturating_mul(manifest.request_capacity());
         let model = Stream::open(manifest.context, manifest.device)?;
         let copy = Stream::open(manifest.context, manifest.device)?;
+        #[cfg(not(windows))]
+        let queued_copy = None;
+        #[cfg(windows)]
+        let queued_copy = match manifest.queued_upload_module {
+            Some(module) if manifest.async_transfer_channels != 0
+                && model.is_single_engine_wddm_sm89(manifest.device)? =>
+            {
+                // The signed rank owns the module until the executor drains both frames.
+                Some(crate::queued_copy::QueuedCopy::resolve(|name| unsafe {
+                    model.module_function(module, name)
+                })?)
+            }
+            _ => None,
+        };
+        let queued_sm_uploads = queued_copy.is_some();
+        let records = manifest.buffer("completion_records")?;
+        let record_bytes = manifest.completion_bytes();
         let mut frame_index = 0;
         let mut frame = || -> Result<Frame> {
             let index = frame_index;
             frame_index += 1;
+            let (input, mapped_input) = if queued_sm_uploads {
+                let input = model.mapped_host_buffer(manifest.input_frame_bytes)?;
+                let address = model.mapped_address(&input)?;
+                (input, address)
+            } else {
+                (model.host_buffer(manifest.input_frame_bytes)?, 0)
+            };
             Ok(Frame {
-                input: model.host_buffer(manifest.input_frame_bytes)?,
-                output: model.host_buffer(manifest.completion_bytes())?,
+                input,
+                mapped_input,
+                output: if queued_sm_uploads {
+                    Readback::new(&model, records.address + index * record_bytes, record_bytes)?
+                } else {
+                    Readback::DeviceCopy(model.host_buffer(record_bytes)?)
+                },
                 logprobs: if manifest.max_top_logprobs()? != 0 {
                     let b = manifest.buffer("completion_logprobs")?;
                     Some(Readback::new(
@@ -667,6 +780,11 @@ impl GraphExecutor {
             })
         };
         let frames = [frame()?, frame()?];
+        let output_readback = if max_output_bytes > 0 {
+            Some(copy.host_buffer(max_output_bytes)?)
+        } else {
+            None
+        };
         let graph_count = manifest.graphs.len();
         #[cfg(target_os = "linux")]
         let park_mode = if model.is_integrated(manifest.device)? {
@@ -710,17 +828,20 @@ impl GraphExecutor {
         let engram = manifest
             .engram
             .clone()
-            .map(|binding| crate::engram::Transfers::new(binding, &manifest))
+            .map(|binding| crate::engram::Transfers::new(binding, &manifest, queued_sm_uploads))
             .transpose()?;
         Ok(Self {
             manifest,
-            copy_logprobs: true,
+            output_readbacks,
+            copy_logprobs: rank_zero,
             resources: Some(Resources {
                 model,
                 copy,
                 frames,
+                output_readback,
                 engram,
                 input_copies: InputCopyBatches::new(upload_capacity.saturating_add(2)),
+                queued_copy,
                 park_mode,
             }),
             resolved_uploads: Vec::with_capacity(upload_capacity),
@@ -750,6 +871,7 @@ impl GraphExecutor {
         let completed = resources.model.event()?;
         let started = Instant::now();
         let result = (|| -> Result<()> {
+            self.manifest.check_async_transfers()?;
             // Pinned buffers remain alive until the event confirms all transfers.
             unsafe { resources.model.upload(status.address, &reset, 0, 4)?; }
             resources.model.launch(graph.handle)?;
@@ -757,11 +879,21 @@ impl GraphExecutor {
             resources.model.record(&completed)?;
             while !completed.completed()? {
                 if started.elapsed() > std::time::Duration::from_secs(120) {
+                    if let Some(collectives) = &self.manifest.collectives {
+                        collectives.health()?;
+                    }
                     return Err("startup tuning graph completion deadline expired".into());
                 }
-                if let Some(health) = &self.manifest.collectives { (health.0)()?; }
+                if let Some(collectives) = &self.manifest.collectives {
+                    collectives.check_running()?;
+                }
+                self.manifest.check_async_transfers()?;
                 std::thread::sleep(std::time::Duration::from_micros(50));
             }
+            if let Some(collectives) = &self.manifest.collectives {
+                collectives.health()?;
+            }
+            self.manifest.check_async_transfers()?;
             Ok(())
         })();
         if let Err(error) = result {
@@ -811,6 +943,103 @@ impl GraphExecutor {
         &self.manifest
     }
 
+    /// Copies KV page contents for `(source, destination)` page-ID pairs across every declared
+    /// `KV_PAGES` plane on this rank's copy stream and waits for stream completion.
+    ///
+    /// Callers must ensure no graph submission is in flight (`outstanding() == 0`) and that
+    /// source and destination pages are disjoint and unreferenced while the copy runs.
+    #[cfg_attr(not(feature = "server"), allow(dead_code))]
+    pub(crate) fn migrate_kv_pages(
+        &mut self,
+        pairs: &[(crate::cache::PageId, crate::cache::PageId)],
+    ) -> Result<()> {
+        if let Some(error) = &self.poison {
+            return Err(error.clone());
+        }
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        if self.outstanding() != 0 {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "cannot migrate KV pages while graph execution is in flight",
+            ));
+        }
+        let cache = self.manifest.cache.as_ref().ok_or_else(|| {
+            Error::execution(
+                ExecutionError::Manifest,
+                "KV page migration requires cache geometry",
+            )
+        })?;
+        for &(src, dst) in pairs {
+            if u64::from(src.0) >= cache.page_capacity || u64::from(dst.0) >= cache.page_capacity {
+                return Err(Error::execution(
+                    ExecutionError::State,
+                    "KV page migration index out of range",
+                ));
+            }
+        }
+        let resources = self.resources.as_ref().ok_or_else(|| {
+            Error::execution(ExecutionError::Closed, "executor is closed")
+        })?;
+        let mut dsts = Vec::with_capacity(crate::cuda::BATCH_ENTRIES.min(pairs.len() * cache.planes.len()));
+        let mut srcs = Vec::with_capacity(dsts.capacity());
+        let mut sizes = Vec::with_capacity(dsts.capacity());
+        let mut batch_bytes = 0usize;
+        let flush = |dsts: &mut Vec<u64>,
+                     srcs: &mut Vec<u64>,
+                     sizes: &mut Vec<usize>,
+                     batch_bytes: &mut usize|
+         -> Result<()> {
+            if sizes.is_empty() {
+                return Ok(());
+            }
+            // SAFETY: Source and destination addresses stay within validated VMM KV_PAGES
+            // extents, no graph is in flight, and we synchronize before returning.
+            let res = unsafe { resources.copy.copy_batch(dsts, srcs, sizes) };
+            dsts.clear();
+            srcs.clear();
+            sizes.clear();
+            *batch_bytes = 0;
+            res
+        };
+        let copy_result = (|| -> Result<()> {
+            for plane in &cache.planes {
+                let unit = usize::try_from(plane.unit_bytes).map_err(|_| {
+                    Error::execution(ExecutionError::Manifest, "KV plane unit size exceeds usize")
+                })?;
+                if unit == 0 {
+                    continue;
+                }
+                for &(src, dst) in pairs {
+                    let mut offset = 0usize;
+                    while offset < unit {
+                        let len = (unit - offset).min(crate::cuda::BATCH_BYTES);
+                        if !sizes.is_empty()
+                            && (sizes.len() >= crate::cuda::BATCH_ENTRIES
+                                || batch_bytes + len > crate::cuda::BATCH_BYTES)
+                        {
+                            flush(&mut dsts, &mut srcs, &mut sizes, &mut batch_bytes)?;
+                        }
+                        dsts.push(plane.address + u64::from(dst.0) * plane.unit_bytes + offset as u64);
+                        srcs.push(plane.address + u64::from(src.0) * plane.unit_bytes + offset as u64);
+                        sizes.push(len);
+                        batch_bytes += len;
+                        offset += len;
+                    }
+                }
+            }
+            flush(&mut dsts, &mut srcs, &mut sizes, &mut batch_bytes)?;
+            resources.copy.synchronize()
+        })();
+        if let Err(error) = copy_result {
+            let _ = resources.copy.synchronize();
+            self.poison.get_or_insert_with(|| error.clone());
+            return Err(error);
+        }
+        Ok(())
+    }
+
     /// Lock-free telemetry snapshot from the manifest's persistent worker, when present.
     pub fn persistent_worker_snapshot(&self) -> Option<super::PersistentWorkerSnapshot> {
         self.manifest
@@ -855,7 +1084,7 @@ impl GraphExecutor {
                 .frames
                 .iter()
                 .filter_map(|frame| frame.pending.as_ref())
-                .any(|pending| pending.grammar)
+                .any(|pending| pending.blocks_following)
             && (!grammar_constrained
                 || resources.frames.iter().all(|frame| frame.pending.is_none()))
     }
@@ -869,12 +1098,7 @@ impl GraphExecutor {
             if matches!(resources.park_mode, ParkMode::Spin) {
                 return false;
             }
-            let Some(pending) = resources
-                .frames
-                .iter()
-                .filter_map(|frame| frame.pending.as_ref())
-                .min_by_key(|pending| pending.fence)
-            else {
+            let Some(pending) = Self::oldest_pending(resources) else {
                 return false;
             };
             match &resources.park_mode {
@@ -898,20 +1122,9 @@ impl GraphExecutor {
                     #[cfg(target_arch = "aarch64")]
                     wfe_wake,
                 } => {
-                    // For a frame pipelined behind an earlier frame, GPU execution begins once
-                    // the earlier frame finishes rather than when this frame was queued.
-                    let gpu_start = match self.last_completion_at {
-                        Some(completed) if completed > pending.dispatched => completed,
-                        _ => pending.dispatched,
-                    };
-                    let elapsed_us = gpu_start.elapsed().as_micros().min(u64::MAX as u128) as u64;
-                    let expected_us = self
-                        .graph_duration_ns
-                        .get(pending.graph_index)
-                        .copied()
-                        .unwrap_or(0)
-                        / 1_000;
-                    match decide_park(elapsed_us, expected_us) {
+                    match resources.park_mode.predicted_wait(
+                        &self.graph_duration_ns, pending, self.last_completion_at,
+                    ) {
                         ParkAction::Sleep(duration) => {
                             std::thread::sleep(duration);
                             true
@@ -945,6 +1158,35 @@ impl GraphExecutor {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn oldest_pending(resources: &Resources) -> Option<&Pending> {
+        resources
+            .frames
+            .iter()
+            .filter_map(|frame| frame.pending.as_ref())
+            .min_by_key(|pending| pending.fence)
+    }
+
+    /// Only predictive parking can lend its sleep interval to a socket wait.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(super) fn park_sleep_hint(&self) -> Option<std::time::Duration> {
+        #[cfg(target_os = "linux")]
+        {
+            let resources = self.resources.as_ref()?;
+            let pending = Self::oldest_pending(resources)?;
+            match resources.park_mode.predicted_wait(
+                &self.graph_duration_ns, pending, self.last_completion_at,
+            ) {
+                ParkAction::Sleep(duration) => Some(duration),
+                ParkAction::Land => None,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
     pub fn outstanding(&self) -> usize {
         self.resources.as_ref().map_or(0, |resources| {
             resources
@@ -955,6 +1197,64 @@ impl GraphExecutor {
         })
     }
 
+    fn pending_matches_predecessor(&self, kind: GraphKind) -> bool {
+        let Some(resources) = &self.resources else {
+            return false;
+        };
+        super::threaded::protocol::trailing_barrier_predecessor(kind).is_some_and(|pred| {
+            resources
+                .frames
+                .iter()
+                .filter_map(|frame| frame.pending.as_ref())
+                .all(|pending| {
+                    !pending.blocks_following
+                        && self.manifest.graphs[pending.graph_index].kind == pred
+                })
+        })
+    }
+
+    fn submission_step_constraints(
+        &self,
+        graph_index: usize,
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> Result<(bool, bool)> {
+        let graph = self.manifest.graphs.get(graph_index).ok_or_else(|| {
+            Error::execution(ExecutionError::State, "graph index out of range")
+        })?;
+        let (requires_empty_queue, blocks_following) =
+            super::threaded::protocol::effective_step_barriers(
+                graph,
+                requires_empty_queue,
+                blocks_following,
+            );
+        let must_be_empty = super::threaded::protocol::step_requires_empty_queue(
+            graph.kind,
+            requires_empty_queue,
+            blocks_following,
+            self.pending_matches_predecessor(graph.kind),
+        );
+        Ok((must_be_empty, blocks_following))
+    }
+
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.poison.is_some()
+    }
+
+    pub(crate) fn can_submit_step(
+        &self,
+        graph_index: usize,
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> bool {
+        let Ok((must_be_empty, _)) =
+            self.submission_step_constraints(graph_index, requires_empty_queue, blocks_following)
+        else {
+            return false;
+        };
+        self.can_submit(must_be_empty)
+    }
+
     /// Validate a coordinated submission without touching CUDA or advancing its fence.
     pub(super) fn validate_submission(
         &mut self,
@@ -962,13 +1262,31 @@ impl GraphExecutor {
         uploads: &[Upload<'_>],
         grammar: bool,
     ) -> Result<Option<Fence>> {
+        let (requires_empty_queue, blocks_following) =
+            super::threaded::protocol::single_flag_step_barriers(&self.manifest, graph, grammar);
+        self.validate_submission_step(graph, uploads, requires_empty_queue, blocks_following)
+    }
+
+    pub(super) fn validate_submission_step(
+        &mut self,
+        graph: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> Result<Option<Fence>> {
         let fence = self.next_fence()?;
+        if let Err(error) = self.manifest.check_async_transfers() {
+            self.poison = Some(error.clone());
+            return Err(error);
+        }
         validate_uploads(&self.manifest, graph, uploads, &mut self.resolved_uploads)?;
-        if !self.can_submit(grammar || !matches!(self.manifest.graphs[graph].kind,
-            GraphKind::Decode | GraphKind::Speculative)) {
+        let (must_be_empty, _) =
+            self.submission_step_constraints(graph, requires_empty_queue, blocks_following)?;
+        if !self.can_submit(must_be_empty) {
             return Ok(None);
         }
-        if crate::engram::consumes(self.manifest.graphs[graph].kind) {
+        let kind = self.manifest.graphs[graph].kind;
+        if crate::engram::consumes(kind) {
             if let Some(engram) = self.resources.as_ref().and_then(|resources| resources.engram.as_ref()) {
                 engram.validate(fence.0, self.manifest.graphs[graph].packed_tokens(), uploads)?;
             }
@@ -996,6 +1314,29 @@ impl GraphExecutor {
         uploads: &[Upload<'_>],
         grammar_constrained: bool,
     ) -> Result<Option<Fence>> {
+        let (requires_empty_queue, blocks_following) =
+            super::threaded::protocol::single_flag_step_barriers(
+                &self.manifest,
+                graph_index,
+                grammar_constrained,
+            );
+        self.submit_step(
+            graph_index,
+            uploads,
+            requires_empty_queue,
+            blocks_following,
+        )
+    }
+
+    /// Submit a graph separating whether it requires an empty queue ahead of it from
+    /// whether it blocks following submissions until completion.
+    pub(crate) fn submit_step(
+        &mut self,
+        graph_index: usize,
+        uploads: &[Upload<'_>],
+        requires_empty_queue: bool,
+        blocks_following: bool,
+    ) -> Result<Option<Fence>> {
         if let Some(error) = &self.poison {
             return Err(ExecutionError::Poisoned(Failure::caused_by(
                 format!("executor failed: {error}"),
@@ -1009,28 +1350,29 @@ impl GraphExecutor {
                 "startup tuning has not completed",
             ));
         }
+        if let Err(error) = self.manifest.check_async_transfers() {
+            self.poison = Some(error.clone());
+            return Err(error);
+        }
+        let (must_be_empty, blocks_following) =
+            self.submission_step_constraints(graph_index, requires_empty_queue, blocks_following)?;
         let resources = self
             .resources
             .as_mut()
             .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
-        let graph =
-            self.manifest.graphs.get(graph_index).ok_or_else(|| {
-                Error::execution(ExecutionError::State, "graph index out of range")
-            })?;
-        let grammar_constrained = grammar_constrained
-            || !matches!(graph.kind, GraphKind::Decode | GraphKind::Speculative);
+        let graph = &self.manifest.graphs[graph_index];
         let mut resolved = validate_uploads(
             &self.manifest,
             graph_index,
             uploads,
             &mut self.resolved_uploads,
         )?;
-        if (resources.frames.iter().any(|frame| frame.pending.is_some()) && grammar_constrained)
+        if (resources.frames.iter().any(|frame| frame.pending.is_some()) && must_be_empty)
             || resources
                 .frames
                 .iter()
                 .filter_map(|frame| frame.pending.as_ref())
-                .any(|pending| pending.grammar)
+                .any(|pending| pending.blocks_following)
         {
             return Ok(None);
         }
@@ -1076,25 +1418,37 @@ impl GraphExecutor {
             prompt_rows,
             fence,
             graph_index,
-            grammar: grammar_constrained,
+            blocks_following,
             dispatched,
             queued,
         });
         self.next_sequence += 1;
         let mut operation = || -> Result<()> {
-            // Validated destinations are disjoint, so copies within a batch do
-            // not depend on each other. Omitted input ranges remain untouched.
-            resources.input_copies.submit(frame.input.address(), resolved.copies(), |dst, src, sizes| {
-                // SAFETY: The manifest and pinned frame retain every validated
-                // range. Pending frames remain immutable until completion, and
-                // enqueue failures retain their owners until both streams drain.
-                // Descriptor slices are consumed synchronously by the driver.
-                unsafe { resources.model.copy_batch(dst, src, sizes) }
-            })?;
+            // SAFETY: Upload validation bounds each range. The pinned frame stays
+            // immutable until completion, including when enqueue fails partway.
+            let compute = if queued { resources.queued_copy.as_ref() } else { None };
+            if let Some(copy_kernel) = compute {
+                // Leave the copy engine available for expert fetches by the preceding graph.
+                for copy in coalesced_uploads(resolved.copies()) {
+                    unsafe {
+                        copy_kernel.copy(
+                            &resources.model,
+                            copy.device_address,
+                            frame.mapped_input + copy.host_offset,
+                            copy.nbytes,
+                        )?;
+                    }
+                }
+            } else {
+                resources.input_copies.submit(frame.input.address(), resolved.copies(), |dst, src, sizes| {
+                    // SAFETY: Destinations are disjoint; CUDA consumes the descriptor slices on submission.
+                    unsafe { resources.model.copy_batch(dst, src, sizes) }
+                })?;
+            }
             resources.model.record(&frame.started)?;
             if crate::engram::consumes(graph.kind) {
                 if let Some(engram) = &resources.engram {
-                    engram.enqueue(fence.0, graph.packed_tokens(), uploads, &frame.started)?;
+                    engram.enqueue(fence.0, graph.packed_tokens(), uploads, &frame.started, compute)?;
                 }
             }
             resources.model.launch(graph.handle)?;
@@ -1102,16 +1456,82 @@ impl GraphExecutor {
             resources.copy.wait(&frame.produced)?;
             let address = self.manifest.buffer("completion_records")?.address
                 + index * self.manifest.completion_bytes();
-            // SAFETY: The manifest bounds both completion rows; index selects one
-            // row in that retained allocation. The copy stream waits for the model
-            // event, and the pinned output is not read or reused before transferred
-            // completes. Shutdown drains both streams before releasing either owner.
+            // SAFETY: The manifest bounds all completion/sidecar rows; index selects one
+            // row in each retained allocation. The copy stream waits for the model event,
+            // and pinned destinations are not read or reused before `transferred` completes.
+            // Shutdown drains both streams before releasing any owner.
+            // Coalesce all linear DtoH telemetry readbacks into one `cuMemcpyBatchAsync_v2`
+            // submission on the copy stream.
             unsafe {
-                resources.copy.download(
+                let mut downloads = ReadbackCopyBatch::new();
+                let mut submit_downloads = |dst: &[u64], src: &[u64], sizes: &[usize]| {
+                    resources.copy.copy_batch(dst, src, sizes)
+                };
+                downloads.push_readback(
                     &frame.output,
                     address,
                     self.manifest.completion_bytes(),
+                    &mut submit_downloads,
                 )?;
+                if prompt_rows != 0 {
+                    let b = self.manifest.buffer("prompt_logprobs")?;
+                    downloads.push_readback(
+                        frame.prompt_logprobs.as_ref().unwrap(),
+                        b.address + index * b.nbytes / 2,
+                        prompt_rows * super::PROMPT_FIELDS * 4,
+                        &mut submit_downloads,
+                    )?;
+                }
+                if graph.confidence_width > 0 {
+                    let confidence = self.manifest.buffer("proposal_confidence")?;
+                    downloads.push_readback(
+                        frame.confidence.as_ref().unwrap(),
+                        confidence.address + index * confidence.nbytes / 2,
+                        confidence.nbytes / 2,
+                        &mut submit_downloads,
+                    )?;
+                }
+                if reads_speculative_survival(graph) {
+                    if let Some(readback) = &frame.survival {
+                        let buffer = self.manifest.buffer("completion_speculative_survival")?;
+                        downloads.push_readback(
+                            readback,
+                            buffer.address + index * buffer.nbytes / 2,
+                            buffer.nbytes / 2,
+                            &mut submit_downloads,
+                        )?;
+                    }
+                }
+                if crate::engram::consumes(graph.kind) {
+                    if let Some(readback) = &frame.readiness {
+                        let buffer = self.manifest.buffer("readiness_timestamps")?;
+                        downloads.push_readback(
+                            readback,
+                            buffer.address + index * buffer.nbytes / 2,
+                            buffer.nbytes / 2,
+                            &mut submit_downloads,
+                        )?;
+                    }
+                }
+                let graph_readbacks = &self.output_readbacks[graph_index];
+                if !graph_readbacks.is_empty() {
+                    let host = resources.output_readback.as_ref().ok_or_else(|| {
+                        Error::execution(
+                            ExecutionError::State,
+                            "output readback buffer is not allocated",
+                        )
+                    })?;
+                    let base = host.address() as u64;
+                    for item in graph_readbacks {
+                        downloads.push_and_flush(
+                            base + item.host_offset as u64,
+                            item.device_address,
+                            item.nbytes,
+                            &mut submit_downloads,
+                        )?;
+                    }
+                }
+                downloads.flush(&mut submit_downloads)?;
                 if logprobs != 0 {
                     let b = self.manifest.buffer("completion_logprobs")?;
                     frame.logprobs.as_ref().unwrap().enqueue_pitched_copy(
@@ -1119,31 +1539,6 @@ impl GraphExecutor {
                         b.shape[3] * 4, (2 + 2 * logprob_width) * 4,
                         self.manifest.request_capacity() * self.manifest.completion_token_capacity,
                     )?;
-                }
-                if prompt_rows != 0 {
-                    let b = self.manifest.buffer("prompt_logprobs")?;
-                    frame.prompt_logprobs.as_ref().unwrap().enqueue_copy(&resources.copy,
-                        b.address + index * b.nbytes / 2, prompt_rows * super::PROMPT_FIELDS * 4)?;
-                }
-                if graph.confidence_width > 0 {
-                    let confidence = self.manifest.buffer("proposal_confidence")?;
-                    frame.confidence.as_ref().unwrap().enqueue_copy(
-                        &resources.copy, confidence.address + index * confidence.nbytes / 2, confidence.nbytes / 2,
-                    )?;
-                }
-                if reads_speculative_survival(graph) {
-                    if let Some(readback) = &frame.survival {
-                        let buffer = self.manifest.buffer("completion_speculative_survival")?;
-                        readback.enqueue_copy(&resources.copy, buffer.address + index * buffer.nbytes / 2,
-                                              buffer.nbytes / 2)?;
-                    }
-                }
-                if crate::engram::consumes(graph.kind) {
-                    if let Some(readback) = &frame.readiness {
-                        let buffer = self.manifest.buffer("readiness_timestamps")?;
-                        readback.enqueue_copy(&resources.copy, buffer.address + index * buffer.nbytes / 2,
-                                              buffer.nbytes / 2)?;
-                    }
                 }
             }
             resources.copy.record(&frame.transferred)?;
@@ -1172,28 +1567,65 @@ impl GraphExecutor {
             .resources
             .as_mut()
             .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
-        let frame = resources
+        let Some(frame_idx) = resources
             .frames
-            .iter_mut()
-            .filter(|frame| frame.pending.is_some())
-            .min_by_key(|frame| frame.pending.as_ref().unwrap().fence);
-        let Some(frame) = frame else {
+            .iter()
+            .enumerate()
+            .filter(|(_, frame)| frame.pending.is_some())
+            .min_by_key(|(_, frame)| frame.pending.as_ref().unwrap().fence)
+            .map(|(idx, _)| idx)
+        else {
             return Ok(None);
         };
-        match frame.transferred.completed() {
-            Ok(false) => return Ok(None),
+        match resources.frames[frame_idx].transferred.completed() {
+            Ok(false) => {
+                check_collectives_for_poll(
+                    self.manifest.collectives.as_ref(),
+                    &mut self.poison,
+                    false,
+                )?;
+                return Ok(None);
+            }
             Err(error) => {
                 self.poison = Some(error.clone());
                 return Err(error);
             }
             Ok(true) => {}
         }
-        if let Some(health) = &self.manifest.collectives {
-            if let Err(error) = (health.0)() {
-                self.poison = Some(error.clone());
-                return Err(error);
-            }
+        check_collectives_for_poll(
+            self.manifest.collectives.as_ref(),
+            &mut self.poison,
+            true,
+        )?;
+        if let Err(error) = self.manifest.check_async_transfers() {
+            self.poison = Some(error.clone());
+            return Err(error);
         }
+        // Copy declared output buffers out of the pinned readback buffer while
+        // `frame.pending` still guards the slot after `frame.transferred` completes.
+        let outputs = {
+            let graph_readbacks =
+                &self.output_readbacks[resources.frames[frame_idx].pending.as_ref().unwrap().graph_index];
+            if graph_readbacks.is_empty() {
+                Vec::new()
+            } else {
+                let host = resources
+                    .output_readback
+                    .as_ref()
+                    .expect("validated output readback host buffer");
+                let host_bytes = host.bytes();
+                graph_readbacks
+                    .iter()
+                    .map(|item| BufferReadback {
+                        buffer_name: item.buffer_name.clone(),
+                        dtype: item.dtype,
+                        shape: item.shape.clone(),
+                        bytes: host_bytes[item.host_offset..item.host_offset + item.nbytes].to_vec(),
+                    })
+                    .collect()
+            }
+        };
+        let frame = &mut resources.frames[frame_idx];
         let pending = frame.pending.take().unwrap();
         if crate::engram::consumes(self.manifest.graphs[pending.graph_index].kind) {
             if let Some(engram) = &resources.engram {
@@ -1204,8 +1636,10 @@ impl GraphExecutor {
             }
         }
         self.completed = pending.fence;
+        // SAFETY: The transfer event covers this frame's records. Its slot cannot
+        // be submitted again until poll returns the decoded completion.
         let records = match decode_records(
-            frame.output.bytes(),
+            unsafe { frame.output.bytes() },
             pending.fence,
             self.manifest.request_capacity(),
             self.manifest.completion_fields(),
@@ -1330,6 +1764,7 @@ impl GraphExecutor {
             logprobs,
             prompt_logprobs,
             speculative_survival,
+            outputs,
             proposal_confidence: if self.manifest.graphs[pending.graph_index].confidence_width > 0
             {
                 let mut confidence = vec![vec![0.0; self.manifest.completion_token_capacity - 1]; self.manifest.request_capacity()];
@@ -1351,6 +1786,120 @@ impl GraphExecutor {
                 None
             },
         }))
+    }
+
+    /// Synchronize model and copy streams (and any Engram queue) while no frames are in flight.
+    pub(crate) fn synchronize_idle(&self) -> Result<()> {
+        if self.outstanding() != 0 {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "cannot synchronize streams while execution frames are outstanding",
+            ));
+        }
+        let resources = self
+            .resources
+            .as_ref()
+            .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
+        resources.model.synchronize().map_err(Error::drain)?;
+        resources.copy.synchronize().map_err(Error::drain)?;
+        if let Some(engram) = &resources.engram {
+            engram.drain().map_err(Error::drain)?;
+        }
+        Ok(())
+    }
+
+    /// True when the rank's collective transport requests a between-frame sequence rollover.
+    pub(crate) fn needs_collective_rollover(&self) -> bool {
+        self.manifest
+            .collectives
+            .as_ref()
+            .is_some_and(|collectives| collectives.needs_rollover())
+    }
+
+    /// Synchronize the local model stream while idle and stop/drain the collective proxy before
+    /// any rank zeroes control or counter memory during sequence rollover.
+    pub(crate) fn pause_collectives(&mut self) -> Result<()> {
+        if let Some(error) = &self.poison {
+            return Err(ExecutionError::Poisoned(Failure::caused_by(
+                format!("executor failed: {error}"),
+                error.clone(),
+            ))
+            .into());
+        }
+        if self.outstanding() != 0 {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "cannot pause collectives while execution frames are outstanding",
+            ));
+        }
+        let resources = self
+            .resources
+            .as_ref()
+            .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
+        if let Err(error) = resources.model.synchronize() {
+            self.poison = Some(error.clone());
+            return Err(error);
+        }
+        if let Some(collectives) = &self.manifest.collectives {
+            if collectives.counters_region().is_none() {
+                let error = Error::execution(
+                    ExecutionError::State,
+                    "RoCE collective rollover requires a nonzero device counters region",
+                );
+                self.poison = Some(error.clone());
+                return Err(error);
+            }
+            if let Err(error) = collectives.pause_and_drain() {
+                self.poison = Some(error.clone());
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Zero device counters, synchronize the model stream, zero host control/flag memory, and
+    /// restart the collective proxy worker after every rank has paused for sequence rollover.
+    pub(crate) fn reset_collectives(&mut self) -> Result<()> {
+        if let Some(error) = &self.poison {
+            return Err(ExecutionError::Poisoned(Failure::caused_by(
+                format!("executor failed: {error}"),
+                error.clone(),
+            ))
+            .into());
+        }
+        if self.outstanding() != 0 {
+            return Err(Error::execution(
+                ExecutionError::State,
+                "cannot reset collectives while execution frames are outstanding",
+            ));
+        }
+        let resources = self
+            .resources
+            .as_ref()
+            .ok_or_else(|| Error::execution(ExecutionError::Closed, "executor is closed"))?;
+        if let Some(collectives) = &self.manifest.collectives {
+            let Some((addr, nbytes)) = collectives.counters_region() else {
+                let error = Error::execution(
+                    ExecutionError::State,
+                    "RoCE collective rollover requires a nonzero device counters region",
+                );
+                self.poison = Some(error.clone());
+                return Err(error);
+            };
+            // SAFETY: Every rank is globally paused with zero kernels and zero RDMA WRs in flight,
+            // and `counters_region()` names the core's live device counters allocation.
+            let memset_res = unsafe { resources.model.memset_d8_async(addr, 0, nbytes) }
+                .and_then(|()| resources.model.synchronize());
+            if let Err(error) = memset_res {
+                self.poison = Some(error.clone());
+                return Err(error);
+            }
+            if let Err(error) = collectives.reset_and_resume() {
+                self.poison = Some(error.clone());
+                return Err(error);
+            }
+        }
+        Ok(())
     }
 
     pub fn close(&mut self) -> Shutdown {
@@ -1393,6 +1942,26 @@ impl GraphExecutor {
     }
 }
 
+fn check_collectives_for_poll(
+    collectives: Option<&CollectiveHandle>,
+    poison: &mut Option<Error>,
+    transferred: bool,
+) -> Result<()> {
+    let Some(collectives) = collectives else {
+        return Ok(());
+    };
+    let result = if transferred {
+        collectives.health()
+    } else {
+        collectives.check_running()
+    };
+    if let Err(error) = result {
+        *poison = Some(error.clone());
+        return Err(error);
+    }
+    Ok(())
+}
+
 impl Drop for GraphExecutor {
     fn drop(&mut self) {
         self.close();
@@ -1406,15 +1975,38 @@ pub(super) struct ResolvedUpload {
     pub(super) nbytes: usize,
 }
 
+fn coalesced_uploads(copies: impl Iterator<Item = ResolvedUpload>) -> impl Iterator<Item = ResolvedUpload> {
+    let mut copies = copies.filter(|copy| copy.nbytes != 0).peekable();
+    std::iter::from_fn(move || {
+        let mut run = copies.next()?;
+        while let Some(next) = copies.next_if(|next| {
+            run.host_offset.checked_add(run.nbytes) == Some(next.host_offset)
+                && run.device_address.checked_add(run.nbytes) == Some(next.device_address)
+        }) {
+            run.nbytes += next.nbytes;
+        }
+        Some(run)
+    })
+}
+
+#[test]
+fn queued_uploads_merge_only_contiguous_source_and_destination_ranges() {
+    let span = |host_offset, device_address, nbytes| ResolvedUpload { host_offset, device_address, nbytes };
+    let copies = [span(0, 64, 4), span(4, 68, 0), span(4, 68, 8), span(12, 100, 4),
+                  span(24, 104, 4), span(28, 108, 2)];
+    assert_eq!(coalesced_uploads(copies.into_iter()).collect::<Vec<_>>(),
+               [span(0, 64, 12), span(12, 100, 4), span(24, 104, 6)]);
+}
+
 /// Borrowed descriptors are consumed synchronously; CUDA retains only frame bytes.
 pub(super) struct ResolvedUploads<'uploads, 'bytes, 'storage> {
     uploads: &'uploads [Upload<'bytes>],
     bindings: &'storage [ResolvedUpload],
     frame_index: ResolvedUpload,
     submission_sequence: ResolvedUpload,
-    logprobs: u64,
+    pub(super) logprobs: u64,
     logprob_width: usize,
-    logprob_token_ids: Vec<Vec<u32>>,
+    pub(super) logprob_token_ids: Vec<Vec<u32>>,
 }
 
 impl ResolvedUploads<'_, '_, '_> {
@@ -1579,15 +2171,19 @@ pub(super) fn validate_uploads<'uploads, 'bytes, 'storage>(
             if logprob_token_ids.is_empty() {
                 logprob_token_ids.resize_with(capacity, Vec::new);
             }
+            let start = slot * super::MAX_LOGPROB_TOKEN_IDS * 4;
+            let len = count as usize * 4;
             let ids = uploads
                 .iter()
-                .find(|u| {
-                    u.buffer == "logprob_token_ids"
-                        && u.offset == slot * super::MAX_LOGPROB_TOKEN_IDS * 4
-                        && u.bytes.len() == count as usize * 4
+                .find_map(|u| {
+                    if u.buffer != "logprob_token_ids" || u.offset > start {
+                        return None;
+                    }
+                    let rel = start - u.offset;
+                    u.bytes.get(rel..rel.checked_add(len)?)
                 })
                 .ok_or("missing requested logprob token ID prefix")?;
-            for id in ids.bytes.chunks_exact(4) {
+            for id in ids.chunks_exact(4) {
                 let id = i32::from_ne_bytes(id.try_into().unwrap());
                 if id < 0 || logprob_token_ids[slot].contains(&(id as u32)) {
                     return Err("invalid or duplicate requested logprob token ID".into());
@@ -1872,6 +2468,68 @@ mod input_copy_tests {
         }).unwrap();
         batches.submit(8192, std::iter::empty(), |_, _, _| panic!("empty input must not enqueue")).unwrap();
     }
+
+    #[test]
+    fn readback_copy_batch_coalesces_steady_telemetry_and_splits_oversized_copies() {
+        let collect_calls = |ops: &[(u64, u64, usize)]| -> Vec<Vec<(u64, u64, usize)>> {
+            let mut batch = ReadbackCopyBatch::new();
+            let mut calls: Vec<Vec<(u64, u64, usize)>> = Vec::new();
+            let mut record = |dst: &[u64], src: &[u64], sizes: &[usize]| -> Result<()> {
+                assert!(!sizes.is_empty());
+                assert!(sizes.iter().all(|&s| s > 0));
+                assert!(sizes.iter().sum::<usize>() <= BATCH_BYTES);
+                calls.push(
+                    dst.iter()
+                        .zip(src)
+                        .zip(sizes)
+                        .map(|((&d, &s), &n)| (d, s, n))
+                        .collect(),
+                );
+                Ok(())
+            };
+            for &(d, s, n) in ops {
+                batch.push_and_flush(d, s, n, &mut record).unwrap();
+            }
+            batch.flush(&mut record).unwrap();
+            // Flushing an already-empty batch must be a no-op.
+            batch.flush(&mut record).unwrap();
+            calls
+        };
+
+        // Steady-state decode telemetry readbacks coalesce into one batch call.
+        let steady = collect_calls(&[
+            (0x1000, 0xA000, 2816),
+            (0x2000, 0xB000, 0), // zero-byte skipped
+            (0x3000, 0xC000, 320),
+            (0x4000, 0xD000, 48),
+        ]);
+        assert_eq!(steady.len(), 1);
+        assert_eq!(
+            steady[0],
+            vec![
+                (0x1000, 0xA000, 2816),
+                (0x3000, 0xC000, 320),
+                (0x4000, 0xD000, 48),
+            ]
+        );
+
+        // Oversized readback (> BATCH_BYTES) splits cleanly across driver limits preserving all ranges.
+        let big = BATCH_BYTES + 1024;
+        let split = collect_calls(&[
+            (0x1000, 0xA000, 2816),
+            (0x10_0000, 0x20_0000, big),
+        ]);
+        assert_eq!(split.len(), 2);
+        let flattened: Vec<(u64, u64, usize)> = split.into_iter().flatten().collect();
+        assert_eq!(flattened[0], (0x1000, 0xA000, 2816));
+        let mut cursor = 0usize;
+        for &(d, s, n) in &flattened[1..] {
+            assert_eq!(d, 0x10_0000 + cursor as u64);
+            assert_eq!(s, 0x20_0000 + cursor as u64);
+            cursor += n;
+        }
+        assert_eq!(cursor, big);
+    }
 }
 
 #[cfg(all(test, feature = "runtime-core"))]
@@ -1975,7 +2633,14 @@ mod confidence_tests {
                     model.record(&produced).unwrap();
                     copy.wait(&produced).unwrap();
                     unsafe {
-                        confidence.enqueue_copy(&copy, address, BYTES).unwrap();
+                        let mut downloads = ReadbackCopyBatch::new();
+                        let mut submit_downloads = |dst: &[u64], src: &[u64], sizes: &[usize]| {
+                            copy.copy_batch(dst, src, sizes)
+                        };
+                        downloads
+                            .push_readback(&confidence, address, BYTES, &mut submit_downloads)
+                            .unwrap();
+                        downloads.flush(&mut submit_downloads).unwrap();
                     }
                     copy.record(&transferred).unwrap();
                     while !transferred.completed().unwrap() {
@@ -2022,6 +2687,24 @@ mod confidence_tests {
         assert_eq!(update_duration_estimate(10_000, 14_000), 11_000);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn handoff_sleep_is_predictive_only_even_with_a_warm_duration() {
+        let pending = Pending {
+            logprobs: 0, logprob_width: 0, logprob_token_ids: vec![], prompt_rows: 0,
+            fence: Fence(2), graph_index: 0, blocks_following: false,
+            dispatched: Instant::now(), queued: true,
+        };
+        let predictive = ParkMode::Predictive {
+            #[cfg(target_arch = "aarch64")]
+            wfe_wake: None,
+        };
+        for duration in [0, 120_000_000] {
+            assert_eq!(ParkMode::Spin.predicted_wait(&[duration], &pending, None), ParkAction::Land);
+            assert!(matches!(predictive.predicted_wait(&[duration], &pending, None), ParkAction::Sleep(_)));
+        }
+    }
+
     #[test]
     fn predictive_park_cruises_lands_and_bounds_overshoot_on_integrated_socs() {
         // Unmeasured integrated SoC frame sleeps in bounded steps rather than burning shared power.
@@ -2047,5 +2730,344 @@ mod confidence_tests {
             decide_park(121_001, 120_000),
             ParkAction::Sleep(std::time::Duration::from_micros(PARK_FALLBACK_SLEEP_US))
         );
+    }
+
+    #[test]
+    fn poll_collective_health_fails_fast_while_running_without_reading_post_frame_health() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
+
+        struct FakeCollectives {
+            running_fail: AtomicBool,
+            health_fail: AtomicBool,
+            running_calls: AtomicUsize,
+            health_calls: AtomicUsize,
+        }
+
+        impl super::super::CollectiveTransport for FakeCollectives {
+            fn check_running(&self) -> Result<()> {
+                self.running_calls.fetch_add(1, Ordering::Relaxed);
+                if self.running_fail.load(Ordering::Acquire) {
+                    return Err(ExecutionError::Poisoned(Failure::new("proxy thread died")).into());
+                }
+                Ok(())
+            }
+
+            fn health(&self) -> Result<()> {
+                self.health_calls.fetch_add(1, Ordering::Relaxed);
+                if self.health_fail.load(Ordering::Acquire) {
+                    return Err(
+                        ExecutionError::Poisoned(Failure::new("gpu control timeout")).into(),
+                    );
+                }
+                Ok(())
+            }
+        }
+
+        let fake = Arc::new(FakeCollectives {
+            running_fail: AtomicBool::new(false),
+            health_fail: AtomicBool::new(true),
+            running_calls: AtomicUsize::new(0),
+            health_calls: AtomicUsize::new(0),
+        });
+        let handle = CollectiveHandle::new(fake.clone());
+        let mut poison = None;
+
+        // While the frame is still running (`transferred == false`), only `check_running()` runs,
+        // avoiding racy reads of GPU-written control words.
+        check_collectives_for_poll(Some(&handle), &mut poison, false).unwrap();
+        assert_eq!(fake.running_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(fake.health_calls.load(Ordering::Relaxed), 0);
+        assert!(poison.is_none());
+
+        // If the CPU proxy dies mid-frame, `check_running()` fails fast and poisons the executor
+        // before the GPU event ever completes.
+        fake.running_fail.store(true, Ordering::Release);
+        let err = check_collectives_for_poll(Some(&handle), &mut poison, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("proxy thread died"), "{err}");
+        assert_eq!(fake.running_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(fake.health_calls.load(Ordering::Relaxed), 0);
+        assert!(poison.is_some());
+
+        // After the transfer event completes (`transferred == true`), full `health()` runs and
+        // latches GPU control-page errors onto `poison`.
+        fake.running_fail.store(false, Ordering::Release);
+        let mut poison = None;
+        let err = check_collectives_for_poll(Some(&handle), &mut poison, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("gpu control timeout"), "{err}");
+        assert_eq!(fake.health_calls.load(Ordering::Relaxed), 1);
+        assert!(poison.is_some());
+    }
+
+    #[test]
+    #[ignore = "requires a CUDA device selected through CUDA_VISIBLE_DEVICES"]
+    fn cuda_output_readback_serializes_and_copies_exact_bytes() {
+        use super::super::{
+            ABI_VERSION, BufferDescriptor, InputBinding, OutputReadback, SamplingMode,
+        };
+
+        const BATCH: usize = 4;
+        const HEIGHT: usize = 16;
+        const WIDTH: usize = 16;
+        const PIXEL_BYTES: usize = BATCH * HEIGHT * WIDTH * 3;
+        const RECORD_FIELDS: usize = COMPLETION_METADATA_FIELDS + DEFAULT_COMPLETION_TOKEN_CAPACITY;
+        const SLOT_BYTES: usize = BATCH * RECORD_FIELDS * 8;
+        const RECORDS_BYTES: usize = 2 * SLOT_BYTES;
+
+        let driver = Driver::load().unwrap();
+        let mut context = std::ptr::null_mut();
+        let mut device = 0;
+        let mut allocations = Vec::new();
+        let alloc = |allocations: &mut Vec<u64>, nbytes: usize| -> u64 {
+            let mut ptr = 0u64;
+            unsafe {
+                driver
+                    .check("cuMemAlloc_v2", (driver.allocate)(&mut ptr, nbytes))
+                    .unwrap();
+                driver
+                    .check("cuMemsetD8_v2", (driver.zero)(ptr, 0, nbytes))
+                    .unwrap();
+            }
+            allocations.push(ptr);
+            ptr
+        };
+        unsafe {
+            driver.check("cuInit", (driver.init)(0)).unwrap();
+            driver
+                .check("cuDeviceGet", (driver.device)(&mut device, 0))
+                .unwrap();
+            driver
+                .check(
+                    "cuCtxCreate_v2",
+                    (driver.context_create)(&mut context, 0, device),
+                )
+                .unwrap();
+            driver
+                .check("cuCtxSetCurrent", (driver.context_set)(context))
+                .unwrap();
+        }
+
+        let frame_index = alloc(&mut allocations, 4);
+        let submission_sequence = alloc(&mut allocations, 8);
+        let completion_records = alloc(&mut allocations, RECORDS_BYTES);
+        let pixel_input = alloc(&mut allocations, PIXEL_BYTES);
+        let pixel_output = alloc(&mut allocations, PIXEL_BYTES);
+
+        // Capture a real CUDA graph that copies uploaded pixels into the single-buffered
+        // `rgb_output` buffer (leaving completion records zeroed with status = 0).
+        let mut graph = std::ptr::null_mut();
+        let mut executable = std::ptr::null_mut();
+        unsafe {
+            driver
+                .check("cuGraphCreate", (driver.graph_create)(&mut graph, 0))
+                .unwrap();
+            let endpoint = |addr| CopyEndpoint {
+                memory_type: 2,
+                device: addr,
+                pitch: PIXEL_BYTES,
+                height: 1,
+                ..CopyEndpoint::default()
+            };
+            let params = CopyParams {
+                source: endpoint(pixel_input),
+                destination: endpoint(pixel_output),
+                width: PIXEL_BYTES,
+                height: 1,
+                depth: 1,
+            };
+            let mut node = std::ptr::null_mut();
+            driver
+                .check(
+                    "cuGraphAddMemcpyNode",
+                    (driver.graph_copy)(
+                        &mut node,
+                        graph,
+                        std::ptr::null(),
+                        0,
+                        &params,
+                        context,
+                    ),
+                )
+                .unwrap();
+            driver
+                .check(
+                    "cuGraphInstantiateWithFlags",
+                    (driver.graph_instantiate)(&mut executable, graph, 0),
+                )
+                .unwrap();
+        }
+
+        let input_frame_bytes = 64 + PIXEL_BYTES;
+        let manifest = ExecutionManifest {
+            abi_version: ABI_VERSION,
+            completion_token_capacity: DEFAULT_COMPLETION_TOKEN_CAPACITY,
+            context: context as usize,
+            device,
+            max_active: BATCH,
+            input_frame_bytes,
+            async_transfer_channels: 0,
+            queued_upload_module: None,
+            cache: None,
+            buffers: vec![
+                BufferDescriptor {
+                    name: "frame_index".into(),
+                    address: frame_index as usize,
+                    nbytes: 4,
+                    dtype: Dtype::Int32,
+                    shape: vec![1],
+                    strides: vec![1],
+                },
+                BufferDescriptor {
+                    name: "submission_sequence".into(),
+                    address: submission_sequence as usize,
+                    nbytes: 8,
+                    dtype: Dtype::Int64,
+                    shape: vec![1],
+                    strides: vec![1],
+                },
+                BufferDescriptor {
+                    name: "completion_records".into(),
+                    address: completion_records as usize,
+                    nbytes: RECORDS_BYTES,
+                    dtype: Dtype::Int64,
+                    shape: vec![2, BATCH, RECORD_FIELDS],
+                    strides: vec![BATCH * RECORD_FIELDS, RECORD_FIELDS, 1],
+                },
+                BufferDescriptor {
+                    name: "pixel_input".into(),
+                    address: pixel_input as usize,
+                    nbytes: PIXEL_BYTES,
+                    dtype: Dtype::Uint8,
+                    shape: vec![BATCH, HEIGHT, WIDTH, 3],
+                    strides: vec![HEIGHT * WIDTH * 3, WIDTH * 3, 3, 1],
+                },
+                BufferDescriptor {
+                    name: "rgb_output".into(),
+                    address: pixel_output as usize,
+                    nbytes: PIXEL_BYTES,
+                    dtype: Dtype::Uint8,
+                    shape: vec![BATCH, HEIGHT, WIDTH, 3],
+                    strides: vec![HEIGHT * WIDTH * 3, WIDTH * 3, 3, 1],
+                },
+            ],
+            graphs: vec![GraphDescriptor {
+                name: "diffusion_decode_b4".into(),
+                kind: GraphKind::DiffusionDecode,
+                sampling_mode: SamplingMode::General,
+                handle: executable as usize,
+                batch_capacity: BATCH,
+                token_capacity: 64,
+                packed_token_capacity: 0,
+                prefill_capacity: 0,
+                confidence_width: 0,
+                draft_tokens: 0,
+                estimated_duration_ns: 0,
+                input_bindings: vec![
+                    InputBinding {
+                        buffer_name: "frame_index".into(),
+                        host_offset: 0,
+                        nbytes: 4,
+                    },
+                    InputBinding {
+                        buffer_name: "submission_sequence".into(),
+                        host_offset: 8,
+                        nbytes: 8,
+                    },
+                    InputBinding {
+                        buffer_name: "pixel_input".into(),
+                        host_offset: 64,
+                        nbytes: PIXEL_BYTES,
+                    },
+                ],
+                tuned_bindings: vec![],
+                output_bindings: vec![OutputReadback {
+                    buffer_name: "rgb_output".into(),
+                    rank_zero_only: true,
+                }],
+            }],
+            peer_copy_graphs: vec![],
+            tuning_graphs: vec![],
+            persistent_workers: vec![],
+            engram: None,
+            offload: None,
+            collectives: None,
+            async_transfers: None,
+        };
+
+        let mut executor = unsafe { GraphExecutor::new(manifest) }.unwrap();
+        let frame1: Vec<u8> = (0..PIXEL_BYTES).map(|i| ((i * 7 + 1) & 0xff) as u8).collect();
+        let frame2: Vec<u8> = (0..PIXEL_BYTES).map(|i| ((i * 13 + 9) & 0xff) as u8).collect();
+
+        let upload1 = [Upload {
+            buffer: "pixel_input",
+            offset: 0,
+            bytes: &frame1,
+        }];
+        let upload2 = [Upload {
+            buffer: "pixel_input",
+            offset: 0,
+            bytes: &frame2,
+        }];
+
+        // Submit frame 1; back-to-back submission must block until frame 1 completes.
+        let fence1 = executor.submit(0, &upload1, false).unwrap().unwrap();
+        assert_eq!(fence1, Fence(1));
+        assert!(
+            executor.submit(0, &upload2, false).unwrap().is_none(),
+            "output_bindings graph must serialize until its readback completes"
+        );
+        let completion1 = loop {
+            if let Some(done) = executor.poll().unwrap() {
+                break done;
+            }
+            std::thread::yield_now();
+        };
+        assert_eq!(completion1.fence, Fence(1));
+        assert_eq!(completion1.outputs.len(), 1);
+        assert_eq!(completion1.outputs[0].buffer_name, "rgb_output");
+        assert_eq!(completion1.outputs[0].dtype, Dtype::Uint8);
+        assert_eq!(completion1.outputs[0].shape, vec![BATCH, HEIGHT, WIDTH, 3]);
+        assert_eq!(completion1.outputs[0].bytes, frame1);
+
+        // Once frame 1 finishes, frame 2 submits and returns its exact untorn payload.
+        let fence2 = executor.submit(0, &upload2, false).unwrap().unwrap();
+        assert_eq!(fence2, Fence(2));
+        let completion2 = loop {
+            if let Some(done) = executor.poll().unwrap() {
+                break done;
+            }
+            std::thread::yield_now();
+        };
+        assert_eq!(completion2.fence, Fence(2));
+        assert_eq!(completion2.outputs.len(), 1);
+        assert_eq!(completion2.outputs[0].bytes, frame2);
+
+        let shutdown = executor.close();
+        assert!(shutdown.drained);
+        assert!(shutdown.error.is_none());
+
+        unsafe {
+            driver
+                .check(
+                    "cuGraphExecDestroy",
+                    (driver.executable_destroy)(executable),
+                )
+                .unwrap();
+            driver
+                .check("cuGraphDestroy", (driver.graph_destroy)(graph))
+                .unwrap();
+            for ptr in allocations {
+                driver.check("cuMemFree_v2", (driver.free)(ptr)).unwrap();
+            }
+            driver
+                .check("cuCtxDestroy_v2", (driver.context_destroy)(context))
+                .unwrap();
+        }
     }
 }

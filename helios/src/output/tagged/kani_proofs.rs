@@ -96,12 +96,15 @@ fn tagged_tools_eos_decision_enforces_termination_and_confirmation() {
     };
     let confirmed: bool = kani::any();
     let in_json_string: bool = kani::any();
+    let in_value: bool = kani::any();
 
     let tools = TaggedTools::<SymbolicDialect> {
         dialect: std::marker::PhantomData,
         buffer: String::new(),
+        close: String::new(),
         search_from: 0,
         in_json_string,
+        in_value,
         escaped: kani::any(),
         confirmed,
         outer_closed: kani::any(),
@@ -112,7 +115,7 @@ fn tagged_tools_eos_decision_enforces_termination_and_confirmation() {
     let decision = tools.eos_decision(cause);
     let expected = if cause != Termination::Eos {
         EosDecision::Omit
-    } else if !confirmed || in_json_string {
+    } else if !confirmed || in_json_string || in_value {
         EosDecision::Reject
     } else {
         EosDecision::ParseEos
@@ -120,12 +123,16 @@ fn tagged_tools_eos_decision_enforces_termination_and_confirmation() {
     assert_eq!(decision, expected);
     kani::cover!(decision == EosDecision::Omit, "non-eos omits");
     kani::cover!(
-        cause == Termination::Eos && !confirmed && !in_json_string,
+        cause == Termination::Eos && !confirmed && !in_json_string && !in_value,
         "unconfirmed rejected at eos"
     );
     kani::cover!(
-        cause == Termination::Eos && confirmed && in_json_string,
+        cause == Termination::Eos && confirmed && in_json_string && !in_value,
         "unclosed json string rejected at eos"
+    );
+    kani::cover!(
+        cause == Termination::Eos && confirmed && !in_json_string && in_value,
+        "unclosed argument value rejected at eos"
     );
     kani::cover!(decision == EosDecision::ParseEos, "confirmed eos parses");
     // Isolate borrowed `eos_decision` from `Arc<[serde_json::Value]>` drop unwinding.
@@ -173,4 +180,33 @@ fn select_candidate_picks_earliest_closer_and_tracks_outer_closed() {
         assert!(consumed <= buf_len);
         assert_eq!(outer_closed, end < consumed);
     }
+}
+
+#[kani::proof]
+#[kani::unwind(8)]
+fn miss_search_cursor_preserves_split_closers_and_char_boundaries() {
+    const SAMPLES: [&str; 6] = ["", "a", "abcdef", "aé世界b", "αβγδε", "1234567890"];
+    let idx = usize::from(kani::any::<u8>()) % SAMPLES.len();
+    let buffer = SAMPLES[idx];
+    let search_from: usize = kani::any();
+    let max_close: usize = kani::any();
+    kani::assume(search_from <= buffer.len());
+    kani::assume(buffer.is_char_boundary(search_from));
+    kani::assume(max_close <= 16);
+
+    let next = miss_search_cursor(buffer, search_from, max_close);
+
+    assert!(next >= search_from);
+    assert!(next <= buffer.len());
+    assert!(buffer.is_char_boundary(next));
+    // Any closing tag of length <= max_close starting at pos < next fits inside buffer
+    // (so if a closer was absent in buffer[search_from..], no split closer can start before next).
+    if next > search_from && max_close > 0 {
+        assert!(next - 1 + max_close <= buffer.len());
+    }
+    if buffer.len() >= max_close {
+        assert!(buffer.len() - next <= max_close + 2);
+    }
+    kani::cover!(next > search_from, "cursor advances on miss");
+    kani::cover!(next == search_from, "cursor stays monotonic when suffix is short");
 }

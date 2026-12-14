@@ -13,6 +13,10 @@ use crate::{
 use base64::Engine;
 use serde_json::{Map, Value};
 
+pub(super) mod clamps;
+
+use clamps::{SamplingClamps, SamplingParameter};
+
 pub struct PreparedRequest {
     pub prompt: Prompt,
     pub stream: bool,
@@ -69,6 +73,8 @@ pub(super) struct PreparedInference {
     pub output: Option<crate::output::OutputConfig>,
     pub rendered_prompt: String,
     pub echo: String,
+    pub prefix: Option<crate::frontend::RenderedPrefix>,
+    pub sampling_clamps: SamplingClamps,
 }
 
 pub(super) fn prepare_inference(
@@ -89,13 +95,44 @@ pub(super) fn compile_strict_validators(
     compiler: &crate::grammar::GrammarCompiler,
     request: &super::inference::Request,
 ) -> Result<std::collections::HashMap<String, crate::grammar::TextGrammar>> {
+    compile_strict_validators_with_raw_policy(compiler, request, false)
+}
+
+pub(super) fn compile_strict_validators_requiring_raw(
+    compiler: &crate::grammar::GrammarCompiler,
+    request: &super::inference::Request,
+) -> Result<std::collections::HashMap<String, crate::grammar::TextGrammar>> {
+    compile_strict_validators_with_raw_policy(compiler, request, true)
+}
+
+fn compile_strict_validators_with_raw_policy(
+    compiler: &crate::grammar::GrammarCompiler,
+    request: &super::inference::Request,
+    require_raw: bool,
+) -> Result<std::collections::HashMap<String, crate::grammar::TextGrammar>> {
     use std::collections::{HashMap, hash_map::Entry};
     let mut validators = HashMap::new();
     for tool in request.tools.iter().filter(|tool| tool.strict) {
         match validators.entry(tool.native_name()) {
-            Entry::Occupied(e) => return Err(format!("ambiguous strict tool name {:?}", e.key()).into()),
+            Entry::Occupied(e) => {
+                return Err(format!("ambiguous strict tool name {:?}", e.key()).into());
+            }
             Entry::Vacant(e) => {
-                let validator = crate::grammar::strict::validate_strict_tool_schema(compiler, e.key(), &tool.parameters)?;
+                if require_raw && tool.declared_parameters && tool.raw_parameters.is_none() {
+                    return Err(crate::Error::admission(
+                        crate::AdmissionError::Grammar,
+                        format!(
+                            "strict tool {:?} is missing raw JSON parameters for exact bound validation",
+                            e.key()
+                        ),
+                    ));
+                }
+                let validator = crate::grammar::strict::validate_strict_tool_schema_with_raw(
+                    compiler,
+                    e.key(),
+                    &tool.parameters,
+                    tool.raw_parameters.as_deref(),
+                )?;
                 e.insert(validator);
             }
         }
@@ -106,7 +143,9 @@ pub(super) fn compile_strict_validators(
                 None => validators.contains_key(&tool.name),
                 Some(_) => validators.contains_key(&tool.native_name()),
             };
-            if conflict { return Err(format!("ambiguous strict tool name {:?}", tool.native_name()).into()); }
+            if conflict {
+                return Err(format!("ambiguous strict tool name {:?}", tool.native_name()).into());
+            }
         }
     }
     Ok(validators)
@@ -135,6 +174,33 @@ pub(super) fn prepare_validated_inference(
     index: usize,
     count_only: bool,
     input_store: Option<&flare_selene::input::InputStore>,
+) -> Result<PreparedInference> {
+    prepare_validated_inference_with_prefix(
+        frontend,
+        processor,
+        compiler,
+        config,
+        request,
+        index,
+        count_only,
+        input_store,
+        None,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn prepare_validated_inference_with_prefix(
+    frontend: &Frontend,
+    processor: Option<&ImageProcessor>,
+    compiler: &crate::grammar::GrammarCompiler,
+    config: &ModelConfig,
+    request: &super::inference::Request,
+    index: usize,
+    count_only: bool,
+    input_store: Option<&flare_selene::input::InputStore>,
+    previous_prefix: Option<&crate::frontend::RenderedPrefix>,
+    capture_prefix: bool,
 ) -> Result<PreparedInference> {
     use super::inference::{Constraint, RawPrompt};
     let opts = &request.options;
@@ -173,7 +239,7 @@ pub(super) fn prepare_validated_inference(
     let object = &object;
     let structured = opts.constraint.is_some();
     let (normalized, raw, options) = template_inputs(frontend, request, index)?;
-    let (rendered, echo) = if let Some(raw) = raw {
+    let (rendered, echo, prefix) = if let Some(raw) = raw {
         let (mut token_ids, echo, decoded_text) = match raw {
             RawPrompt::Text(text) => (frontend.encode(text, true)?, text.clone(), None),
             RawPrompt::Tokens(ids) => {
@@ -209,9 +275,14 @@ pub(super) fn prepare_validated_inference(
                 ordinary: Vec::new(),
             },
             echo,
+            None,
         )
+    } else if capture_prefix || previous_prefix.is_some() {
+        let (rendered, next_prefix, _) =
+            frontend.render_chat_with_prefix(&normalized, &options, previous_prefix)?;
+        (rendered, String::new(), next_prefix)
     } else {
-        (frontend.render_chat(&normalized, &options)?, String::new())
+        (frontend.render_chat(&normalized, &options)?, String::new(), None)
     };
     let images = describe_images(&rendered.image_sources, processor, input_store)?;
     let mut output = if raw.is_some() {
@@ -328,7 +399,8 @@ pub(super) fn prepare_validated_inference(
         message_boundaries.sort_unstable();
         message_boundaries.dedup();
     }
-    let mut sampling = sampling_parameters(object, &config.sampling_defaults, &config.sampling_ranges)?;
+    let (mut sampling, clamped) =
+        sampling_parameters_clamped(object, &config.sampling_defaults, &config.sampling_ranges)?;
     sampling.seed = sampling.seed.wrapping_add(index as u64);
     let core_parameters = config
         .contract
@@ -336,7 +408,7 @@ pub(super) fn prepare_validated_inference(
     let stop_sequences = opts.token_stops.clone();
     super::stops::TokenStops::new(stop_sequences.clone(), config.contract.vocabulary)?;
     let stop_strings = opts.stops.clone();
-    super::stops::validate_strings(&stop_strings, !stop_sequences.is_empty(), grammar.is_some())?;
+    super::stops::validate_strings(&stop_strings, !stop_sequences.is_empty())?;
     if grammar.is_some() && !stop_sequences.is_empty() {
         return Err("structured output cannot be combined with custom token stops".into());
     }
@@ -349,7 +421,9 @@ pub(super) fn prepare_validated_inference(
     {
         return Err("structured output cannot continue an existing assistant message".into());
     }
-    let mut max_new_tokens = if count_only || (raw.is_some() && opts.output_limit == Some(0)) {
+    // Token counts, warmups, and zero-limit completions resolve sampling values but never sample.
+    let no_output = count_only || (raw.is_some() && opts.output_limit == Some(0));
+    let mut max_new_tokens = if no_output {
         if tokens.len() > config.limits.max_sequence_tokens {
             return Err(Error::admission(
                 AdmissionError::Context,
@@ -381,9 +455,16 @@ pub(super) fn prepare_validated_inference(
             (budget.tokens() < u64::from(max_new_tokens)).then(|| {
                 let budget = budget.tokens() as u32;
                 let after = max_new_tokens - budget;
+                let mut tokens = vec![close];
+                if grammar.is_none() {
+                    let tail = output.reasoning_close_tail();
+                    if !tail.is_empty() && tokens.len() + tail.len() < after as usize {
+                        tokens.extend(tail);
+                    }
+                }
                 max_new_tokens = budget;
                 ReasoningCut {
-                    close,
+                    close: tokens,
                     after,
                     output: Some(output.clone()),
                 }
@@ -398,6 +479,59 @@ pub(super) fn prepare_validated_inference(
     if ignore_eos && grammar.is_some() {
         return Err("structured output cannot ignore end-of-sequence tokens".into());
     }
+    let grammar_reasoning = grammar
+        .is_some()
+        .then(|| {
+            output
+                .as_ref()
+                .filter(|out| {
+                    out.content.start == crate::output::tagged::OutputStart::Reasoning
+                        || envelope.as_ref().is_some_and(|env| {
+                            env.recipient.is_some()
+                                && matches!(
+                                    out.content.start,
+                                    crate::output::tagged::OutputStart::RecipientHeader
+                                        | crate::output::tagged::OutputStart::RecipientFrame
+                                )
+                        })
+                })
+                .cloned()
+        })
+        .flatten();
+    let tml_guard = if grammar.is_none() && raw.is_none() {
+        output
+            .as_ref()
+            .filter(|out| {
+                out.syntax
+                    .tools
+                    .as_ref()
+                    .is_some_and(|t| t.kind == crate::model::contract::ToolParserKind::TmlJson)
+            })
+            .and_then(|out| {
+                let allow_tools =
+                    !request.tools.is_empty() && request.tool_choice != ToolChoice::None;
+                let allow_thinking = crate::frontend::tml::thinking_enabled(frontend, &options);
+                let eos_ids: &[u32] = if ignore_eos { &[] } else { &config.eos_token_ids };
+                crate::output::tml::TmlFrameGuard::new(
+                    out.content.start,
+                    &out.control_tokens,
+                    eos_ids,
+                    config.contract.vocabulary,
+                    allow_tools,
+                    allow_thinking,
+                )
+            })
+    } else {
+        None
+    };
+    let preserve_message_anchor = output
+        .as_ref()
+        .is_some_and(|o| o.content.start == crate::output::tagged::OutputStart::Reasoning);
+    let sampling_clamps = if no_output {
+        SamplingClamps::default()
+    } else {
+        clamped
+    };
     Ok(PreparedInference {
         prompt: Prompt {
             tokens,
@@ -412,6 +546,8 @@ pub(super) fn prepare_validated_inference(
             stop_sequences,
             stop_strings,
             grammar,
+            grammar_reasoning,
+            tml_guard,
             ignore_eos,
             logprobs: opts.logprobs.is_some(),
             logprob_token_ids: opts
@@ -419,10 +555,13 @@ pub(super) fn prepare_validated_inference(
                 .as_ref()
                 .map_or_else(Vec::new, |options| options.ids.clone()),
             prompt_logprobs: opts.prompt_logprobs.is_some(),
+            preserve_message_anchor,
         },
         output,
         rendered_prompt: rendered.text,
         echo,
+        prefix,
+        sampling_clamps,
     })
 }
 
@@ -491,6 +630,7 @@ pub(super) fn template_inputs<'a>(
             let candidates: &[&str] = match effort {
                 Effort::Minimal => &["minimal", "low"],
                 Effort::Low => &["low"],
+                Effort::Medium => &["medium", "high"],
                 Effort::High => &["high", "medium"],
                 Effort::Max => &["max", "xhigh", "high", "medium"],
             };
@@ -510,9 +650,19 @@ pub(super) fn template_inputs<'a>(
                 _ => true,
             }
         }).map(|tool| {
+            let base = match tool
+                .namespace_description
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
+                Some(prefix) => format!("{prefix}\n{}", tool.description),
+                None => tool.description.clone(),
+            };
             let description = if let Some(grammar) = &tool.grammar {
-                format!("{}\nPut the complete tool input in the input string. It must match this {} grammar exactly:\n{}", tool.description, grammar.syntax, grammar.source)
-            } else { tool.description.clone() };
+                format!("{base}\nPut the complete tool input in the input string. It must match this {} grammar exactly:\n{}", grammar.syntax, grammar.source)
+            } else {
+                base
+            };
             let mut function = serde_json::json!({"name":tool.native_name(), "description":description, "parameters":tool.parameters});
             // TMLv0 distinguishes absent parameters from an empty object schema.
             if !tool.declared_parameters && frontend.prompt_encoder() == crate::frontend::PromptEncoder::TmlV0 {
@@ -534,13 +684,17 @@ pub(super) fn thinking_budget_close(
     config: &ModelConfig,
     start: crate::output::tagged::OutputStart,
 ) -> Result<Option<u32>> {
+    use crate::model::contract::ReasoningParserKind;
     use crate::output::tagged::OutputStart;
-    if !matches!(start, OutputStart::Reasoning | OutputStart::Content) {
-        return Ok(None);
-    }
     let Some(syntax) = &config.contract.frontend.reasoning else {
         return Ok(None);
     };
+    let supported_start = matches!(start, OutputStart::Reasoning | OutputStart::Content)
+        || (matches!(start, OutputStart::RecipientFrame | OutputStart::RecipientHeader)
+            && syntax.kind == ReasoningParserKind::ContentHeaders);
+    if !supported_start {
+        return Ok(None);
+    }
     let close = frontend.encode(&syntax.close, false)?;
     Ok(match close.as_slice() {
         [close] => Some(*close),
@@ -563,7 +717,23 @@ fn output_limit(
         Some(value) => value
             .as_u64()
             .ok_or("output limit must be a nonnegative integer")?,
-        None => (configured as usize).min(remaining) as u64,
+        None => {
+            if remaining == 0 {
+                return Err(Error::admission(
+                    AdmissionError::Context,
+                    if prompt > context {
+                        format!(
+                            "prompt of {prompt} tokens exceeds this server's context of {context} tokens"
+                        )
+                    } else {
+                        format!(
+                            "prompt of {prompt} tokens fills this server's context of {context} tokens, leaving no room for output tokens"
+                        )
+                    },
+                ));
+            }
+            (configured as usize).min(remaining) as u64
+        }
     };
     let max_new_tokens = u32::try_from(limit).map_err(|error| {
         Error::Admission(AdmissionError::Invalid(Failure::caused_by(
@@ -594,42 +764,72 @@ fn requests_continuation(value: Option<&Value>) -> bool {
     })
 }
 
+/// `sampling_parameters_clamped` without clamp reporting, for callers that only need the
+/// effective values.
+#[cfg(test)]
 pub(super) fn sampling_parameters(
     object: &Map<String, Value>,
     defaults: &SamplingParameters,
     ranges: &SamplingRanges,
 ) -> Result<SamplingParameters> {
+    Ok(sampling_parameters_clamped(object, defaults, ranges)?.0)
+}
+
+/// Resolves a request's effective sampling parameters and reports which explicit finite
+/// values lay outside the core's declared bound.
+fn sampling_parameters_clamped(
+    object: &Map<String, Value>,
+    defaults: &SamplingParameters,
+    ranges: &SamplingRanges,
+) -> Result<(SamplingParameters, SamplingClamps)> {
     ranges.validate(defaults)?;
     let top_k = ranges
         .top_k
         .unwrap_or_else(|| SamplingRange::fixed(defaults.top_k));
+    let mut clamps = SamplingClamps::default();
     let sampling = SamplingParameters {
         seed: integer(object, "seed", defaults.seed)?,
         temperature: sampling_number(
             object,
-            "temperature",
+            SamplingParameter::Temperature,
             defaults.temperature,
             ranges.temperature,
+            &mut clamps,
         )?,
-        top_p: sampling_number(object, "top_p", defaults.top_p, ranges.top_p)?,
-        min_p: sampling_number(object, "min_p", defaults.min_p, ranges.min_p)?,
+        top_p: sampling_number(
+            object,
+            SamplingParameter::TopP,
+            defaults.top_p,
+            ranges.top_p,
+            &mut clamps,
+        )?,
+        min_p: sampling_number(
+            object,
+            SamplingParameter::MinP,
+            defaults.min_p,
+            ranges.min_p,
+            &mut clamps,
+        )?,
         repetition_penalty: sampling_number(
             object,
-            "repetition_penalty",
+            SamplingParameter::RepetitionPenalty,
             defaults.repetition_penalty,
             ranges.repetition_penalty,
+            &mut clamps,
         )?,
         presence_penalty: sampling_number(
             object,
-            "presence_penalty",
+            SamplingParameter::PresencePenalty,
             defaults.presence_penalty,
             ranges.presence_penalty,
+            &mut clamps,
         )?,
         frequency_penalty: sampling_number(
             object,
-            "frequency_penalty",
+            SamplingParameter::FrequencyPenalty,
             defaults.frequency_penalty,
             ranges.frequency_penalty,
+            &mut clamps,
         )?,
         top_k: object
             .get("top_k")
@@ -639,35 +839,50 @@ pub(super) fn sampling_parameters(
                     .as_i64()
                     .map(i128::from)
                     .or_else(|| value.as_u64().map(i128::from))
-                    .map(|v| v.clamp(i128::from(top_k.min), i128::from(top_k.max)) as i32)
+                    .map(|v| {
+                        if !(i128::from(top_k.min)..=i128::from(top_k.max)).contains(&v) {
+                            clamps.insert(SamplingParameter::TopK);
+                        }
+                        v.clamp(i128::from(top_k.min), i128::from(top_k.max)) as i32
+                    })
                     .ok_or("top_k must be an integer")
             })
             .transpose()?
             .unwrap_or(defaults.top_k),
     };
     sampling.validate()?;
-    Ok(sampling)
+    Ok((sampling, clamps))
 }
 
 fn sampling_number(
     object: &Map<String, Value>,
-    name: &str,
+    parameter: SamplingParameter,
     default: f32,
     range: Option<SamplingRange<f32>>,
+    clamps: &mut SamplingClamps,
 ) -> Result<f32> {
     let range = range.unwrap_or_else(|| SamplingRange::fixed(default));
+    let (min, max) = (f64::from(range.min), f64::from(range.max));
     object
-        .get(name)
+        .get(parameter.name())
         .filter(|value| !value.is_null())
         .map(|value| {
             value
                 .as_f64()
                 .filter(|v| v.is_finite())
-                .map(|v| v.clamp(f64::from(range.min), f64::from(range.max)) as f32)
+                .map(|v| {
+                    let effective = v.clamp(min, max) as f32;
+                    // JSON decimals can differ from their FP32 bound on widening.
+                    // Count policy changes, not ordinary FP32 representation loss.
+                    if effective != v as f32 {
+                        clamps.insert(parameter);
+                    }
+                    effective
+                })
                 .ok_or_else(|| {
                     Error::admission(
                         AdmissionError::Invalid,
-                        format!("{name} must be a finite number"),
+                        format!("{} must be a finite number", parameter.name()),
                     )
                 })
         })
@@ -724,8 +939,10 @@ mod tests {
         let tool = |name: &str, parameters: Value| Tool {
             name: name.into(),
             namespace: None,
+            namespace_description: None,
             description: String::new(),
             parameters,
+            raw_parameters: None,
             declared_parameters: true,
             strict: true,
             custom: false,
@@ -784,7 +1001,8 @@ mod tests {
         let geometry = initial.geometry(1075, 1521).unwrap();
         let vision = crate::model::VisionCapabilities { feature_slots: 1, max_images: 1,
             features_per_request: geometry.tokens, patches_per_feature: 9,
-            patch_capacities: vec![geometry.patches] };
+            patch_capacities: vec![geometry.patches],
+            patch_features: 0, };
         let context = 2 * geometry.tokens + 64;
         let limits = crate::server::config::image_limits(&vision, context).unwrap();
         let processor = ImageProcessor::load(ImageSettings::Deepseek4 {}, limits).unwrap();
@@ -991,8 +1209,40 @@ mod tests {
         ] {
             assert!(limit(body, 262144, 144).is_err());
         }
-        assert!(limit(serde_json::json!({}), 262144, 262144).is_err());
-        assert!(limit(serde_json::json!({}), 262144, 262145).is_err());
+        for (body, prompt) in [
+            (serde_json::json!({"max_tokens":0}), 144),
+            (serde_json::json!({"max_completion_tokens":0}), 262144),
+        ] {
+            let error = limit(body, 262144, prompt).unwrap_err();
+            assert!(!matches!(error, Error::Admission(AdmissionError::Context(_))), "{error:?}");
+            assert!(
+                error.to_string().contains("output limit must be between 1 and 2147483647 tokens"),
+                "{error}"
+            );
+        }
+        for body in [
+            serde_json::json!({}),
+            serde_json::json!({"max_tokens":null}),
+            serde_json::json!({"max_completion_tokens":null}),
+        ] {
+            let filled = limit(body.clone(), 262144, 262144).unwrap_err();
+            assert!(matches!(filled, Error::Admission(AdmissionError::Context(_))), "{filled:?}");
+            assert!(
+                filled.to_string().contains("fills this server's context of 262144 tokens, leaving no room for output tokens"),
+                "{filled}"
+            );
+            let exceeded = limit(body, 262144, 262145).unwrap_err();
+            assert!(matches!(exceeded, Error::Admission(AdmissionError::Context(_))), "{exceeded:?}");
+            assert!(
+                exceeded.to_string().contains("prompt of 262145 tokens exceeds this server's context of 262144 tokens"),
+                "{exceeded}"
+            );
+        }
+        let explicit_overflow = limit(serde_json::json!({"max_tokens":1}), 262144, 262144).unwrap_err();
+        assert!(
+            matches!(explicit_overflow, Error::Admission(AdmissionError::Context(_))),
+            "{explicit_overflow:?}"
+        );
     }
     #[test]
     fn absent_sampling_ranges_fix_distribution_parameters_and_preserve_seed() {
@@ -1197,3 +1447,7 @@ mod recipient_tests;
 #[cfg(test)]
 #[path = "request/tml_tests.rs"]
 mod tml_tests;
+
+#[cfg(test)]
+#[path = "request/clamp_tests.rs"]
+mod clamp_tests;

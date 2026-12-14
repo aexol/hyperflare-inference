@@ -73,7 +73,7 @@ try {
     if ($SingleFile) {
         & (Join-Path $PSScriptRoot 'package-single-file.ps1') -Platform $Platform
     } else {
-        Write-Host 'Distribute this complete directory, or run package-single-file.ps1 to create Flare.exe from it.'
+        Write-Host 'Distribute this complete directory, or run package-single-file.ps1 to create flare-app.exe from it.'
     }
 } finally {
     $env:CARGO_TARGET_DIR = $sharedCargoTarget

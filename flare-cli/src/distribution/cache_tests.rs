@@ -65,7 +65,32 @@ pub(super) fn fixture(parent: &Path, export: &str) -> (Vec<PathBuf>, Vec<FileSpe
     fixture_tps(parent, export, &[2, 4])
 }
 
-fn fixture_tps(
+pub(crate) fn fixture_authorized(
+    parent: &Path,
+    export: &str,
+    tp: u32,
+) -> (PathBuf, AuthorizedCore, Publisher) {
+    let (files, _, plan) = fixture_tps(parent, export, &[tp]);
+    let core_dir = files
+        .iter()
+        .find(|path| path.ends_with("model.safetensors"))
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let authorized = runtime_core::VerifiedCore::open_tensor_parallel(
+        &core_dir,
+        std::slice::from_ref(&plan.publisher),
+        tp,
+        Some(1),
+    )
+    .unwrap()
+    .authorize(&plan.publisher.namespace, true)
+    .unwrap();
+    (core_dir, authorized, plan.publisher)
+}
+
+pub(super) fn fixture_tps(
     parent: &Path,
     export: &str,
     tensor_parallel: &[u32],
@@ -193,7 +218,8 @@ fn fixture_tps_signed(
                                 0,
                                 weights.len() as u64,
                             )
-                            .unwrap(),
+                            .unwrap()
+                            .into(),
                             id,
                             tensor: None,
                         }];
@@ -206,7 +232,8 @@ fn fixture_tps_signed(
                                     0,
                                     shared_weights.len() as u64,
                                 )
-                                .unwrap(),
+                                .unwrap()
+                                .into(),
                                 id: shared_id,
                                 tensor: None,
                             });
@@ -302,11 +329,13 @@ fn fixture_tps_signed(
         model: "owner/multi".into(),
         platform: "gb202".into(),
         tensor_parallel: 2,
+        deployment_id: String::new(),
         expected_envelope,
         publisher,
         topology: Topology::plan(&vec![b"a 127.0.0.1/8 -\n".to_vec(); 2], &[1, 2], false).unwrap(),
         streams: 1,
         stage_only: true,
+        prestaged: false,
     };
     (files, specs, plan)
 }
@@ -326,11 +355,13 @@ fn plan_like(plan: &Plan, export: &str) -> Plan {
         model: plan.model.clone(),
         platform: plan.platform.clone(),
         tensor_parallel: plan.tensor_parallel,
+        deployment_id: plan.deployment_id.clone(),
         expected_envelope: plan.expected_envelope,
         publisher: plan.publisher.clone(),
         topology: plan.topology.clone(),
         streams: plan.streams,
         stage_only: plan.stage_only,
+        prestaged: plan.prestaged,
     }
 }
 
@@ -716,31 +747,11 @@ fn selected_tp2_rank1_closure_excludes_other_deployments_and_ranks() {
         .find(|rank| rank.rank == 1)
         .unwrap();
     let mut expected_ids = std::collections::BTreeSet::new();
-    for initializer in &rank.initializers {
-        if let Some(slice) = initializer
-            .source
-            .as_ref()
-            .and_then(|use_| use_.slice.as_ref())
-        {
+    rank.visit_payload_uses(|use_| {
+        if let Some(slice) = use_.slice() {
             expected_ids.insert(slice.payload_id.clone());
         }
-    }
-    for resource in &rank.resources {
-        if let Some(stored) = resource.stored.as_ref() {
-            expected_ids.insert(stored.payload_id.clone());
-        }
-    }
-    for module in &rank.modules {
-        for global in &module.globals {
-            if let Some(slice) = global
-                .contents
-                .as_ref()
-                .and_then(|use_| use_.slice.as_ref())
-            {
-                expected_ids.insert(slice.payload_id.clone());
-            }
-        }
-    }
+    });
     for asset in &core_verified.core().assets {
         if let Some(slice) = asset.payload.as_ref().and_then(|use_| use_.slice.as_ref()) {
             expected_ids.insert(slice.payload_id.clone());
@@ -912,11 +923,13 @@ fn signed_legacy_cluster_custom_primary_distributes_a_sparse_rank_and_warms() {
         model: "owner/cluster-legacy".into(),
         platform: "gb202".into(),
         tensor_parallel: 2,
+        deployment_id: String::new(),
         expected_envelope: authorized.envelope_digest(),
         publisher,
         topology: Topology::plan(&vec![b"a 127.0.0.1/8 -\n".to_vec(); 2], &[1, 2], false).unwrap(),
         streams: 1,
         stage_only: true,
+        prestaged: false,
     };
 
     let receive = |files: Vec<Vec<Arc<File>>>, specs: Vec<Vec<FileSpec>>| {
@@ -1209,7 +1222,12 @@ fn cold_receive_records_a_verified_marker_that_tracks_every_file() {
     assert_eq!(marker.export, plan.export);
     assert_eq!(marker.envelope, hex_bytes(&plan.expected_envelope));
     assert_eq!(marker.files.len(), plan.files.len());
-    assert!(verified_marker_matches(entry.directory(), &plan, plan.rank));
+    assert!(verified_marker_matches(
+        entry.directory(),
+        &plan,
+        plan.rank,
+        None
+    ));
 
     // Rewriting any recorded file invalidates the marker, even at the same size.
     let companion = entry.directory().join("weights/tp2/rank1.safetensors");
@@ -1221,13 +1239,19 @@ fn cold_receive_records_a_verified_marker_that_tracks_every_file() {
     assert!(!verified_marker_matches(
         entry.directory(),
         &plan,
-        plan.rank
+        plan.rank,
+        None
     ));
 
     // A warm launch rehashes the entry once and records a fresh marker.
     let warm = run(&files, &specs, plan_like(&plan, &plan.export), &model_root).unwrap();
     assert_eq!(warm.id(), entry.id());
-    assert!(verified_marker_matches(warm.directory(), &plan, plan.rank));
+    assert!(verified_marker_matches(
+        warm.directory(),
+        &plan,
+        plan.rank,
+        None
+    ));
 }
 
 #[test]
@@ -1381,4 +1405,53 @@ fn export_signed_payload_distribution_fixture() {
         serde_json::to_vec(&[plan.publisher]).unwrap(),
     )
     .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn receive_rank_deduplicates_received_payloads_into_blobs() {
+    use std::os::unix::fs::MetadataExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let model_root = temp.path().join("flare");
+    let a = temp.path().join("a");
+    let b = temp.path().join("b");
+    let (files_a, specs_a, plan_a) = fixture(&a, "export-dedup-a");
+    let (files_b, specs_b, plan_b) = fixture(&b, "export-dedup-b");
+
+    let plan_a_check = plan_like(&plan_a, &plan_a.export);
+    let entry_a = run(&files_a, &specs_a, plan_a, &model_root).unwrap();
+    assert!(verified_marker_matches(
+        entry_a.directory(),
+        &plan_a_check,
+        plan_a_check.rank,
+        None
+    ));
+    let entry_b = run(&files_b, &specs_b, plan_b, &model_root).unwrap();
+
+    let weight_a = entry_a.directory().join("weights/tp2/rank1.safetensors");
+    let weight_b = entry_b.directory().join("weights/tp2/rank1.safetensors");
+    let meta_a = fs::metadata(&weight_a).unwrap();
+    let meta_b = fs::metadata(&weight_b).unwrap();
+    assert!(
+        meta_a.nlink() >= 3,
+        "first received rank weight must be hardlinked into blobs/ and shared with second entry, got nlink={}",
+        meta_a.nlink()
+    );
+    assert_eq!(
+        (meta_a.dev(), meta_a.ino()),
+        (meta_b.dev(), meta_b.ino()),
+        "two received rank entries with identical weights must share the blobs/ inode"
+    );
+    // Full ctime enforcement stays intact: after a sibling link bumps ctime, a warm relaunch
+    // re-verifies entry_a in place, refreshes its marker, and reuses the entry cleanly.
+    let warm_a = run(&files_a, &specs_a, plan_like(&plan_a_check, &plan_a_check.export), &model_root)
+        .unwrap();
+    assert_eq!(warm_a.id(), entry_a.id());
+    assert!(verified_marker_matches(
+        warm_a.directory(),
+        &plan_a_check,
+        plan_a_check.rank,
+        None
+    ));
 }

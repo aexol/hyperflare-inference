@@ -297,7 +297,7 @@ pub struct CoreFile {
     pub ranges: Vec<(u64, u64)>,
 }
 
-fn merge_ranges(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+pub(super) fn merge_ranges(mut ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
     ranges.retain(|&(_, nbytes)| nbytes > 0);
     ranges.sort_unstable();
     let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
@@ -530,6 +530,7 @@ impl Archive {
             .map_or(header.payload_length, |l| l.files[""].iter().map(|p| p.0).sum());
         Ok((file, header.data_start, logical_payload, bytes, layout))
     }
+
     pub fn open(
         path: &Path,
         publishers: &[Publisher],
@@ -885,6 +886,21 @@ impl Archive {
                 }
             }
         }
+        for strided in &core.strided_initializers {
+            let payload = self.span(core, &strided.resource)?;
+            let total = (strided.record_stride as u64)
+                .checked_mul(strided.record_count as u64)
+                .ok_or_else(|| invalid("strided initializer source size overflow"))?;
+            if strided
+                .offset
+                .checked_add(total)
+                .is_none_or(|end| end > payload.nbytes)
+            {
+                return Err(invalid(
+                    "strided initializer source exceeds its payload resource",
+                ));
+            }
+        }
         for module in &core.modules {
             if self.span(core, &module.file)?.nbytes < 4 {
                 return Err(invalid("empty module image"));
@@ -1138,4 +1154,10 @@ impl super::payload::Files for Archive {
     ) -> Result<Box<dyn std::io::Read + 'a>> {
         Ok(Box::new(self.reader(core, key)?))
     }
+}
+
+/// SHA-256 digest of a legacy Flare archive's signed envelope read directly from `path` in O(1).
+pub(crate) fn legacy_envelope_digest(path: &Path) -> Result<[u8; 32]> {
+    let (_file, _start, _len, envelope, _layout) = Archive::envelope(path)?;
+    Ok(crate::core::protection::sha256(&envelope))
 }

@@ -39,6 +39,9 @@ pub struct Node<L> {
     pub row: bool,
     /// True once every byte of the record is readable from this store.
     pub ready: bool,
+    /// Estimated GPU prefill time saved by restoring this node from zero resident
+    /// tokens, in nanoseconds (`0` means unpriced / spill profitability gate disabled).
+    pub prefill_saved_ns: u64,
     pub location: L,
     children: Vec<PrefixKey>,
     ready_children: u32,
@@ -50,6 +53,10 @@ pub struct Node<L> {
 impl<L> Node<L> {
     pub fn children(&self) -> u32 {
         self.children.len() as u32
+    }
+
+    pub(crate) fn child_keys(&self) -> &[PrefixKey] {
+        &self.children
     }
 
     pub(crate) fn ready_children(&self) -> u32 {
@@ -65,6 +72,9 @@ impl<L> Node<L> {
     /// Access order: larger is more recent.
     pub fn accessed(&self) -> u64 {
         self.accessed
+    }
+    pub fn prefill_saved_ns(&self) -> u64 {
+        self.prefill_saved_ns
     }
 }
 
@@ -203,6 +213,40 @@ impl<L> Index<L> {
     }
 
     /// Drop a node's row, keeping its pages; reports the change.
+    /// Detach an existing node from its current parent and make it a root with `tail_pages`.
+    pub fn reparent_to_root(&mut self, key: &PrefixKey, tail_pages: usize) {
+        let (old_parent, was_ready) = self
+            .nodes
+            .get(key)
+            .map(|node| (node.parent, node.ready))
+            .unwrap_or((None, false));
+        if let Some(parent_key) = old_parent
+            && let Some(parent) = self.nodes.get_mut(&parent_key)
+        {
+            parent.children.retain(|child| child != key);
+            if was_ready {
+                parent.ready_children = parent.ready_children.saturating_sub(1);
+            }
+        }
+        let mut stack = Vec::new();
+        if let Some(node) = self.nodes.get_mut(key) {
+            node.parent = None;
+            node.tail_pages = tail_pages;
+            node.chain_depth = 1;
+            for &child in &node.children {
+                stack.push((child, 2usize));
+            }
+        }
+        while let Some((child_key, depth)) = stack.pop() {
+            if let Some(child) = self.nodes.get_mut(&child_key) {
+                child.chain_depth = depth;
+                for &grandchild in &child.children {
+                    stack.push((grandchild, depth + 1));
+                }
+            }
+        }
+    }
+
     pub fn drop_row(&mut self, key: &PrefixKey) {
         if let Some(node) = self.nodes.get_mut(key)
             && node.row
@@ -260,6 +304,16 @@ impl<L> Index<L> {
 
     pub fn node_mut(&mut self, key: &PrefixKey) -> Option<&mut Node<L>> {
         self.nodes.get_mut(key)
+    }
+
+    pub fn prefill_saved_ns(&self, key: &PrefixKey) -> u64 {
+        self.nodes.get(key).map_or(0, |node| node.prefill_saved_ns)
+    }
+
+    pub fn set_prefill_saved_ns(&mut self, key: &PrefixKey, prefill_saved_ns: u64) {
+        if let Some(node) = self.nodes.get_mut(key) {
+            node.prefill_saved_ns = prefill_saved_ns;
+        }
     }
 
     /// Keep the offered ancestors between the record and its chosen parent.
@@ -411,6 +465,7 @@ impl<L> Index<L> {
                 tail_pages,
                 row,
                 ready,
+                prefill_saved_ns: 0,
                 location,
                 children: Vec::new(),
                 ready_children: 0,
@@ -463,6 +518,62 @@ impl<L> Index<L> {
         Ok(node)
     }
 
+    /// Remove a closed batch of unpinned nodes (leaves or whole subtrees) in one pass,
+    /// pruning each affected parent's child list and bucket list once rather than per node.
+    pub fn remove_nodes(&mut self, keys: &[PrefixKey]) -> Result<Vec<Node<L>>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut removed = HashSet::with_capacity(keys.len());
+        let mut unique = Vec::with_capacity(keys.len());
+        for &key in keys {
+            if removed.insert(key) {
+                unique.push(key);
+            }
+        }
+        for &key in &unique {
+            let node = self
+                .nodes
+                .get(&key)
+                .ok_or_else(|| invalid("cannot remove an unindexed host record"))?;
+            if node.pinned() || !node.children.iter().all(|child| removed.contains(child)) {
+                return Err(invalid(
+                    "cannot remove a pinned host record or one with surviving children",
+                ));
+            }
+        }
+        let mut affected_parents: HashMap<PrefixKey, u32> = HashMap::new();
+        let mut affected_buckets: HashSet<[u8; 16]> = HashSet::new();
+        let mut out = Vec::with_capacity(unique.len());
+        for key in unique {
+            let node = self.nodes.remove(&key).unwrap();
+            self.order.remove(&(node.accessed, key));
+            affected_buckets.insert(node.bucket);
+            if let Some(parent) = node.parent
+                && !removed.contains(&parent)
+            {
+                *affected_parents.entry(parent).or_insert(0) += u32::from(node.ready);
+            }
+            self.notify(NodeEvent::Gone, &node);
+            out.push(node);
+        }
+        for bucket in affected_buckets {
+            if let Some(bucket_keys) = self.buckets.get_mut(&bucket) {
+                bucket_keys.retain(|k| !removed.contains(k));
+                if bucket_keys.is_empty() {
+                    self.buckets.remove(&bucket);
+                }
+            }
+        }
+        for (parent_key, ready_removed) in affected_parents {
+            if let Some(parent) = self.nodes.get_mut(&parent_key) {
+                parent.children.retain(|child| !removed.contains(child));
+                parent.ready_children -= ready_removed;
+            }
+        }
+        Ok(out)
+    }
+
     /// Move only this key to the newest LRU position.
     pub fn access(&mut self, key: &PrefixKey) {
         let tick = self.tick();
@@ -501,11 +612,11 @@ impl<L> Index<L> {
         self.swept = Some(Instant::now());
         let now = SystemTime::now();
         self.ordered()
-            .take_while(|node| {
-                node.children() > 0
-                    || now.duration_since(node.last_used).unwrap_or_default() >= self.max_age
+            .filter(|node| {
+                node.children() == 0
+                    && now.duration_since(node.last_used).unwrap_or_default() >= self.max_age
+                    && eligible(node)
             })
-            .filter(|node| node.children() == 0 && eligible(node))
             .take(64)
             .map(|node| node.key)
             .collect()
@@ -1388,5 +1499,121 @@ mod tests {
             tree.nodes()
                 .all(|node| node.last_used == SystemTime::UNIX_EPOCH)
         );
+    }
+
+    #[test]
+    fn expired_sweep_skips_leaf_refreshed_without_new_tick() {
+        let mut tree = Index::new(64);
+        tree.max_age = Duration::from_secs(7200);
+        let h = history(192);
+        insert(&mut tree, &h, 64, None);
+        let front = h.key_at(64).unwrap();
+        let back = test_key(256);
+        tree.insert(back, None, [0; 16], 4, true, true, ()).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(10800);
+        tree.node_mut(&front).unwrap().last_used = old;
+        tree.node_mut(&back).unwrap().last_used = old;
+        let front_tick = tree[&front].accessed();
+        tree.touch_ancestors(&front);
+        assert_eq!(tree[&front].accessed(), front_tick);
+        assert!(tree[&front].accessed() < tree[&back].accessed());
+        tree.swept = None;
+        let swept = tree.expired(|node| !node.pinned());
+        assert_eq!(swept, [back]);
+    }
+
+    #[test]
+    fn reparent_to_root_detaches_old_parent_and_updates_tail_pages() {
+        let mut tree = Index::new(64);
+        let h = history(192);
+        insert(&mut tree, &h, 64, None);
+        insert(&mut tree, &h, 128, Some(64));
+        let p = h.key_at(64).unwrap();
+        let c = h.key_at(128).unwrap();
+        assert_eq!(tree.node(&p).unwrap().children(), 1);
+        tree.reparent_to_root(&c, 2);
+        assert_eq!(tree.node(&p).unwrap().children(), 0);
+        assert_eq!(tree.node(&c).unwrap().parent, None);
+        assert_eq!(tree.node(&c).unwrap().tail_pages, 2);
+        assert_eq!(tree.node(&c).unwrap().chain_depth, 1);
+    }
+
+    #[test]
+    fn remove_nodes_prunes_closed_batch_and_rejects_invalid_batch_atomically() {
+        let mut tree = Index::new(64);
+        let h = history(192);
+        insert(&mut tree, &h, 64, None);
+        let parent = h.key_at(64).unwrap();
+        let mut siblings = Vec::new();
+        for i in 0..8u8 {
+            let key = PrefixKey {
+                consumed_tokens: 128,
+                digest: [i + 1; 16],
+            };
+            tree.insert(key, Some(parent), [7; 16], 1, true, false, ())
+                .unwrap();
+            siblings.push(key);
+        }
+        let grandchild = PrefixKey {
+            consumed_tokens: 192,
+            digest: [99; 16],
+        };
+        tree.insert(grandchild, Some(siblings[0]), [7; 16], 1, true, false, ())
+            .unwrap();
+
+        // Omitting a surviving child rejects without mutating the tree.
+        assert!(tree.remove_nodes(&siblings).is_err());
+        assert_eq!(tree.node(&parent).unwrap().children(), 8);
+        assert!(tree.contains(&grandchild));
+
+        // Pinning one node in the batch rejects without mutating the tree.
+        tree.pin(&siblings[2]).unwrap();
+        let mut full_batch = vec![grandchild];
+        full_batch.extend_from_slice(&siblings);
+        assert!(tree.remove_nodes(&full_batch).is_err());
+        assert_eq!(tree.node(&parent).unwrap().children(), 8);
+        tree.unpin(&siblings[2]).unwrap();
+
+        // Removing the closed subtree succeeds in one pass and updates parent & bucket state.
+        let removed = tree.remove_nodes(&full_batch).unwrap();
+        assert_eq!(removed.len(), full_batch.len());
+        assert_eq!(tree.node(&parent).unwrap().children(), 0);
+        assert_eq!(tree.node(&parent).unwrap().ready_children(), 0);
+        assert!(!tree.buckets.contains_key(&[7; 16]));
+        assert_eq!(tree.len(), 1);
+    }
+
+    #[test]
+    fn remove_nodes_prunes_flat_shared_bucket_in_one_pass() {
+        let mut flat = Index::new(64);
+        let bucket = [42u8; 16];
+        let keys: Vec<PrefixKey> = (1..=12u8)
+            .map(|i| PrefixKey {
+                consumed_tokens: 128,
+                digest: [i; 16],
+            })
+            .collect();
+        for &key in &keys {
+            flat.insert(key, None, bucket, 2, true, true, ()).unwrap();
+        }
+        assert_eq!(flat.buckets[&bucket].len(), 12);
+
+        // Batch-remove 8 of the 12 siblings in one pass; surviving 4 stay intact in the bucket.
+        let removed = flat.remove_nodes(&keys[..8]).unwrap();
+        assert_eq!(removed.len(), 8);
+        assert_eq!(flat.len(), 4);
+        assert_eq!(flat.buckets[&bucket].as_slice(), &keys[8..]);
+        for &key in &keys[..8] {
+            assert!(!flat.contains(&key));
+        }
+        for &key in &keys[8..] {
+            assert!(flat.contains(&key));
+        }
+
+        // Batch-remove the remaining 4 siblings and verify the empty bucket is dropped.
+        let rest = flat.remove_nodes(&keys[8..]).unwrap();
+        assert_eq!(rest.len(), 4);
+        assert!(flat.is_empty());
+        assert!(!flat.buckets.contains_key(&bucket));
     }
 }

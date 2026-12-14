@@ -28,6 +28,14 @@ pub struct OutputConfig {
     pub tools: Vec<Value>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Candidate {
+    Complete(Vec<(String, String)>),
+    InJsonString,
+    /// Apparent closing tag appeared inside an open non-JSON argument value.
+    IncompleteValue,
+}
+
 pub trait ToolDialect {
     const NAME: &'static str;
     const TRIM_NEWLINES: bool;
@@ -35,10 +43,23 @@ pub trait ToolDialect {
     const CLOSE: &'static str;
     const FUNCTION: Option<(&'static str, &'static str)> = None;
     const TOOL_ENDS_REASONING: bool = false;
+    /// True when the entire tool body is a single JSON value, so `TaggedTools` tracks
+    /// JSON string boundaries incrementally in O(n) rather than rescanning from byte 0.
+    const JSON_BODY: bool = false;
     fn parse(body: &str, tools: &[Value]) -> Result<Vec<(String, String)>>;
-    /// `None` means the apparent closing tag is text inside a JSON string.
-    fn parse_candidate(body: &str, tools: &[Value]) -> Result<Option<Vec<(String, String)>>> {
-        Self::parse(body, tools).map(Some)
+    /// Evaluates whether `body` before a candidate closing tag completes a call,
+    /// sits inside an open JSON string (`Candidate::InJsonString`), or sits inside
+    /// an open non-JSON argument value (`Candidate::IncompleteValue`).
+    fn parse_candidate(body: &str, tools: &[Value]) -> Result<Candidate> {
+        Self::parse(body, tools).map(Candidate::Complete)
+    }
+    /// Advances linearly across an open non-JSON argument value after
+    /// `Candidate::IncompleteValue`. Returns `Ok(advance)` when a value-ending
+    /// boundary appears at `tail[..advance]` (resuming closer scanning at
+    /// `tail[advance..]`), or `Err(safe_advance)` to advance `search_from` past
+    /// bytes that cannot start a value-ending boundary and wait for more input.
+    fn scan_value_end(_tail: &str) -> std::result::Result<usize, usize> {
+        Ok(0)
     }
     /// Parse an unclosed call body at natural end-of-sequence (`Termination::Eos`).
     /// Accepts only structurally complete, self-delimited, non-strict calls.
@@ -55,6 +76,7 @@ pub struct ThinkReasoning<D: ToolDialect> {
     buffer: String,
     open: String,
     close: String,
+    tool_open: String,
     trim_newlines: usize,
     tools: bool,
     trim_wrap: bool,
@@ -138,8 +160,8 @@ impl<D: ToolDialect> ReasoningParser for ThinkReasoning<D> {
             .find_delimiter(&self.buffer, start, true)
             .map(|at| (at, self.close.len()));
         let mut undecided = None;
-        if self.tools && self.tool_ends_reasoning {
-            for (at, _) in self.buffer.match_indices(D::OPEN) {
+        if self.tools && self.tool_ends_reasoning && !self.tool_open.is_empty() {
+            for (at, _) in self.buffer.match_indices(self.tool_open.as_str()) {
                 if boundary.is_some_and(|(end, _)| end < at) {
                     break;
                 }
@@ -179,8 +201,8 @@ impl<D: ToolDialect> ReasoningParser for ThinkReasoning<D> {
                 if !self.open_token {
                     hold = hold.max(partial_marker(&self.buffer, &[&self.open]));
                 }
-                if self.tools {
-                    hold = hold.max(partial_marker(&self.buffer, &[D::OPEN]));
+                if self.tools && !self.tool_open.is_empty() {
+                    hold = hold.max(partial_marker(&self.buffer, &[self.tool_open.as_str()]));
                 }
             }
             if let Some(at) = undecided {
@@ -213,8 +235,10 @@ impl<D: ToolDialect> ReasoningParser for ThinkReasoning<D> {
 pub struct TaggedTools<D: ToolDialect> {
     dialect: std::marker::PhantomData<D>,
     buffer: String,
+    close: String,
     search_from: usize,
     in_json_string: bool,
+    in_value: bool,
     escaped: bool,
     confirmed: bool,
     outer_closed: bool,
@@ -226,6 +250,26 @@ enum EosDecision {
     Omit,
     Reject,
     ParseEos,
+}
+
+fn advance_json_string(bytes: &[u8], in_string: &mut bool, escaped: &mut bool) {
+    for &b in bytes {
+        if *escaped {
+            *escaped = false;
+        } else if *in_string && b == b'\\' {
+            *escaped = true;
+        } else if b == b'"' {
+            *in_string = !*in_string;
+        }
+    }
+}
+
+fn miss_search_cursor(buffer: &str, search_from: usize, max_close: usize) -> usize {
+    let idx = crate::floor_char_boundary(
+        buffer,
+        buffer.len().saturating_sub(max_close.saturating_sub(1)),
+    );
+    search_from.max(idx)
 }
 
 fn select_candidate(
@@ -250,10 +294,11 @@ impl<D: ToolDialect> TaggedTools<D> {
             Termination::Cancelled
                 | Termination::ExecutionError
                 | Termination::UserStop
+                | Termination::ProtocolStop
                 | Termination::OutputLimit
         ) {
             EosDecision::Omit
-        } else if !self.confirmed || self.in_json_string {
+        } else if !self.confirmed || self.in_json_string || self.in_value {
             EosDecision::Reject
         } else {
             EosDecision::ParseEos
@@ -311,25 +356,80 @@ impl<D: ToolDialect> ToolCallParser for TaggedTools<D> {
                     return Ok(Progress::default());
                 }
             }
+            if self.in_value {
+                match D::scan_value_end(&self.buffer[self.search_from..]) {
+                    Ok(advance) => {
+                        self.search_from += advance;
+                        self.in_value = false;
+                    }
+                    Err(advance) => {
+                        self.search_from += advance;
+                        return Ok(Progress::default());
+                    }
+                }
+            }
             let tail = &self.buffer[self.search_from..];
             let (inner, inner_len) = match D::FUNCTION {
                 Some((_, close)) => (tail.find(close), close.len()),
                 None => (None, 0),
             };
-            let Some((end, consumed, outer_closed)) =
-                select_candidate(tail.find(D::CLOSE), D::CLOSE.len(), inner, inner_len)
-            else {
+            let Some((end, consumed, outer_closed)) = select_candidate(
+                tail.find(self.close.as_str()),
+                self.close.len(),
+                inner,
+                inner_len,
+            ) else {
+                let next = miss_search_cursor(
+                    &self.buffer,
+                    self.search_from,
+                    self.close.len().max(inner_len),
+                );
+                if D::JSON_BODY && next > self.search_from {
+                    advance_json_string(
+                        &self.buffer.as_bytes()[self.search_from..next],
+                        &mut self.in_json_string,
+                        &mut self.escaped,
+                    );
+                }
+                self.search_from = next;
+                if self.in_json_string {
+                    continue;
+                }
                 return Ok(Progress::default());
             };
-            let end = self.search_from + end;
-            self.search_from += consumed;
-            if let Some(calls) = D::parse_candidate(&self.buffer[..end], &self.tools)? {
-                self.buffer.drain(..self.search_from);
-                self.search_from = 0;
-                self.outer_closed = outer_closed;
-                break calls;
+            let prev = self.search_from;
+            let end = prev + end;
+            self.search_from = prev + consumed;
+            if D::JSON_BODY {
+                advance_json_string(
+                    &self.buffer.as_bytes()[prev..end],
+                    &mut self.in_json_string,
+                    &mut self.escaped,
+                );
+                if self.in_json_string {
+                    // Advance across the skipped delimiter bytes too so `(in_json_string, escaped)`
+                    // remains exact at `self.search_from` even if `self.close` contains `\` or `"`.
+                    advance_json_string(
+                        &self.buffer.as_bytes()[end..self.search_from],
+                        &mut self.in_json_string,
+                        &mut self.escaped,
+                    );
+                    continue;
+                }
             }
-            self.in_json_string = true;
+            match D::parse_candidate(&self.buffer[..end], &self.tools)? {
+                Candidate::Complete(calls) => {
+                    self.buffer.drain(..self.search_from);
+                    self.search_from = 0;
+                    self.in_json_string = false;
+                    self.in_value = false;
+                    self.escaped = false;
+                    self.outer_closed = outer_closed;
+                    break calls;
+                }
+                Candidate::InJsonString => self.in_json_string = true,
+                Candidate::IncompleteValue => self.in_value = true,
+            }
         };
         Ok(Progress {
             events: self.emit_calls(calls),
@@ -341,6 +441,7 @@ impl<D: ToolDialect> ToolCallParser for TaggedTools<D> {
         let body = std::mem::take(&mut self.buffer);
         self.search_from = 0;
         self.in_json_string = false;
+        self.in_value = false;
         self.escaped = false;
         match decision {
             EosDecision::Omit => Ok(vec![]),
@@ -371,6 +472,8 @@ pub struct TaggedOutput<D: ToolDialect> {
     buffer: String,
     trim_newlines: usize,
     tools: Arc<[Value]>,
+    tool_open: String,
+    tool_close: String,
     reasoning: ThinkReasoning<D>,
     tool: Option<TaggedTools<D>>,
     calls: usize,
@@ -382,6 +485,17 @@ pub struct TaggedOutput<D: ToolDialect> {
 impl<D: ToolDialect> TaggedOutput<D> {
     pub fn reasoning_open(&self) -> bool {
         matches!(self.mode, Mode::Reasoning) && !self.reasoning.tool_undecided
+    }
+
+    /// Override the tool envelope delimiters for dialects whose tags come from the contract.
+    pub fn with_tool_delimiters(mut self, open: &str, close: &str) -> Self {
+        self.tool_open = open.to_owned();
+        self.tool_close = close.to_owned();
+        self.reasoning.tool_open = open.to_owned();
+        if let Some(tool) = &mut self.tool {
+            tool.close = close.to_owned();
+        }
+        self
     }
 
     /// `control_tokens` lists delimiters that occupy one tokenizer token; those
@@ -410,8 +524,8 @@ impl<D: ToolDialect> TaggedOutput<D> {
                 .any(|(_, m)| *m == syntax.close);
         }
         self.reasoning.trim_wrap = syntax.is_some_and(|s| s.wrapping_newlines > 0);
-        self.reasoning.tool_ends_reasoning =
-            syntax.is_some_and(|s| s.terminal_markers.iter().any(|m| m == D::OPEN));
+        self.reasoning.tool_ends_reasoning = !self.tool_open.is_empty()
+            && syntax.is_some_and(|s| s.terminal_markers.iter().any(|m| m == &self.tool_open));
         self
     }
 }
@@ -437,10 +551,13 @@ impl<D: ToolDialect> ModelOutput for TaggedOutput<D> {
             buffer: String::new(),
             trim_newlines: 0,
             tools: definitions.clone(),
+            tool_open: D::OPEN.to_owned(),
+            tool_close: D::CLOSE.to_owned(),
             reasoning: ThinkReasoning {
                 buffer: String::new(),
                 open: "<think>".into(),
                 close: "</think>".into(),
+                tool_open: D::OPEN.to_owned(),
                 trim_newlines: 0,
                 tools,
                 trim_wrap: D::TRIM_NEWLINES,
@@ -456,8 +573,10 @@ impl<D: ToolDialect> ModelOutput for TaggedOutput<D> {
             tool: (config.start == OutputStart::ToolBody).then(|| TaggedTools {
                 dialect: std::marker::PhantomData,
                 buffer: String::new(),
+                close: D::CLOSE.to_owned(),
                 search_from: 0,
                 in_json_string: false,
+                in_value: false,
                 escaped: false,
                 confirmed: true,
                 outer_closed: false,
@@ -475,8 +594,8 @@ impl<D: ToolDialect> ModelOutput for TaggedOutput<D> {
     fn grammar_envelope(config: &Self::Config) -> Option<crate::grammar::OutputEnvelope> {
         Some(crate::grammar::OutputEnvelope {
             recipient: None,
-            reasoning_end: (config.start == OutputStart::Reasoning).then_some("</think>"),
-            tool: (!config.tools.is_empty()).then_some((D::OPEN, D::CLOSE)),
+            reasoning_end: (config.start == OutputStart::Reasoning).then_some("</think>".into()),
+            tool: (!config.tools.is_empty()).then_some((D::OPEN.into(), D::CLOSE.into())),
             function: D::FUNCTION,
             tool_ends_reasoning: D::TOOL_ENDS_REASONING,
             response: None,
@@ -646,7 +765,7 @@ impl<D: ToolDialect> TaggedOutput<D> {
                     if self.outer_tool_pending {
                         let text = self.buffer.trim_start();
                         if text.is_empty()
-                            || (D::CLOSE.starts_with(text) && text.len() < D::CLOSE.len())
+                            || (self.tool_close.starts_with(text) && text.len() < self.tool_close.len())
                             || D::FUNCTION.is_some_and(|(open, _)| {
                                 open.starts_with(text) && text.len() < open.len()
                             })
@@ -654,9 +773,9 @@ impl<D: ToolDialect> TaggedOutput<D> {
                             return Ok(output);
                         }
                         self.outer_tool_pending = false;
-                        if text.starts_with(D::CLOSE) {
-                            let at = self.buffer.find(D::CLOSE).unwrap();
-                            self.buffer.drain(..at + D::CLOSE.len());
+                        if !self.tool_close.is_empty() && text.starts_with(self.tool_close.as_str()) {
+                            let at = self.buffer.find(self.tool_close.as_str()).unwrap();
+                            self.buffer.drain(..at + self.tool_close.len());
                             continue;
                         }
                         if D::FUNCTION.is_some_and(|(open, _)| text.starts_with(open)) {
@@ -671,9 +790,9 @@ impl<D: ToolDialect> TaggedOutput<D> {
                             return Ok(output);
                         }
                         let markers = [
-                            D::OPEN,
-                            D::CLOSE,
-                            D::FUNCTION.map_or(D::OPEN, |(open, _)| open),
+                            self.tool_open.as_str(),
+                            self.tool_close.as_str(),
+                            D::FUNCTION.map_or(self.tool_open.as_str(), |(open, _)| open),
                             if self.reasoning.close_token {
                                 ""
                             } else {
@@ -704,12 +823,16 @@ impl<D: ToolDialect> TaggedOutput<D> {
                             .find_delimiter(&self.buffer, start, false)
                             .is_some_and(|opener| opener < at)
                             || (!self.tools.is_empty()
-                                && [D::OPEN, D::FUNCTION.map_or(D::OPEN, |(open, _)| open)]
-                                    .iter()
-                                    .flat_map(|marker| self.buffer[..at].match_indices(marker))
-                                    .any(|(open, _)| {
-                                        D::starts_call(&self.buffer[open..]) != Some(false)
-                                    }));
+                                && [
+                                    self.tool_open.as_str(),
+                                    D::FUNCTION.map_or(self.tool_open.as_str(), |(open, _)| open),
+                                ]
+                                .iter()
+                                .filter(|marker| !marker.is_empty())
+                                .flat_map(|marker| self.buffer[..at].match_indices(marker))
+                                .any(|(open, _)| {
+                                    D::starts_call(&self.buffer[open..]) != Some(false)
+                                }));
                         if !earlier {
                             let prefix: String = self.buffer.drain(..at).collect();
                             self.buffer.drain(..self.reasoning.close.len());
@@ -728,10 +851,10 @@ impl<D: ToolDialect> TaggedOutput<D> {
                     let mut bare_function = false;
                     let mut confirmed = true;
                     let mut undecided = None;
-                    if !self.tools.is_empty() {
+                    if !self.tools.is_empty() && !self.tool_open.is_empty() {
                         let mut openers: Vec<_> = self
                             .buffer
-                            .match_indices(D::OPEN)
+                            .match_indices(self.tool_open.as_str())
                             .chain(
                                 D::FUNCTION
                                     .into_iter()
@@ -748,7 +871,7 @@ impl<D: ToolDialect> TaggedOutput<D> {
                                 None if !self.finishing => undecided = Some(at),
                                 decision => {
                                     marker = Some((at, true));
-                                    bare_function = opener != D::OPEN;
+                                    bare_function = opener != self.tool_open.as_str();
                                     confirmed = decision == Some(true);
                                 }
                             }
@@ -775,7 +898,7 @@ impl<D: ToolDialect> TaggedOutput<D> {
                             ..at + if bare_function {
                                 0
                             } else if tool {
-                                D::OPEN.len()
+                                self.tool_open.len()
                             } else {
                                 self.reasoning.open.len()
                             },
@@ -785,8 +908,10 @@ impl<D: ToolDialect> TaggedOutput<D> {
                             self.tool = Some(TaggedTools {
                                 dialect: std::marker::PhantomData,
                                 buffer: String::new(),
+                                close: self.tool_close.clone(),
                                 search_from: 0,
                                 in_json_string: false,
+                                in_value: false,
                                 escaped: false,
                                 confirmed,
                                 outer_closed: false,
@@ -799,6 +924,7 @@ impl<D: ToolDialect> TaggedOutput<D> {
                                 buffer: String::new(),
                                 open: self.reasoning.open.clone(),
                                 close: self.reasoning.close.clone(),
+                                tool_open: self.tool_open.clone(),
                                 trim_newlines: u8::from(self.reasoning.trim_wrap) as usize,
                                 trim_wrap: self.reasoning.trim_wrap,
                                 tool_ends_reasoning: self.reasoning.tool_ends_reasoning,
@@ -812,14 +938,14 @@ impl<D: ToolDialect> TaggedOutput<D> {
                             };
                         }
                     } else {
-                        let newline = format!("\n{}", D::OPEN);
-                        let double_newline = format!("\n\n{}", D::OPEN);
+                        let newline = format!("\n{}", self.tool_open);
+                        let double_newline = format!("\n\n{}", self.tool_open);
                         let mut markers = vec![];
                         if self.reasoning_enabled && !self.reasoning.open_token {
                             markers.push(self.reasoning.open.as_str());
                         }
-                        if !self.tools.is_empty() {
-                            markers.extend([D::OPEN, &double_newline, &newline]);
+                        if !self.tools.is_empty() && !self.tool_open.is_empty() {
+                            markers.extend([self.tool_open.as_str(), &double_newline, &newline]);
                         }
                         let mut hold = partial_marker(&self.buffer, &markers);
                         if self.reasoning.tool_ends_reasoning && !self.reasoning.close_token {
@@ -831,7 +957,10 @@ impl<D: ToolDialect> TaggedOutput<D> {
                         if !self.tools.is_empty()
                             && let Some((open, _)) = D::FUNCTION
                         {
-                            hold = hold.max(partial_marker(&self.buffer, &[open, D::CLOSE]));
+                            hold = hold.max(partial_marker(
+                                &self.buffer,
+                                &[open, self.tool_close.as_str()],
+                            ));
                         }
                         if let Some(at) = undecided {
                             hold = hold.max(
@@ -852,7 +981,7 @@ impl<D: ToolDialect> TaggedOutput<D> {
     }
 }
 
-fn partial_marker(text: &str, markers: &[&str]) -> usize {
+pub(super) fn partial_marker(text: &str, markers: &[&str]) -> usize {
     let mut best = 0;
     for marker in markers {
         let mut len = text.len().min(marker.len().saturating_sub(1));
@@ -956,15 +1085,7 @@ pub(super) fn container_parameter<'a>(
         Some(Ok(value)) => Ok(Some((value, trimmed[stream.byte_offset()..].trim_start()))),
         Some(Err(e)) if e.is_eof() => {
             let (mut quoted, mut escaped) = (false, false);
-            for b in trimmed.bytes() {
-                if escaped {
-                    escaped = false;
-                } else if quoted && b == b'\\' {
-                    escaped = true;
-                } else if b == b'"' {
-                    quoted = !quoted;
-                }
-            }
+            advance_json_string(trimmed.as_bytes(), &mut quoted, &mut escaped);
             if quoted { Err(InJsonString) } else { Ok(None) }
         }
         _ => Ok(None),
@@ -1181,8 +1302,10 @@ mod tests {
         let mut tools = TaggedTools::<MultiCallDialect> {
             dialect: std::marker::PhantomData,
             buffer: "a".into(),
+            close: MultiCallDialect::CLOSE.into(),
             search_from: 0,
             in_json_string: true,
+            in_value: false,
             escaped: false,
             confirmed: true,
             outer_closed: false,
@@ -1190,5 +1313,258 @@ mod tests {
             index: 0,
         };
         assert!(tools.finish(Termination::Eos).is_err());
+    }
+
+    #[test]
+    fn tagged_tools_advances_search_cursor_across_multi_kilobyte_streams() {
+        use crate::output::chatml::FunctionTags;
+        use serde_json::json;
+
+        let tools: Arc<[Value]> = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "write_file",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "content": {"type": "string"}
+                    }
+                }
+            }
+        })]
+        .into();
+        let segment = "line with café 世界 😀 and partial < or </ or </func or </tool_cal text\n";
+        let body_content = segment.repeat(950);
+        assert!(body_content.len() > 64 * 1024);
+        let prefix = format!(
+            "<function=write_file>\n<parameter=path>\nsrc/lib.rs\n</parameter>\n<parameter=content>\n{body_content}"
+        );
+        let suffix = "\n</parameter>\n</function>\n</tool_call>Done.";
+        let full = format!("{prefix}{suffix}");
+
+        let mut single = TaggedTools::<FunctionTags<true>> {
+            dialect: std::marker::PhantomData,
+            buffer: String::new(),
+            close: FunctionTags::<true>::CLOSE.into(),
+            search_from: 0,
+            in_json_string: false,
+            in_value: false,
+            escaped: false,
+            confirmed: true,
+            outer_closed: false,
+            tools: tools.clone(),
+            index: 0,
+        };
+        let expected = single.push(Input::Text(&full)).unwrap();
+        assert_eq!(expected.remainder.as_deref(), Some("\n</tool_call>Done."));
+
+        let mut streamed = TaggedTools::<FunctionTags<true>> {
+            dialect: std::marker::PhantomData,
+            buffer: String::new(),
+            close: FunctionTags::<true>::CLOSE.into(),
+            search_from: 0,
+            in_json_string: false,
+            in_value: false,
+            escaped: false,
+            confirmed: true,
+            outer_closed: false,
+            tools,
+            index: 0,
+        };
+        let max_close = "</tool_call>".len().max("</function>".len());
+        let mut last_search_from = 0;
+        let chars: Vec<char> = prefix.chars().collect();
+        for chunk in chars.chunks(3) {
+            let text: String = chunk.iter().collect();
+            let progress = streamed.push(Input::Text(&text)).unwrap();
+            assert!(progress.events.is_empty());
+            assert!(progress.remainder.is_none());
+            assert!(streamed.search_from >= last_search_from);
+            if streamed.buffer.len() >= max_close {
+                // At most max_close - 1 trailing bytes plus up to 3 UTF-8 continuation bytes stay unscanned.
+                assert!(
+                    streamed.buffer.len() - streamed.search_from <= max_close + 3,
+                    "buffer_len={} search_from={}",
+                    streamed.buffer.len(),
+                    streamed.search_from
+                );
+            }
+            last_search_from = streamed.search_from;
+        }
+        let mut actual_events = Vec::new();
+        let mut actual_remainder = None;
+        let mut suffix_chars = suffix.chars();
+        for ch in suffix_chars.by_ref() {
+            let text = ch.to_string();
+            let progress = streamed.push(Input::Text(&text)).unwrap();
+            actual_events.extend(progress.events);
+            if let Some(mut remainder) = progress.remainder {
+                remainder.extend(suffix_chars);
+                actual_remainder = Some(remainder);
+                break;
+            }
+        }
+        assert_eq!(actual_events, expected.events);
+        assert_eq!(actual_remainder, expected.remainder);
+    }
+
+    #[test]
+    fn tagged_tools_recovers_from_closing_tags_inside_json_strings() {
+        use crate::output::chatml::ChatMlOutput;
+        use serde_json::json;
+
+        fn coalesce_content(events: Vec<Event>) -> Vec<Event> {
+            let mut merged: Vec<Event> = Vec::new();
+            for event in events {
+                match (merged.last_mut(), event) {
+                    (Some(Event::Content(prev)), Event::Content(next)) => prev.push_str(&next),
+                    (_, other) => merged.push(other),
+                }
+            }
+            merged
+        }
+
+        let config = OutputConfig {
+            structured: false,
+            start: OutputStart::Content,
+            tools: vec![json!({
+                "type": "function",
+                "function": {
+                    "name": "patch",
+                    "strict": true,
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "ops": {"type": "array", "items": {"type": "string"}},
+                            "meta": {"type": "object"}
+                        },
+                        "required": ["ops", "meta"],
+                        "additionalProperties": false
+                    }
+                }
+            })],
+        };
+        let payload = concat!(
+            "Applying edit.\n\n<tool_call>\n<function=patch>\n",
+            "<parameter=ops>\n",
+            r#"["keep </function>", "escaped \"</tool_call>\" and \\", "end with </function>", "tail </tool_call>"]"#,
+            "\n</parameter>\n",
+            "<parameter=meta>\n",
+            r#"{"note": "café </function> 世界 </tool_call>", "closing": "</function>"}"#,
+            "\n</parameter>\n</function>\n</tool_call>After.",
+        );
+
+        let mut whole = ChatMlOutput::new(config.clone());
+        let mut expected = whole.push(Input::Text(payload)).unwrap();
+        expected.extend(whole.finish(Termination::Eos).unwrap());
+        let expected = coalesce_content(expected);
+
+        for step in [1usize, 2, 5, 11, 12, 13] {
+            let mut parser = ChatMlOutput::new(config.clone());
+            let mut actual = Vec::new();
+            let chars: Vec<char> = payload.chars().collect();
+            for chunk in chars.chunks(step) {
+                let text: String = chunk.iter().collect();
+                actual.extend(parser.push(Input::Text(&text)).unwrap());
+            }
+            actual.extend(parser.finish(Termination::Eos).unwrap());
+            assert_eq!(coalesce_content(actual), expected, "chunk step {step}");
+        }
+    }
+
+    #[test]
+    fn tagged_json_advances_cursor_preserves_json_string_state_and_eos() {
+        use crate::output::tagged_json::TaggedJson;
+        use serde_json::json;
+
+        let make_tools = |tools: Arc<[Value]>| TaggedTools::<TaggedJson> {
+            dialect: std::marker::PhantomData,
+            buffer: String::new(),
+            close: "</tool_call>".into(),
+            search_from: 0,
+            in_json_string: false,
+            in_value: false,
+            escaped: false,
+            confirmed: true,
+            outer_closed: false,
+            tools,
+            index: 0,
+        };
+        let tools: Arc<[Value]> = vec![json!({
+            "type": "function",
+            "function": {"name": "write_file"}
+        })]
+        .into();
+
+        // 1. JSON string containing escaped quotes, escaped backslashes, and literal closing tags
+        //    must produce identical events across every chunk boundary size.
+        let payload = concat!(
+            r#"{"name":"write_file","arguments":{"note":"café \"</tool_call>\" \\"#,
+            r#" and </tool_call> tail","count":12345678901234567890}}</tool_call>After."#,
+        );
+        let mut whole = make_tools(tools.clone());
+        let expected = whole.push(Input::Text(payload)).unwrap();
+        assert_eq!(expected.remainder.as_deref(), Some("After."));
+
+        for step in [1usize, 2, 3, 7, 11, 12, 13, 19] {
+            let mut streamed = make_tools(tools.clone());
+            let mut events = Vec::new();
+            let mut remainder = None;
+            let chars: Vec<char> = payload.chars().collect();
+            let mut iter = chars.chunks(step);
+            for chunk in iter.by_ref() {
+                let text: String = chunk.iter().collect();
+                let progress = streamed.push(Input::Text(&text)).unwrap();
+                events.extend(progress.events);
+                if let Some(mut rem) = progress.remainder {
+                    for tail_chunk in iter {
+                        rem.extend(tail_chunk);
+                    }
+                    remainder = Some(rem);
+                    break;
+                }
+            }
+            assert_eq!(events, expected.events, "chunk step {step}");
+            assert_eq!(remainder, expected.remainder, "chunk step {step}");
+        }
+
+        // 2. Long non-string JSON body (large integer array) advances search_from linearly on misses.
+        let mut long_parser = make_tools(tools.clone());
+        let prefix = format!(r#"{{"name":"write_file","arguments":{{"nums":[{}"#, "12345,".repeat(12_000));
+        let mut prev_cursor = 0;
+        let max_close = "</tool_call>".len();
+        for chunk in prefix.as_bytes().chunks(17) {
+            let text = std::str::from_utf8(chunk).unwrap();
+            let progress = long_parser.push(Input::Text(text)).unwrap();
+            assert!(progress.events.is_empty());
+            assert!(long_parser.search_from >= prev_cursor);
+            if long_parser.buffer.len() >= max_close {
+                assert!(long_parser.buffer.len() - long_parser.search_from <= max_close + 3);
+            }
+            prev_cursor = long_parser.search_from;
+        }
+        let done = long_parser.push(Input::Text("0]}}</tool_call>")).unwrap();
+        assert_eq!(done.events.len(), 3);
+        assert_eq!(done.remainder.as_deref(), Some(""));
+
+        // 3. Unclosed-tag EOS call whose closing quote sits inside the trailing `max_close - 1`
+        //    bytes must not leave `in_json_string` latched true at finish(Eos).
+        let eos_body = r#"{"name":"write_file","arguments":{"x":"abcdefgh"}}"#;
+        let mut eos_single = make_tools(tools.clone());
+        assert!(eos_single.push(Input::Text(eos_body)).unwrap().events.is_empty());
+        assert!(!eos_single.in_json_string);
+        let eos_events = eos_single.finish(Termination::Eos).unwrap();
+        assert_eq!(eos_events.len(), 3);
+
+        // Also test when an escape sequence straddles `len - (max_close - 1)` right before EOS.
+        let eos_escaped = r#"{"name":"write_file","arguments":{"x":"abc\"def"}}"#;
+        for split in 1..eos_escaped.len() {
+            let mut p = make_tools(tools.clone());
+            assert!(p.push(Input::Text(&eos_escaped[..split])).unwrap().events.is_empty());
+            assert!(p.push(Input::Text(&eos_escaped[split..])).unwrap().events.is_empty());
+            assert!(!p.in_json_string, "split={split}");
+            assert_eq!(p.finish(Termination::Eos).unwrap().len(), 3, "split={split}");
+        }
     }
 }

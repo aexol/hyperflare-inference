@@ -7,7 +7,7 @@ use std::{fs, io, net::Ipv4Addr, path::Path};
 
 use flare_helios::{
     core::naming::platform_from_pci,
-    execution::roce_fabric::{Fabric, ipv4_subnet_mask, link_local, port1_active},
+    execution::roce_fabric::{Fabric, Selection, ipv4_subnet_mask, link_local, port1_active},
 };
 
 use super::{Check, CheckStatus, parse_u64_param};
@@ -29,7 +29,8 @@ fn read(file: &Path) -> Option<String> {
 
 pub(super) fn check_host(
     sysfs: &Path,
-    discover: impl FnOnce() -> flare_helios::Result<Fabric>,
+    roce: &Selection,
+    discover: impl FnOnce(&Selection) -> flare_helios::Result<Fabric>,
 ) -> Option<Check> {
     let mut gb10 = false;
     let mut cx7 = false;
@@ -52,11 +53,15 @@ pub(super) fn check_host(
             None,
         ));
     }
-    Some(check_fabric(sysfs, discover))
+    Some(check_fabric(sysfs, roce, discover))
 }
 
-fn check_fabric(sysfs: &Path, discover: impl FnOnce() -> flare_helios::Result<Fabric>) -> Check {
-    match inspect(sysfs, discover) {
+fn check_fabric(
+    sysfs: &Path,
+    roce: &Selection,
+    discover: impl FnOnce(&Selection) -> flare_helios::Result<Fabric>,
+) -> Check {
+    match inspect(sysfs, roce, discover) {
         Ok(outcome) => outcome,
         Err(error) => result(
             CheckStatus::Unverified,
@@ -88,7 +93,8 @@ fn result(
 
 fn inspect(
     sysfs: &Path,
-    discover: impl FnOnce() -> flare_helios::Result<Fabric>,
+    roce: &Selection,
+    discover: impl FnOnce(&Selection) -> flare_helios::Result<Fabric>,
 ) -> io::Result<Check> {
     let root = sysfs.join("class/infiniband");
     let mut devices = match fs::read_dir(&root) {
@@ -144,12 +150,13 @@ fn inspect(
         ));
     }
 
-    // Use the same GID index and assigned-address verification as serving.
-    let fabric = discover();
+    // Use the same device selection, per-device GID indices and assigned-address verification as
+    // serving.
+    let fabric = discover(roce);
     let mut ready = Vec::new();
     if let Ok(fabric) = &fabric {
         let mut unresolved = Vec::new();
-        for endpoint in &fabric.endpoints {
+        for (idx, endpoint) in fabric.endpoints.iter().enumerate() {
             // Serving discovers every RDMA adapter. This check covers ConnectX-7 devices.
             if !active.contains(&endpoint.name) {
                 continue;
@@ -158,9 +165,13 @@ fn inspect(
                 unresolved.push(endpoint.name.as_str());
                 continue;
             };
+            let Some(gid_index) = fabric.gid_index_for(idx) else {
+                unresolved.push(endpoint.name.as_str());
+                continue;
+            };
             let netdev = root
                 .join(&endpoint.name)
-                .join(format!("ports/1/gid_attrs/ndevs/{}", fabric.gid_index));
+                .join(format!("ports/1/gid_attrs/ndevs/{gid_index}"));
             let Some(interface) = read(&netdev) else {
                 unresolved.push(endpoint.name.as_str());
                 continue;
@@ -170,22 +181,26 @@ fn inspect(
             ready.push(Interface {
                 device: &endpoint.name,
                 interface,
+                gid_index,
                 address,
                 prefix,
                 mtu,
             });
         }
-        if !ready.is_empty() {
+        if let Some((first_ready, rest_ready)) = ready.split_first() {
             let listed = ready
                 .iter()
                 .map(Interface::describe)
                 .collect::<Vec<_>>()
                 .join(", ");
+            let rest_gids: Vec<u32> = rest_ready.iter().map(|port| port.gid_index).collect();
+            let gid_label = format_gid_indices(first_ready.gid_index, &rest_gids);
             let mut detail = format!(
-                "{} of {} active CX7 devices supply IPv4 endpoints for serving at RoCEv2 GID index {}: {listed}.",
+                "{} of {} active CX7 devices supply IPv4 endpoints for serving at RoCEv2 GID {gid_label}: {listed}. RoCE queue pairs use IP traffic class {}{}.",
                 ready.len(),
                 active.len(),
-                fabric.gid_index
+                fabric.traffic_class,
+                if fabric.traffic_class == 0 { " (best effort)" } else { "" },
             );
             let mut warnings = configuration_warnings(&ready);
             if ready.iter().any(Interface::is_link_local) {
@@ -202,10 +217,13 @@ fn inspect(
                 .map(String::as_str)
                 .collect();
             if !unselected.is_empty() {
-                detail.push_str(&format!(
-                    " Serving discovery did not select {}.",
-                    unselected.join(", ")
-                ));
+                // With `[roce] devices`, discovery admits only the named devices and rejects a
+                // named device it cannot use, so every other unselected device is excluded by it.
+                detail.push_str(&if roce.devices.is_empty() {
+                    format!(" Serving discovery did not select {}.", unselected.join(", "))
+                } else {
+                    format!(" The [roce] devices setting excludes {}.", unselected.join(", "))
+                });
             }
             if !unresolved.is_empty() {
                 warnings.push(format!(
@@ -235,24 +253,47 @@ fn inspect(
 
     let reason = match fabric {
         Err(error) => error.to_string(),
-        Ok(fabric) => format!(
-            "discovery could not verify a local IPv4 address and prefix on a ConnectX-7 device at RoCEv2 GID index {}",
-            fabric.gid_index
-        ),
+        Ok(fabric) => {
+            let gid_label = match fabric.gid_indices.split_first() {
+                Some((&first, rest)) => format_gid_indices(first, rest),
+                None => format!("index {}", fabric.gid_index()),
+            };
+            format!(
+                "discovery could not verify a local IPv4 address and prefix on a ConnectX-7 device at RoCEv2 GID {gid_label}"
+            )
+        }
     };
     Ok(result(
         CheckStatus::Warn,
         Some("No usable ConnectX-7 IPv4 endpoint".into()),
         format!("Active ConnectX-7 links ({}): {reason}.", active.join(", ")),
-        Some(
-            "Check the IPv4 addresses, prefixes, and RoCEv2 GID entries on the ConnectX-7 interfaces.",
-        ),
+        Some(if roce.devices.is_empty() {
+            "Check the IPv4 addresses, prefixes, and RoCEv2 GID entries on the ConnectX-7 interfaces."
+        } else {
+            "Check [roce] devices in the Flare configuration against the active RDMA devices, and the IPv4 addresses, prefixes, and RoCEv2 GID entries on the ConnectX-7 interfaces."
+        }),
     ))
+}
+
+fn format_gid_indices(first: u32, rest: &[u32]) -> String {
+    if rest.iter().all(|&g| g == first) {
+        format!("index {first}")
+    } else {
+        format!(
+            "indices [{}]",
+            std::iter::once(first)
+                .chain(rest.iter().copied())
+                .map(|g| g.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
 }
 
 struct Interface<'a> {
     device: &'a str,
     interface: String,
+    gid_index: u32,
     address: Ipv4Addr,
     prefix: u8,
     mtu: Option<u32>,
@@ -336,6 +377,14 @@ mod tests {
     }
 
     fn report(sysfs: &Path, prefix: impl Fn(&str, Ipv4Addr) -> Option<u8>) -> Report {
+        report_selected(sysfs, &Selection::default(), prefix)
+    }
+
+    fn report_selected(
+        sysfs: &Path,
+        roce: &Selection,
+        prefix: impl Fn(&str, Ipv4Addr) -> Option<u8>,
+    ) -> Report {
         evaluate_linux_host(
             GpuProbe {
                 gpus: Vec::new(),
@@ -345,8 +394,9 @@ mod tests {
             sysfs,
             &sysfs.join("params"),
             &sysfs.join("cmdline"),
-            || {
-                roce_fabric::discover_in(&sysfs.join("class/infiniband"), prefix, |_| {
+            roce,
+            |roce| {
+                roce_fabric::discover_in(&sysfs.join("class/infiniband"), roce, prefix, |_| {
                     Default::default()
                 })
             },
@@ -468,6 +518,36 @@ mod tests {
                 .detail
                 .contains("Serving discovery did not select roce2.")
         );
+        assert!(check.detail.contains("traffic class 0 (best effort)."));
+
+        let selection = Selection {
+            devices: vec!["roce1".into()],
+            traffic_class: 106,
+        };
+        let selected = report_selected(sysfs, &selection, |_, _| Some(24));
+        let check = cx7(&selected);
+        assert_eq!(check.status, CheckStatus::Pass, "{}", check.detail);
+        assert!(check.detail.contains("1 of 3 active CX7 devices"), "{}", check.detail);
+        assert!(check.actual.as_deref().unwrap().starts_with("roce1 (eth1"));
+        assert!(check.detail.contains("traffic class 106."), "{}", check.detail);
+        assert!(
+            check.detail.contains("The [roce] devices setting excludes roce0, roce2."),
+            "{}",
+            check.detail
+        );
+        let unusable = Selection {
+            devices: vec!["roce2".into()],
+            ..selection
+        };
+        let rejected = report_selected(sysfs, &unusable, |_, _| Some(24));
+        let check = cx7(&rejected);
+        assert_eq!(check.status, CheckStatus::Warn, "{}", check.detail);
+        assert!(
+            check.detail.contains("selected RoCE device roce2 has no RoCEv2 IPv4 GID"),
+            "{}",
+            check.detail
+        );
+        assert!(check.remediation.as_deref().unwrap().contains("[roce] devices"));
 
         let unresolved = report(sysfs, |netdev, _| (netdev == "eth0").then_some(24));
         assert!(unresolved.ok);
@@ -491,6 +571,7 @@ mod tests {
             Interface {
                 device: "roce0",
                 interface: "enp1s0f0np0".into(),
+                gid_index: 3,
                 address: Ipv4Addr::new(192, 168, 0, 0),
                 prefix: 31,
                 mtu: Some(9000),
@@ -498,6 +579,7 @@ mod tests {
             Interface {
                 device: "roce1",
                 interface: "enp1s0f1np1".into(),
+                gid_index: 3,
                 address: Ipv4Addr::new(192, 168, 1, 15),
                 prefix: 24,
                 mtu: Some(9000),
@@ -520,5 +602,73 @@ mod tests {
         interfaces[1].address = Ipv4Addr::new(169, 254, 2, 2);
         interfaces.iter_mut().for_each(|port| port.prefix = 16);
         assert!(configuration_warnings(&interfaces).is_empty());
+    }
+
+    #[test]
+    fn cx7_readiness_handles_distinct_per_hca_gid_indices() {
+        let dir = tempfile::tempdir().unwrap();
+        let sysfs = dir.path();
+        add_spark(sysfs);
+        let root = sysfs.join("class/infiniband");
+        for (dev, net, gid_idx, gid_hex) in [
+            ("roce0", "enP2p1s0f0np0", 3, "c0a8:650a"),
+            ("roce1", "enp1s0f0np0", 5, "c0a8:640a"),
+        ] {
+            write(&root, &format!("{dev}/device/vendor"), "0x15b3\n");
+            write(&root, &format!("{dev}/device/device"), "0x1021\n");
+            let port = root.join(dev).join("ports/1");
+            write(&port, "state", "4: ACTIVE\n");
+            write(
+                &port,
+                &format!("gid_attrs/ndevs/{gid_idx}"),
+                &format!("{net}\n"),
+            );
+            write(&port, &format!("gid_attrs/types/{gid_idx}"), "RoCE v2\n");
+            write(
+                &port,
+                &format!("gids/{gid_idx}"),
+                &format!("0000:0000:0000:0000:0000:ffff:{gid_hex}\n"),
+            );
+            write(sysfs, &format!("class/net/{net}/mtu"), "9000\n");
+        }
+        // Decoy IPv6 RoCEv2 entry at index 3 on roce1 so reading a uniform ndevs/3 would fail.
+        let roce1_port = root.join("roce1/ports/1");
+        write(&roce1_port, "gid_attrs/ndevs/3", "decoy0\n");
+        write(&roce1_port, "gid_attrs/types/3", "RoCE v2\n");
+        write(
+            &roce1_port,
+            "gids/3",
+            "fe80:0000:0000:0000:0200:00ff:fe00:0001\n",
+        );
+
+        let rep = report(sysfs, |netdev, _| {
+            matches!(netdev, "enP2p1s0f0np0" | "enp1s0f0np0").then_some(24)
+        });
+        let check = cx7(&rep);
+        assert!(rep.ok);
+        assert_eq!(check.status, CheckStatus::Pass, "{}", check.detail);
+        assert!(
+            check.detail.contains("2 of 2 active CX7 devices"),
+            "{}",
+            check.detail
+        );
+        assert!(check.detail.contains("indices [3, 5]"), "{}", check.detail);
+        assert!(check.detail.contains("enp1s0f0np0"), "{}", check.detail);
+        assert!(!check.detail.contains("decoy0"), "{}", check.detail);
+
+        // When no local IPv4 prefix resolves, the Warn fallback also reports all selected indices.
+        let warn_rep = report(sysfs, |_, _| None);
+        let warn_check = cx7(&warn_rep);
+        assert_eq!(
+            warn_check.status,
+            CheckStatus::Warn,
+            "{}",
+            warn_check.detail
+        );
+        assert!(
+            warn_check.detail.contains("indices [3, 5]"),
+            "{}",
+            warn_check.detail
+        );
     }
 }

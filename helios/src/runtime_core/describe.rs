@@ -73,7 +73,7 @@ impl super::protection::LegacyVerified {
 struct DescribeSections<'a> {
     contract: &'a wire::ServingContract,
     frontend: &'a wire::FrontendSettings,
-    sampling: &'a wire::DefaultSamplingParameters,
+    sampling: Option<&'a wire::DefaultSamplingParameters>,
     preparation: Option<&'a wire::PreparationManifest>,
     rebuild: Option<&'a wire::RebuildManifest>,
     first_rank_max_active: Option<u64>,
@@ -130,13 +130,11 @@ fn describe_common(sections: DescribeSections<'_>, options: InspectionOptions) -
             })).collect::<Vec<_>>()).unwrap_or_default(),
         },
         "speculation": {
-            "proposal_source": contract.speculative_proposal_source,
             "widths": contract.speculative_widths,
             "fixed_width": contract.speculative_fixed_width,
             "token_capacity": contract.speculative_token_capacity,
-            "history_drafts": contract.history_drafts,
         },
-        "sampling_defaults": {
+        "sampling_defaults": sampling.map(|sampling| json!({
             "seed": sampling.seed,
             "temperature": sampling.temperature,
             "top_k": sampling.top_k,
@@ -146,7 +144,7 @@ fn describe_common(sections: DescribeSections<'_>, options: InspectionOptions) -
             "presence_penalty": sampling.presence_penalty,
             "frequency_penalty": sampling.frequency_penalty,
             "ranges": sampling.ranges,
-        },
+        })),
         "frontend": frontend_json(frontend, model.frontend.as_ref()),
         "vision": vision_json(
             model.vision.as_ref(), frontend,
@@ -215,6 +213,146 @@ fn accumulate_sizing(
     Ok(())
 }
 
+fn async_transfers_json(execution: Option<&wire::Execution>) -> Vec<Value> {
+    execution
+        .map(|e| {
+            e.async_transfers
+                .iter()
+                .map(|c| {
+                    json!({
+                        "name": c.name,
+                        "device_pool": c.device_pool,
+                        "control": c.control.as_ref().map(|r| json!({
+                            "allocation": r.allocation,
+                            "offset": r.offset,
+                        })),
+                        "control_bytes": c.control_bytes,
+                        "device_completions": c.device_completions.as_ref().map(|r| json!({
+                            "allocation": r.allocation,
+                            "offset": r.offset,
+                        })),
+                        "completion_slots": c.completion_slots,
+                        "ring_capacity": c.ring_capacity,
+                        "max_host_pool_bytes": c.max_host_pool_bytes,
+                        "alignment": c.alignment,
+                        "extent_count": c.extents.len(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn tuning_graphs_json(execution: Option<&wire::Execution>) -> Vec<Value> {
+    execution
+        .map(|e| {
+            e.tuning_graphs
+                .iter()
+                .map(|g| {
+                    json!({
+                        "name": g.name,
+                        "outputs": g.outputs,
+                        "status_buffer": g.status_buffer,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn persistent_workers_json(execution: Option<&wire::Execution>) -> Vec<Value> {
+    execution
+        .map(|e| {
+            e.persistent_workers
+                .iter()
+                .map(|w| {
+                    json!({
+                        "graph": w.graph,
+                        "worker_sm_count": w.worker_sm_count,
+                        "metrics_count": w.metrics_count,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn external_extents_json(extents: &[pwire::ExternalExtentTable]) -> Vec<Value> {
+    extents
+        .iter()
+        .map(|table| {
+            let segment_bytes: u64 = table
+                .segments
+                .iter()
+                .filter_map(|use_| use_.slice.as_ref())
+                .map(|slice| slice.nbytes)
+                .sum();
+            let directory_bytes: u64 = table
+                .directory
+                .as_ref()
+                .and_then(|use_| use_.slice.as_ref())
+                .map_or(0, |slice| slice.nbytes);
+            json!({
+                "channel": table.channel,
+                "segments": table.segments.len(),
+                "segment_bytes": segment_bytes,
+                "directory_bytes": directory_bytes,
+            })
+        })
+        .collect()
+}
+
+fn device_pools_from_sizing<'a>(
+    items: impl Iterator<Item = (&'a str, Option<&'a wire::Sizing>, Option<Memory>)>,
+) -> Vec<Value> {
+    items
+        .filter_map(|(name, sizing, memory)| {
+            let sizing = sizing?;
+            if wire::Capacity::try_from(sizing.capacity) != Ok(wire::Capacity::DevicePool) {
+                return None;
+            }
+            Some(json!({
+                "name": name,
+                "unit_bytes": sizing.unit_bytes,
+                "maximum": sizing.maximum,
+                "max_bytes": sizing.unit_bytes.saturating_mul(sizing.maximum),
+                "memory": memory.map_or("UNKNOWN", |m| m.as_str_name()),
+            }))
+        })
+        .collect()
+}
+
+pub(super) fn insert_rank_dynamic_metadata<'a>(
+    target: &mut Value,
+    allocations: impl Iterator<Item = (&'a str, Option<&'a wire::Sizing>, Option<Memory>)>,
+    execution: Option<&wire::Execution>,
+    external_extents: Option<&[pwire::ExternalExtentTable]>,
+) {
+    let map = target.as_object_mut().expect("rank JSON must be an object");
+    map.insert(
+        "device_pools".into(),
+        Value::Array(device_pools_from_sizing(allocations)),
+    );
+    map.insert(
+        "async_transfers".into(),
+        Value::Array(async_transfers_json(execution)),
+    );
+    map.insert(
+        "tuning_graphs".into(),
+        Value::Array(tuning_graphs_json(execution)),
+    );
+    map.insert(
+        "persistent_workers".into(),
+        Value::Array(persistent_workers_json(execution)),
+    );
+    if let Some(extents) = external_extents {
+        map.insert(
+            "external_extents".into(),
+            Value::Array(external_extents_json(extents)),
+        );
+    }
+}
+
 pub(super) fn describe_index(
     index: &wire::ModelIndex,
     options: InspectionOptions,
@@ -228,10 +366,15 @@ pub(super) fn describe_index(
         .frontend
         .as_ref()
         .ok_or_else(|| invalid("model core lacks frontend settings"))?;
-    let sampling = index
-        .sampling_defaults
+    let diffusion_only = contract
+        .model_contract
         .as_ref()
-        .ok_or_else(|| invalid("model core lacks sampling defaults"))?;
+        .is_some_and(crate::core::schema::is_diffusion_only_contract);
+    let sampling = match index.sampling_defaults.as_ref() {
+        Some(sampling) => Some(sampling),
+        None if diffusion_only => None,
+        None => return Err(invalid("model core lacks sampling defaults")),
+    };
     let mut kv_page_bytes = 0u64;
     let mut state_row_bytes = 0u64;
     let mut max_pages = None::<u64>;
@@ -287,6 +430,20 @@ pub(super) fn describe_index(
     )
 }
 
+pub(super) fn external_repositories_json(locations: &pwire::LocationSet) -> Vec<Value> {
+    locations
+        .external_repositories
+        .iter()
+        .map(|hint| {
+            json!({
+                "id": hint.id,
+                "repository": hint.repository,
+                "commit_sha": hint.commit_sha,
+            })
+        })
+        .collect()
+}
+
 /// Describe an authenticated payload-format deployment directly from its verified
 /// schema records and decoded rank cores without synthesizing a legacy `ModelIndex`.
 pub(super) fn describe_payload(
@@ -305,10 +462,15 @@ pub(super) fn describe_payload(
         .frontend
         .as_ref()
         .ok_or_else(|| invalid("model core lacks frontend settings"))?;
-    let sampling = core
-        .sampling_defaults
+    let diffusion_only = contract
+        .model_contract
         .as_ref()
-        .ok_or_else(|| invalid("model core lacks sampling defaults"))?;
+        .is_some_and(crate::core::schema::is_diffusion_only_contract);
+    let sampling = match core.sampling_defaults.as_ref() {
+        Some(sampling) => Some(sampling),
+        None if diffusion_only => None,
+        None => return Err(invalid("model core lacks sampling defaults")),
+    };
     let mut kv_page_bytes = 0u64;
     let mut state_row_bytes = 0u64;
     let mut max_pages = None::<u64>;
@@ -354,7 +516,7 @@ pub(super) fn describe_payload(
         .collect::<Result<Vec<_>>>()?;
     #[allow(deprecated)]
     let rebuild = deployment.rebuild.as_ref();
-    describe_common(
+    let mut document = describe_common(
         DescribeSections {
             contract,
             frontend,
@@ -376,7 +538,9 @@ pub(super) fn describe_payload(
             ranks,
         },
         options,
-    )
+    )?;
+    document["external_repositories"] = json!(external_repositories_json(locations));
+    Ok(document)
 }
 
 pub(super) fn frontend_json(
@@ -401,11 +565,17 @@ pub(super) fn frontend_json(
                 .and_then(|t| t.additional_special_tokens.as_ref())
                 .map_or(0, |list| list.values.len()),
         },
-        "tools": contract.and_then(|c| c.tools.as_ref()).map(|t| json!({
-            "kind": wire::ToolParserKind::try_from(t.kind).map_or("UNKNOWN", |k| k.as_str_name()),
-            "wrapping_newlines": t.wrapping_newlines,
-            "tag_separator": t.tag_separator,
-        })),
+        "tools": contract.and_then(|c| c.tools.as_ref()).map(|t| {
+            let mut obj = serde_json::Map::new();
+            obj.insert("kind".into(), json!(wire::ToolParserKind::try_from(t.kind).map_or("UNKNOWN", |k| k.as_str_name())));
+            obj.insert("wrapping_newlines".into(), json!(t.wrapping_newlines));
+            obj.insert("tag_separator".into(), json!(t.tag_separator));
+            if !t.open.is_empty() || !t.close.is_empty() {
+                obj.insert("open".into(), json!(t.open));
+                obj.insert("close".into(), json!(t.close));
+            }
+            serde_json::Value::Object(obj)
+        }),
         "reasoning": contract.and_then(|c| c.reasoning.as_ref()).map(|r| json!({
             "kind": wire::ReasoningParserKind::try_from(r.kind).map_or("UNKNOWN", |k| k.as_str_name()),
             "open": r.open,
@@ -448,11 +618,13 @@ pub(super) fn vision_json(
             Profile::Radio(_) => json!({"profile": "radio"}),
             Profile::PatchMerge(c) => json!({"profile": "patch_merge", "patch_size": c.patch_size,
                 "min_pixels": c.min_pixels, "max_pixels": c.max_pixels}),
+            Profile::AreaBudget(c) => json!({"profile": "area_budget", "patch_size": c.patch_size,
+                "pooling_kernel_size": c.pooling_kernel_size, "max_soft_tokens": c.max_soft_tokens}),
             Profile::Glm(_) => json!({"profile": "glm"}),
             Profile::PaddedGrid(_) => json!({"profile": "padded_grid"}),
         }
     });
-    json!({
+    let mut value = json!({
         "feature_slots": vision.feature_slots,
         "max_image_tokens_per_prompt": context_tokens,
         "max_images": context_tokens,
@@ -460,7 +632,11 @@ pub(super) fn vision_json(
         "patches_per_feature": vision.patches_per_feature,
         "patch_capacities": vision.patch_capacities,
         "image": profile,
-    })
+    });
+    if vision.patch_features != 0 {
+        value["patch_features"] = json!(vision.patch_features);
+    }
+    value
 }
 
 fn engram_json(engram: &wire::Engram) -> Value {
@@ -497,13 +673,18 @@ fn rank_json(rank: usize, bundle: &wire::BundleIndex, options: InspectionOptions
         .iter()
         .filter_map(|a| {
             let sizing = a.sizing.as_ref()?;
-            Some(json!({
+            let mut entry = json!({
                 "name": a.name,
                 "capacity": wire::Capacity::try_from(sizing.capacity).map_or("UNKNOWN", |c| c.as_str_name()),
                 "unit_bytes": sizing.unit_bytes,
+                "minimum": sizing.minimum,
                 "maximum": sizing.maximum,
                 "memory": Memory::try_from(a.memory).map_or("UNKNOWN", |m| m.as_str_name()),
-            }))
+            });
+            if sizing.pin_in_device {
+                entry["pin_in_device"] = json!(true);
+            }
+            Some(entry)
         })
         .collect();
     let execution = bundle.execution.as_ref();
@@ -536,12 +717,26 @@ fn rank_json(rank: usize, bundle: &wire::BundleIndex, options: InspectionOptions
             "estimated_duration_ns": g.estimated_duration_ns,
             "node_count": bundle.graphs.iter().find(|graph| graph.name == g.name).map(|graph| graph.node_count),
             "edge_count": bundle.graphs.iter().find(|graph| graph.name == g.name).map(|graph| graph.edge_count),
+            "min_compute_sms": bundle.graphs.iter().find(|graph| graph.name == g.name).map(|graph| graph.min_compute_sms),
+            "max_cluster_size": bundle.graphs.iter().find(|graph| graph.name == g.name).map(|graph| graph.max_cluster_size),
         })).collect::<Vec<_>>()).unwrap_or_default(),
         "roce": bundle.roce.as_ref().map(|r| json!({
             "world": r.world, "rank": r.rank, "proxy_abi": r.proxy_abi,
             "region_bytes": r.region_bytes, "varlen_bytes": r.varlen_bytes,
         })),
     });
+    insert_rank_dynamic_metadata(
+        &mut value,
+        bundle.allocations.iter().map(|a| {
+            (
+                a.name.as_str(),
+                a.sizing.as_ref(),
+                Memory::try_from(a.memory).ok(),
+            )
+        }),
+        execution,
+        None,
+    );
     if !options.graphs && !options.all {
         value.as_object_mut().unwrap().remove("execution_graphs");
     }
@@ -593,10 +788,16 @@ fn allocation_json(a: &wire::Allocation, bundle: &wire::BundleIndex) -> Result<V
         .map(|s| -> Result<Value> {
             let capacity = wire::Capacity::try_from(s.capacity)
                 .map_err(|_| invalid("unknown allocation capacity"))?;
-            Ok(
-                json!({"capacity": capacity.as_str_name(), "unit_bytes": s.unit_bytes,
-            "maximum": s.maximum}),
-            )
+            let mut entry = json!({
+                "capacity": capacity.as_str_name(),
+                "unit_bytes": s.unit_bytes,
+                "minimum": s.minimum,
+                "maximum": s.maximum,
+            });
+            if s.pin_in_device {
+                entry["pin_in_device"] = json!(true);
+            }
+            Ok(entry)
         })
         .transpose()?;
     Ok(json!({
@@ -675,13 +876,17 @@ fn initializer_spans(body: &pwire::RankBody) -> BTreeMap<String, Vec<wire::Span>
 }
 
 fn initializer_detail(body: &pwire::RankBody, locations: &pwire::LocationSet) -> Vec<Value> {
-    let placed: BTreeMap<&[u8], (&str, &str)> = locations
+    let placed: BTreeMap<&[u8], (&str, &str, u32)> = locations
         .locations
         .iter()
         .map(|location| {
             (
                 location.payload_id.as_slice(),
-                (location.file.as_str(), location.tensor.as_str()),
+                (
+                    location.file.as_str(),
+                    location.tensor.as_str(),
+                    location.external_repository_id,
+                ),
             )
         })
         .collect();
@@ -697,10 +902,10 @@ fn initializer_detail(body: &pwire::RankBody, locations: &pwire::LocationSet) ->
         if slice.nbytes == 0 {
             continue;
         }
-        let (file, tensor) = placed
+        let (file, tensor, external_repository_id) = placed
             .get(slice.payload_id.as_slice())
             .copied()
-            .unwrap_or(("", ""));
+            .unwrap_or(("", "", 0));
         detail.push(json!({
             "allocation": initializer.allocation,
             "destination_offset": initializer.destination_offset,
@@ -709,9 +914,78 @@ fn initializer_detail(body: &pwire::RankBody, locations: &pwire::LocationSet) ->
             "nbytes": slice.nbytes,
             "file": file,
             "tensor": tensor,
+            "external_repository_id": external_repository_id,
         }));
     }
     detail
+}
+
+fn strided_initializer_detail(
+    body: &pwire::RankBody,
+    locations: &pwire::LocationSet,
+) -> Vec<Value> {
+    let placed: BTreeMap<&[u8], (&str, &str, u32)> = locations
+        .locations
+        .iter()
+        .map(|location| {
+            (
+                location.payload_id.as_slice(),
+                (
+                    location.file.as_str(),
+                    location.tensor.as_str(),
+                    location.external_repository_id,
+                ),
+            )
+        })
+        .collect();
+    body.strided_initializers
+        .iter()
+        .filter_map(|init| {
+            let slice = init.source.as_ref().and_then(|use_| use_.slice.as_ref())?;
+            let (file, tensor, external_repository_id) = placed
+                .get(slice.payload_id.as_slice())
+                .copied()
+                .unwrap_or(("", "", 0));
+            Some(json!({
+                "payload_id": hex_bytes(&slice.payload_id),
+                "source_offset": slice.offset,
+                "source_nbytes": slice.nbytes,
+                "record_stride": init.record_stride,
+                "record_count": init.record_count,
+                "file": file,
+                "tensor": tensor,
+                "external_repository_id": external_repository_id,
+                "fields": init.fields.iter().map(|field| json!({
+                    "allocation": field.allocation,
+                    "destination_offset": field.destination_offset,
+                    "destination_stride": field.destination_stride,
+                    "source_offset": field.source_offset,
+                    "nbytes": field.nbytes,
+                    "inner_count": field.inner_count,
+                    "inner_source_stride": field.inner_source_stride,
+                    "inner_destination_stride": field.inner_destination_stride,
+                })).collect::<Vec<_>>(),
+            }))
+        })
+        .collect()
+}
+
+pub(super) fn payload_rebuild_weights_json(
+    body: &pwire::RankBody,
+    options: InspectionOptions,
+) -> Result<Value> {
+    let Some(catalog) = crate::core::prepared_weights::catalog(body)? else {
+        return Ok(Value::Null);
+    };
+    if options.all {
+        Ok(json!(catalog.as_ref()))
+    } else {
+        Ok(json!({
+            "version": catalog.version,
+            "tensors": catalog.views.len(),
+            "unavailable": catalog.unavailable.len(),
+        }))
+    }
 }
 
 fn core_memory_wire(memory: CoreMemory) -> Memory {
@@ -741,15 +1015,21 @@ fn payload_rank_json(
         .iter()
         .filter_map(|a| {
             let sizing = a.sizing.as_ref()?;
-            Some(json!({
+            let mut entry = json!({
                 "name": a.name,
                 "capacity": wire::Capacity::try_from(sizing.capacity).map_or("UNKNOWN", |c| c.as_str_name()),
                 "unit_bytes": sizing.unit_bytes,
+                "minimum": sizing.minimum,
                 "maximum": sizing.maximum,
                 "memory": core_memory_wire(a.memory).as_str_name(),
-            }))
+            });
+            if sizing.pin_in_device {
+                entry["pin_in_device"] = json!(true);
+            }
+            Some(entry)
         })
         .collect();
+    let rebuild_weights = payload_rebuild_weights_json(body, options)?;
     let execution = core.execution.as_ref();
     let mut value = json!({
         "rank": body.rank,
@@ -780,13 +1060,27 @@ fn payload_rank_json(
             "estimated_duration_ns": g.estimated_duration_ns,
             "node_count": core.graphs.iter().find(|graph| graph.name == g.name).map(|graph| graph.node_count as u64),
             "edge_count": core.graphs.iter().find(|graph| graph.name == g.name).map(|graph| graph.edge_count as u64),
+            "min_compute_sms": core.graphs.iter().find(|graph| graph.name == g.name).map(|graph| graph.min_compute_sms),
+            "max_cluster_size": core.graphs.iter().find(|graph| graph.name == g.name).map(|graph| graph.max_cluster_size),
         })).collect::<Vec<_>>()).unwrap_or_default(),
         "roce": body.roce.as_ref().map(|r| json!({
             "world": r.world, "rank": r.rank, "proxy_abi": r.proxy_abi,
             "region_bytes": r.region_bytes, "varlen_bytes": r.varlen_bytes,
         })),
-        "rebuild_weights": Value::Null,
+        "rebuild_weights": rebuild_weights,
     });
+    insert_rank_dynamic_metadata(
+        &mut value,
+        core.allocations.iter().map(|a| {
+            (
+                a.name.as_str(),
+                a.sizing.as_ref(),
+                Some(core_memory_wire(a.memory)),
+            )
+        }),
+        execution,
+        Some(&body.external_extents),
+    );
     if !options.graphs && !options.all {
         value.as_object_mut().unwrap().remove("execution_graphs");
     }
@@ -813,6 +1107,7 @@ fn payload_rank_json(
             "reservations": reservations,
             "buffers": execution.map(|e| &e.buffers),
             "initializers": initializer_detail(body, locations),
+            "strided_initializers": strided_initializer_detail(body, locations),
         });
     }
     if !options.all {
@@ -845,21 +1140,30 @@ fn payload_allocation_json(
         }
         None => nbytes,
     };
-    let stored_bytes = data_spans.iter().try_fold(0u64, |n, s| {
-        n.checked_add(s.nbytes)
-            .ok_or_else(|| invalid("stored allocation size overflow"))
-    })?;
+    let stored_bytes = data_spans
+        .iter()
+        .try_fold(0u64, |n, s| {
+            n.checked_add(s.nbytes)
+                .ok_or_else(|| invalid("stored allocation size overflow"))
+        })?
+        .checked_add(core.strided_destination_bytes(&a.name) as u64)
+        .ok_or_else(|| invalid("stored allocation size overflow"))?;
     let sizing = a
         .sizing
         .as_ref()
         .map(|s| -> Result<Value> {
             let capacity = wire::Capacity::try_from(s.capacity)
                 .map_err(|_| invalid("unknown allocation capacity"))?;
-            Ok(json!({
+            let mut entry = json!({
                 "capacity": capacity.as_str_name(),
                 "unit_bytes": s.unit_bytes,
+                "minimum": s.minimum,
                 "maximum": s.maximum,
-            }))
+            });
+            if s.pin_in_device {
+                entry["pin_in_device"] = json!(true);
+            }
+            Ok(entry)
         })
         .transpose()?;
     Ok(json!({
@@ -1070,7 +1374,9 @@ mod tests {
                     Some(wire::Sizing {
                         capacity: wire::Capacity::KvPages as i32,
                         unit_bytes: 4096,
+                        minimum: 0,
                         maximum: 1000,
+                        pin_in_device: false,
                     }),
                 ),
                 allocation("host", 1 << 10, Memory::MappedHost, None),
@@ -1083,6 +1389,7 @@ mod tests {
             execution: Some(wire::Execution {
                 tuning_graphs: vec![],
                 persistent_workers: vec![],
+                async_transfers: vec![],
                 abi_version: 9,
                 completion_token_capacity: 0,
                 max_active: 32,
@@ -1104,6 +1411,7 @@ mod tests {
                     estimated_duration_ns: 0,
                     prefill_capacity: 0,
                     packed_token_capacity: 0,
+                    output_bindings: vec![],
                 }],
             }),
             context: None,
@@ -1128,6 +1436,39 @@ mod tests {
         assert_eq!(value["peer_bytes"], 1 << 8);
         assert_eq!(value["capacity_allocations"][0]["capacity"], "KV_PAGES");
         assert_eq!(value["capacity_allocations"][0]["unit_bytes"], 4096);
+        assert!(value["capacity_allocations"][0].get("pin_in_device").is_none());
+        let kv_mm = value["memory_map"]["allocations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == "kv")
+            .unwrap();
+        assert!(kv_mm["sizing"].get("pin_in_device").is_none());
+
+        // When pin_in_device is true, both capacity_allocations and memory_map.allocations[].sizing emit it.
+        let mut pinned_bundle = bundle.clone();
+        pinned_bundle.allocations[1]
+            .sizing
+            .as_mut()
+            .unwrap()
+            .pin_in_device = true;
+        let pinned_val = rank_json(
+            2,
+            &pinned_bundle,
+            InspectionOptions {
+                all: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(pinned_val["capacity_allocations"][0]["pin_in_device"], true);
+        let pinned_mm = pinned_val["memory_map"]["allocations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == "kv")
+            .unwrap();
+        assert_eq!(pinned_mm["sizing"]["pin_in_device"], true);
         assert_eq!(value["execution_graphs"][0]["packed_tokens"], 32);
         assert_eq!(value["execution_graphs"][0]["draft_source"], "NO_DRAFT");
         assert_eq!(value["abi_version"], 9);
@@ -1151,6 +1492,7 @@ mod tests {
             max_images: 0,
             patches_per_feature: 0,
             patch_capacities: vec![],
+            patch_features: 0,
         };
         assert_eq!(
             vision_json(Some(&disabled), &settings, Some(131072)),
@@ -1162,6 +1504,7 @@ mod tests {
             max_images: 4096,
             patches_per_feature: 9,
             patch_capacities: vec![3456],
+            patch_features: 0,
         };
         let value = vision_json(Some(&enabled), &settings, Some(131072));
         assert_eq!(value["max_image_tokens_per_prompt"], 131072);
@@ -1200,5 +1543,521 @@ mod tests {
         assert_eq!(frontend["prompt_encoder"], "DEEPSEEK_V41");
         assert_eq!(frontend["image_placeholder_token_id"], 7);
         assert!(frontend["tools"].is_null());
+    }
+
+    #[test]
+    fn describe_exposes_device_pool_async_transfers_tuning_graphs_and_external_extents() {
+        let index = wire::ModelIndex {
+            contract: Some(wire::ServingContract {
+                model_contract: Some(wire::ModelContract::default()),
+                ..Default::default()
+            }),
+            frontend: Some(wire::FrontendSettings::default()),
+            sampling_defaults: Some(wire::DefaultSamplingParameters::default()),
+            ranks: vec![wire::BundleIndex {
+                allocations: vec![
+                    wire::Allocation {
+                        name: "tiered_moe_device_pool".into(),
+                        nbytes: 128 * 4096,
+                        alignment: 4096,
+                        file: None,
+                        data_spans: vec![],
+                        relocations: vec![],
+                        address: Some(0x8000_0000_0000),
+                        memory: Memory::Device as i32,
+                        sizing: Some(wire::Sizing {
+                            capacity: wire::Capacity::DevicePool as i32,
+                            unit_bytes: 2_752_512,
+                            maximum: 24_576,
+                            minimum: 0,
+                            pin_in_device: false,
+                        }),
+                    },
+                    wire::Allocation {
+                        name: "aux_device_pool".into(),
+                        nbytes: 4096,
+                        alignment: 4096,
+                        file: None,
+                        data_spans: vec![],
+                        relocations: vec![],
+                        address: Some(0x9000_0000_0000),
+                        memory: Memory::Device as i32,
+                        sizing: Some(wire::Sizing {
+                            capacity: wire::Capacity::DevicePool as i32,
+                            unit_bytes: 1_048_576,
+                            maximum: 1_024,
+                            minimum: 0,
+                            pin_in_device: false,
+                        }),
+                    },
+                ],
+                execution: Some(wire::Execution {
+                    abi_version: 9,
+                    max_active: 4,
+                    tuning_graphs: vec![wire::TuningGraph {
+                        name: "tiered_moe_init".into(),
+                        outputs: vec!["tiered_moe_dir_meta".into()],
+                        status_buffer: "tiered_moe_init_status".into(),
+                    }],
+                    persistent_workers: vec![wire::PersistentWorker {
+                        worker_sm_count: 2,
+                        graph: "worker_graph".into(),
+                        stop_flag: None,
+                        metrics: None,
+                        metrics_count: 8,
+                    }],
+                    async_transfers: vec![wire::AsyncTransfer {
+                        name: "tiered_moe".into(),
+                        device_pool: "tiered_moe_device_pool".into(),
+                        control: Some(wire::Reference {
+                            allocation: "tiered_moe_control".into(),
+                            offset: 0,
+                        }),
+                        control_bytes: 131_328,
+                        device_completions: Some(wire::Reference {
+                            allocation: "tiered_moe_device_completions".into(),
+                            offset: 0,
+                        }),
+                        completion_slots: 8192,
+                        ring_capacity: 1024,
+                        max_host_pool_bytes: 67_645_734_912,
+                        alignment: 4096,
+                        extents: vec![],
+                    }],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let summary = describe_index(&index, InspectionOptions::default(), None).unwrap();
+        for key in [
+            "device_pool_unit_bytes",
+            "device_pool_max_units",
+            "device_pool_max_bytes",
+        ] {
+            assert!(summary["cache"].get(key).is_none(), "{key}");
+        }
+        let rank0 = &summary["ranks"][0];
+        assert_eq!(rank0["device_pools"].as_array().unwrap().len(), 2);
+        assert_eq!(rank0["device_pools"][0]["name"], "tiered_moe_device_pool");
+        assert_eq!(rank0["device_pools"][0]["unit_bytes"], 2_752_512);
+        assert_eq!(rank0["device_pools"][0]["maximum"], 24_576);
+        assert_eq!(
+            rank0["device_pools"][0]["max_bytes"],
+            2_752_512u64 * 24_576
+        );
+        assert_eq!(rank0["device_pools"][0]["memory"], "DEVICE");
+        assert_eq!(rank0["device_pools"][1]["name"], "aux_device_pool");
+        assert_eq!(rank0["device_pools"][1]["unit_bytes"], 1_048_576);
+        assert_eq!(rank0["device_pools"][1]["maximum"], 1_024);
+        assert_eq!(rank0["device_pools"][1]["max_bytes"], 1_048_576u64 * 1_024);
+        assert_eq!(rank0["async_transfers"][0]["name"], "tiered_moe");
+        assert_eq!(rank0["async_transfers"][0]["ring_capacity"], 1024);
+        assert_eq!(rank0["async_transfers"][0]["completion_slots"], 8192);
+        assert_eq!(rank0["tuning_graphs"][0]["name"], "tiered_moe_init");
+        assert_eq!(rank0["persistent_workers"][0]["graph"], "worker_graph");
+        assert_eq!(rank0["persistent_workers"][0]["worker_sm_count"], 2);
+        assert!(rank0.get("external_extents").is_none());
+
+        let extents = vec![pwire::ExternalExtentTable {
+            channel: "tiered_moe".into(),
+            directory: Some(pwire::PayloadUse {
+                slice: Some(pwire::PayloadSlice {
+                    payload_id: vec![1; 32],
+                    offset: 0,
+                    nbytes: 589_824,
+                }),
+                ..Default::default()
+            }),
+            segments: vec![
+                pwire::PayloadUse {
+                    slice: Some(pwire::PayloadSlice {
+                        payload_id: vec![2; 32],
+                        offset: 0,
+                        nbytes: 4_294_967_296,
+                    }),
+                    ..Default::default()
+                },
+                pwire::PayloadUse {
+                    slice: Some(pwire::PayloadSlice {
+                        payload_id: vec![3; 32],
+                        offset: 0,
+                        nbytes: 1_073_741_824,
+                    }),
+                    ..Default::default()
+                },
+            ],
+        }];
+        let ext_json = external_extents_json(&extents);
+        assert_eq!(ext_json[0]["channel"], "tiered_moe");
+        assert_eq!(ext_json[0]["segments"], 2);
+        assert_eq!(ext_json[0]["segment_bytes"], 5_368_709_120u64);
+        assert_eq!(ext_json[0]["directory_bytes"], 589_824u64);
+    }
+
+    #[test]
+    fn payload_and_logical_inspection_report_matching_rebuild_weights_counts() {
+        let make_view = |index: usize, offset: u64| pwire::PreparedWeightView {
+            name: format!("model.layers.{index}.mlp.weight.repeated_name_for_compression"),
+            group: "mlp.weights.shared_group".into(),
+            dtype: "float32".into(),
+            element_bytes: 4,
+            shape: vec![4],
+            stride: vec![1],
+            layout_type: "torch.Tensor".into(),
+            allocation: 0,
+            offset,
+            nbytes: 16,
+            packing: None,
+            sources: vec![],
+            padding: vec![],
+            statistics_domain: String::new(),
+        };
+        let make_tensor = |index: usize, offset: u64| wire::RebuildTensor {
+            name: format!("model.layers.{index}.mlp.weight.repeated_name_for_compression"),
+            dtype: "float32".into(),
+            element_bytes: 4,
+            shape: vec![4],
+            stride: vec![1],
+            layout_type: "torch.Tensor".into(),
+            storage: Some(wire::Reference {
+                allocation: "weights".into(),
+                offset,
+            }),
+        };
+
+        // Rank 0: inline catalog (2 tensors, 1 unavailable).
+        let rank0_views = vec![make_view(0, 0), make_view(1, 16)];
+        let rank0_unavailable = vec!["scratch.0".into()];
+        // Rank 1: zstd-compacted catalog (12 tensors, 2 unavailable) to exercise decompression.
+        let rank1_views: Vec<_> = (0..12).map(|i| make_view(i, (i as u64) * 16)).collect();
+        let rank1_unavailable = vec!["scratch.1".into(), "scratch.2".into()];
+        // Rank 2: empty catalog (0 tensors, 0 unavailable) with unfamiliar future version.
+        // Rank 3: absent catalog (null).
+
+        let make_logical_bundle = |rebuild_weights| wire::BundleIndex {
+            architecture: vec![12, 0],
+            allocations: vec![wire::Allocation {
+                name: "weights".into(),
+                nbytes: 4096,
+                alignment: 256,
+                memory: Memory::Device as i32,
+                ..Default::default()
+            }],
+            rebuild_weights,
+            ..Default::default()
+        };
+        let logical_index = wire::ModelIndex {
+            contract: Some(wire::ServingContract {
+                model_contract: Some(wire::ModelContract::default()),
+                ..Default::default()
+            }),
+            frontend: Some(wire::FrontendSettings::default()),
+            sampling_defaults: Some(wire::DefaultSamplingParameters::default()),
+            ranks: vec![
+                make_logical_bundle(Some(wire::RebuildWeights {
+                    version: 1,
+                    tensors: vec![make_tensor(0, 0), make_tensor(1, 16)],
+                    unavailable: rank0_unavailable.clone(),
+                })),
+                make_logical_bundle(Some(wire::RebuildWeights {
+                    version: 1,
+                    tensors: (0..12).map(|i| make_tensor(i, (i as u64) * 16)).collect(),
+                    unavailable: rank1_unavailable.clone(),
+                })),
+                make_logical_bundle(Some(wire::RebuildWeights {
+                    version: 99,
+                    tensors: vec![],
+                    unavailable: vec![],
+                })),
+                make_logical_bundle(None),
+            ],
+            ..Default::default()
+        };
+
+        let make_payload_rank = |rank: u32, prepared_weights| pwire::RankBody {
+            rank,
+            deployment_id: "sm120-tp4".into(),
+            allocations: vec![pwire::Allocation {
+                name: "weights".into(),
+                nbytes: 4096,
+                alignment: 256,
+                memory: Memory::Device as i32,
+                ..Default::default()
+            }],
+            prepared_weights,
+            ..Default::default()
+        };
+        let rank0 = make_payload_rank(
+            0,
+            Some(pwire::PreparedWeightCatalog {
+                version: 1,
+                views: rank0_views,
+                unavailable: rank0_unavailable.clone(),
+            }),
+        );
+        let mut rank1 = make_payload_rank(
+            1,
+            Some(pwire::PreparedWeightCatalog {
+                version: 1,
+                views: rank1_views,
+                unavailable: rank1_unavailable.clone(),
+            }),
+        );
+        crate::core::prepared_weights::compact(&mut rank1).unwrap();
+        assert!(rank1.prepared_weights.is_none());
+        assert!(rank1.compressed_prepared_weights.is_some());
+        let rank2 = make_payload_rank(
+            2,
+            Some(pwire::PreparedWeightCatalog {
+                version: 99,
+                views: vec![],
+                unavailable: vec![],
+            }),
+        );
+        let rank3 = make_payload_rank(3, None);
+
+        let payload_core = pwire::CoreBody {
+            format_version: 1,
+            frontend: Some(wire::FrontendSettings::default()),
+            sampling_defaults: Some(wire::DefaultSamplingParameters::default()),
+            ..Default::default()
+        };
+        let deployment = pwire::DeploymentBody {
+            deployment_id: "sm120-tp4".into(),
+            architecture: vec![12, 0],
+            tensor_parallel: 4,
+            contract: logical_index.contract.clone(),
+            ..Default::default()
+        };
+        let dummy_core = || Core {
+            resources: Default::default(),
+            architecture: [12, 0],
+            allocations: vec![crate::runtime_core::format::Allocation {
+                name: "weights".into(),
+                nbytes: 4096,
+                alignment: 256,
+                file: None,
+                data_spans: vec![],
+                relocations: vec![],
+                address: None,
+                memory: CoreMemory::Device,
+                sizing: None,
+                sources: vec![],
+            }],
+            modules: vec![],
+            functions: vec![],
+            graphs: vec![],
+            reservations: vec![],
+            execution: None,
+            context: crate::runtime_core::format::Context::default(),
+            events: vec![],
+            external_extents: vec![],
+            strided_initializers: vec![],
+        };
+        let payload_ranks = [rank0, rank1, rank2, rank3];
+        let cores = [dummy_core(), dummy_core(), dummy_core(), dummy_core()];
+        let locations = pwire::LocationSet::default();
+
+        // Default inspection: exact parity across all four ranks.
+        let logical_summary =
+            describe_index(&logical_index, InspectionOptions::default(), None).unwrap();
+        let payload_summary = describe_payload(
+            &payload_core,
+            &deployment,
+            &payload_ranks,
+            &cores,
+            &locations,
+            InspectionOptions::default(),
+        )
+        .unwrap();
+        for rank in 0..4 {
+            assert_eq!(
+                payload_summary["ranks"][rank]["rebuild_weights"],
+                logical_summary["ranks"][rank]["rebuild_weights"],
+                "rank {rank} rebuild_weights summary mismatch"
+            );
+        }
+        assert_eq!(
+            payload_summary["ranks"][0]["rebuild_weights"],
+            json!({"version": 1, "tensors": 2, "unavailable": 1})
+        );
+        assert_eq!(
+            payload_summary["ranks"][1]["rebuild_weights"],
+            json!({"version": 1, "tensors": 12, "unavailable": 2})
+        );
+        assert_eq!(
+            payload_summary["ranks"][2]["rebuild_weights"],
+            json!({"version": 99, "tensors": 0, "unavailable": 0})
+        );
+        assert!(payload_summary["ranks"][3]["rebuild_weights"].is_null());
+
+        // --all inspection: full PreparedWeightCatalog for inline and compressed ranks.
+        let payload_all = describe_payload(
+            &payload_core,
+            &deployment,
+            &payload_ranks,
+            &cores,
+            &locations,
+            InspectionOptions {
+                all: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(payload_all["ranks"][0]["rebuild_weights"]["version"], 1);
+        assert_eq!(
+            payload_all["ranks"][0]["rebuild_weights"]["views"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            payload_all["ranks"][0]["rebuild_weights"]["unavailable"],
+            json!(["scratch.0"])
+        );
+        assert_eq!(payload_all["ranks"][1]["rebuild_weights"]["version"], 1);
+        assert_eq!(
+            payload_all["ranks"][1]["rebuild_weights"]["views"]
+                .as_array()
+                .unwrap()
+                .len(),
+            12
+        );
+        assert_eq!(
+            payload_all["ranks"][0]["rebuild_weights"]["views"][0]["name"],
+            "model.layers.0.mlp.weight.repeated_name_for_compression"
+        );
+        assert_eq!(
+            payload_all["ranks"][0]["rebuild_weights"]["views"][0]["offset"],
+            0
+        );
+        assert_eq!(
+            payload_all["ranks"][1]["rebuild_weights"]["views"][1]["name"],
+            "model.layers.1.mlp.weight.repeated_name_for_compression"
+        );
+        assert_eq!(
+            payload_all["ranks"][1]["rebuild_weights"]["views"][1]["offset"],
+            16
+        );
+        assert_eq!(
+            payload_all["ranks"][1]["rebuild_weights"]["unavailable"],
+            json!(["scratch.1", "scratch.2"])
+        );
+        assert_eq!(payload_all["ranks"][2]["rebuild_weights"]["version"], 99);
+        assert_eq!(
+            payload_all["ranks"][2]["rebuild_weights"]["views"],
+            json!([])
+        );
+        assert!(payload_all["ranks"][3]["rebuild_weights"].is_null());
+
+        // Corrupted compressed prepared_weights fails loudly instead of silently reporting null.
+        let mut corrupt = make_payload_rank(0, None);
+        corrupt.compressed_prepared_weights = Some(pwire::CompressedPreparedWeightCatalog {
+            zstd: vec![0xff, 0x00, 0xaa],
+            decoded_nbytes: 64,
+        });
+        let corrupt_err = payload_rebuild_weights_json(&corrupt, InspectionOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            corrupt_err.contains("decode prepared weight catalog"),
+            "unexpected corrupt catalog error: {corrupt_err}"
+        );
+
+        // Conflicting inline + compressed catalogs must also fail loudly.
+        let mut conflicting = payload_ranks[0].clone();
+        conflicting.compressed_prepared_weights =
+            payload_ranks[1].compressed_prepared_weights.clone();
+        let conflict_err = payload_rebuild_weights_json(&conflicting, InspectionOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            conflict_err.contains("both inline and compressed prepared weight catalogs"),
+            "unexpected conflicting catalog error: {conflict_err}"
+        );
+    }
+
+    #[test]
+    fn payload_description_exposes_3d_strided_fields_and_external_repository_hints() {
+        let payload_id = vec![0x42u8; 32];
+        let locations = pwire::LocationSet {
+            version: 1,
+            locations: vec![pwire::PayloadLocation {
+                payload_id: payload_id.clone(),
+                file: "weights/shard-00/group-000.safetensors".into(),
+                tensor: "flare.payload".into(),
+                external_repository_id: 2,
+            }],
+            available_deployments: vec!["sm120-tp1".into()],
+            external_repositories: vec![pwire::ExternalRepositoryHint {
+                id: 2,
+                repository: "org/weights--v2".into(),
+                commit_sha: "0123456789abcdef0123456789abcdef01234567".into(),
+            }],
+        };
+        let rank_body = pwire::RankBody {
+            rank: 0,
+            deployment_id: "sm120-tp1".into(),
+            initializers: vec![pwire::Initializer {
+                allocation: "w0".into(),
+                destination_offset: 0,
+                source: Some(pwire::PayloadUse {
+                    slice: Some(pwire::PayloadSlice {
+                        payload_id: payload_id.clone(),
+                        offset: 0,
+                        nbytes: 128,
+                    }),
+                    role: pwire::PayloadRole::Weights as i32,
+                }),
+            }],
+            strided_initializers: vec![pwire::StridedInitializer {
+                source: Some(pwire::PayloadUse {
+                    slice: Some(pwire::PayloadSlice {
+                        payload_id: payload_id.clone(),
+                        offset: 128,
+                        nbytes: 1024,
+                    }),
+                    role: pwire::PayloadRole::Weights as i32,
+                }),
+                record_stride: 256,
+                record_count: 4,
+                fields: vec![pwire::StridedField {
+                    allocation: "w1".into(),
+                    destination_offset: 32,
+                    destination_stride: 512,
+                    source_offset: 0,
+                    nbytes: 32,
+                    inner_count: 8,
+                    inner_source_stride: 32,
+                    inner_destination_stride: 64,
+                }],
+            }],
+            ..Default::default()
+        };
+
+        let init_json = initializer_detail(&rank_body, &locations);
+        assert_eq!(init_json.len(), 1);
+        assert_eq!(init_json[0]["external_repository_id"], 2);
+        assert_eq!(init_json[0]["file"], "weights/shard-00/group-000.safetensors");
+
+        let strided_json = strided_initializer_detail(&rank_body, &locations);
+        assert_eq!(strided_json.len(), 1);
+        assert_eq!(strided_json[0]["external_repository_id"], 2);
+        assert_eq!(strided_json[0]["fields"][0]["inner_count"], 8);
+        assert_eq!(strided_json[0]["fields"][0]["inner_source_stride"], 32);
+        assert_eq!(strided_json[0]["fields"][0]["inner_destination_stride"], 64);
+
+        let ext_repos = external_repositories_json(&locations);
+        assert_eq!(ext_repos.len(), 1);
+        assert_eq!(ext_repos[0]["id"], 2);
+        assert_eq!(ext_repos[0]["repository"], "org/weights--v2");
+        assert_eq!(
+            ext_repos[0]["commit_sha"],
+            "0123456789abcdef0123456789abcdef01234567"
+        );
     }
 }

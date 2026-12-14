@@ -4,13 +4,17 @@
 
 > **Coding agents:** skip this README and read [AGENTS.md](AGENTS.md) directly.
 
-Hyperflare is a local inference server for NVIDIA SM120/SM121 GPUs, built for
+Hyperflare is a local inference server for NVIDIA SM103/SM120/SM121 GPUs, built for
 long conversations, coding agents, and repeated tool use. Its goal is to make
 the memory, bandwidth, and compute in workstations and compact systems such
 as DGX Spark go further, while keeping generation responsive.
 
 This is a research prototype, and is made available via open-source to enable
 technical collaboration and collect early feedback.
+
+**Run a prepared model:** follow the [serving quickstart](QUICKSTART.md) for a
+single machine or a cluster managed through Orbit. Serving requires no Python
+or Ignition.
 
 The design rests on a few principles:
 
@@ -44,13 +48,15 @@ will never be, a replacement for production inference engines like vLLM.
 Think of Hyperflare as a specialized option when its hardware and model coverage
 fit your machine.
 
-Start with [model preparation and serving](docs/model-preparation.md) and the
-official model recipes in
+To prepare a core from a checkpoint, follow [model preparation](docs/model-preparation.md)
+and the official model recipes in
 [local-inference-lab/hyperflare-recipes](https://github.com/local-inference-lab/hyperflare-recipes).
 For native Windows development and serving prebuilt model cores, follow
 [Windows serving](docs/windows.md#build-and-test-on-windows).
-See the [CLI guide](docs/cli-design.md) for configuration and the
-[core design](docs/core-design.md) for the architectural reasoning.
+See the [CLI guide](docs/cli-design.md) for configuration, the
+[core principles](docs/core-principles.md) for the architectural boundary, and
+[runtime core design](docs/runtime-core-design.md) and
+[GPU prefix cache](docs/gpu-prefix-cache.md) for runtime architecture.
 
 ## Licensing and contributions
 

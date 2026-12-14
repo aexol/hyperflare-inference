@@ -41,9 +41,8 @@ def layout(**overrides):
             source, name = b["source"], b["buffer"]
             width = {p.SAMPLING_PARAMETERS: 6, p.EOS_TOKEN_IDS: 8, p.LIVE_STATE_ROWS: 8,
                      p.PROMPT_HISTOGRAM: values["vocabulary"], p.GRAMMAR_MASK: -(-values["vocabulary"] // 32),
-                     p.PAGE_TABLE: values["table_width"], p.COPY_TOKEN_IDS: 7,
-                     p.COPY_GRAMMAR_MASK: 8 * -(-values["vocabulary"] // 32), p.PROMPT_POSITION: 3}.get(source, 1)
-            dtype = np.float32 if source == p.SAMPLING_PARAMETERS else np.int64 if name in _INT64 or name.startswith("copy_") and source in (p.COPY_TOKEN_IDS, p.COPY_CONSUMED_TOKENS, p.COPY_GENERATION) or source == p.PROMPT_POSITION else np.int32
+                     p.PAGE_TABLE: values["table_width"], p.PROMPT_POSITION: 3}.get(source, 1)
+            dtype = np.float32 if source == p.SAMPLING_PARAMETERS else np.int64 if name in _INT64 or source == p.PROMPT_POSITION else np.int32
             rows = values["prefill_chunk"] if b["indexing"] == p.PACKED_TOKEN else values["capacity"]
             shape = (1,) if b["indexing"] == p.SCALAR else (rows, width) if width > 1 else (rows,)
             if name not in specs or np.prod(shape) > np.prod(specs[name][1]):
@@ -596,9 +595,9 @@ def test_layout_reads_complete_catalog_and_retains_all_c32_p128_shapes():
                             for name, bindings in fixture.bindings.items()]))
     actual = Layout.of(SimpleNamespace(server_config=config, buffers=buffers,
                                        signatures=signatures, max_active=32))
-    assert actual.graphs == graphs and len(actual.packed_shapes) == len(shapes) == 51
+    assert actual.graphs == graphs and len(actual.packed_shapes) == len(shapes) == 40
     assert all(lag == 1 for lag in actual.completion_cursors.values())
-    assert len(actual.confidence_widths) == 42
+    assert len(actual.confidence_widths) == 33
     scheduler = Scheduler(actual, prefix_cache=False)
     requests = [request(i, [10, 11], limit=20) for i in range(32)]
     for current in requests:
@@ -993,3 +992,33 @@ def test_direct_core_parameter_destination_buffer_validation():
     with pytest.raises(ValueError, match="one named FP32 value per request row"):
         Layout.of(model(opaque, True))
     assert "request_alpha" not in Layout.of(model(opaque, False)).buffer_contiguity
+
+
+def test_wire_fp32_binary32_boundaries_and_type_gate():
+    import math
+
+    from ignition.preparation.contract import wire_fp32
+
+    f32_max = float(np.finfo(np.float32).max)
+    assert math.copysign(1.0, wire_fp32(-0.0)) == 1.0
+    assert wire_fp32(f32_max) == f32_max
+    assert wire_fp32(2**-149) == float(np.float32(2**-149))
+    assert wire_fp32(-(2**-149)) == float(np.float32(-(2**-149)))
+    assert wire_fp32(3 * 2**-150) == float(np.float32(3 * 2**-150))
+    assert wire_fp32(1.0 + 2**-24) == float(np.float32(1.0 + 2**-24))
+    assert wire_fp32(np.float64(0.5)) == 0.5
+    for invalid in (
+        True,
+        False,
+        np.float32(0.5),
+        np.int64(1),
+        float("nan"),
+        float("inf"),
+        float("-inf"),
+        math.nextafter(f32_max, math.inf),
+        10**400,
+        2**-150,
+        -(2**-150),
+    ):
+        with pytest.raises(ValueError):
+            wire_fp32(invalid)

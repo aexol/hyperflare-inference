@@ -5,12 +5,19 @@
 
 //! Completed speculative forecasts and unified captured generation rounds.
 
-use super::{policy::{Candidate, bits}, utility::{LaneValue, ValueRate, best_cohort}, *};
+use super::{policy::{Candidate, CurveCache, bits}, utility::{LaneValue, ValueRate, best_cohort}, *};
 
-const POPULATION_WEIGHT: f32 = 1.0 / 64.0;
+#[cfg(test)]
+thread_local! {
+    /// Powered speculative curve evaluations on this thread, for tests that bound planning work.
+    pub(super) static CURVE_EVALUATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+const POPULATION_PRIOR_WEIGHT: f32 = 4.0;
+const POPULATION_MAX_WEIGHT: f32 = 64.0;
 const CALIBRATION_PRIOR_WEIGHT: f64 = 4.0;
 const POPULATION_CALIBRATION_MAX_WEIGHT: f64 = 64.0;
-const CALIBRATION_FACTOR_MAX: f64 = 2.0;
+const CALIBRATION_FACTOR_MAX: f64 = 4.0;
 const REQUEST_CALIBRATION_PRIOR_WEIGHT: f64 = 2.0;
 const REQUEST_CALIBRATION_MAX_WEIGHT: f64 = 32.0;
 const REQUEST_CALIBRATION_HALF_LIFE: f64 = 128.0;
@@ -24,19 +31,26 @@ struct DepthCalibration {
     realized: f64,
     predicted: f64,
     weight: f64,
+    observed: bool,
 }
 
 impl DepthCalibration {
     fn new(prior: f64) -> Self {
-        Self { realized: prior, predicted: prior, weight: CALIBRATION_PRIOR_WEIGHT }
+        Self { realized: prior, predicted: prior, weight: CALIBRATION_PRIOR_WEIGHT, observed: false }
     }
 
-    fn observe(&mut self, realized: f64, predicted: f64) {
+    fn observe_weighted(&mut self, realized: f64, predicted: f64, sample_weight: f64) {
         debug_assert!(realized.is_finite() && (0.0..=1.0).contains(&realized));
         debug_assert!(predicted.is_finite() && (0.0..=1.0).contains(&predicted));
-        self.weight = (self.weight + 1.0).min(POPULATION_CALIBRATION_MAX_WEIGHT);
-        self.realized += (realized - self.realized) / self.weight;
-        self.predicted += (predicted - self.predicted) / self.weight;
+        debug_assert!(sample_weight.is_finite() && (0.0..=1.0).contains(&sample_weight));
+        if sample_weight <= 1e-6 {
+            return;
+        }
+        self.weight = (self.weight + sample_weight).min(POPULATION_CALIBRATION_MAX_WEIGHT);
+        let alpha = sample_weight / self.weight;
+        self.realized += alpha * (realized - self.realized);
+        self.predicted += alpha * (predicted - self.predicted);
+        self.observed = true;
     }
 
     fn factor(self) -> f64 {
@@ -48,7 +62,7 @@ impl DepthCalibration {
     }
 }
 
-/// Request-local aged per-depth verification calibration shrunk toward the global prior.
+/// Request-local aged per-step verification calibration shrunk toward the global prior.
 #[derive(Clone, Copy)]
 struct RequestCalibration {
     realized: f64,
@@ -75,30 +89,35 @@ impl RequestCalibration {
         base * Self::decay(generated, self.observed_at)
     }
 
-    fn factor(self, global: DepthCalibration) -> f64 {
+    fn local_factor(self) -> Option<f64> {
         if self.weight == 0.0 {
-            global.factor()
+            None
         } else if self.predicted > 1e-6 {
-            (self.realized / self.predicted).clamp(0.0, CALIBRATION_FACTOR_MAX)
+            Some((self.realized / self.predicted).clamp(0.0, CALIBRATION_FACTOR_MAX))
         } else {
-            1.0
+            Some(1.0)
         }
     }
 
-    fn observe(&mut self, realized: f64, predicted: f64, generated: u32, global: DepthCalibration) {
+    fn observe(&mut self, realized: f64, predicted: f64, sample_weight: f64, generated: u32, prior_factor: f64) {
         debug_assert!(realized.is_finite() && (0.0..=1.0).contains(&realized));
         debug_assert!(predicted.is_finite() && (0.0..=1.0).contains(&predicted));
+        debug_assert!(sample_weight.is_finite() && (0.0..=1.0).contains(&sample_weight));
+        if sample_weight <= 1e-6 {
+            return;
+        }
         let aged = if self.weight == 0.0 {
             let anchor = predicted.max(REQUEST_CALIBRATION_ANCHOR_FLOOR);
             self.predicted = anchor;
-            self.realized = (anchor * global.factor()).clamp(0.0, 1.0);
+            self.realized = (anchor * prior_factor).clamp(0.0, 1.0);
             REQUEST_CALIBRATION_PRIOR_WEIGHT * Self::decay(generated, self.observed_at)
         } else {
             self.weight_at(generated)
         };
-        self.weight = (aged + 1.0).min(REQUEST_CALIBRATION_MAX_WEIGHT);
-        self.realized += (realized - self.realized) / self.weight;
-        self.predicted += (predicted - self.predicted) / self.weight;
+        self.weight = (aged + sample_weight).min(REQUEST_CALIBRATION_MAX_WEIGHT);
+        let alpha = sample_weight / self.weight;
+        self.realized += alpha * (realized - self.realized);
+        self.predicted += alpha * (predicted - self.predicted);
         self.observed_at = generated;
     }
 }
@@ -275,19 +294,38 @@ impl Forecast {
         }
     }
 
+    fn prior_calibration_factor(&self, depth: usize, global: &[DepthCalibration]) -> f64 {
+        if let Some(entry) = global.get(depth).filter(|entry| entry.observed) {
+            return entry.factor();
+        }
+        // Unobserved deeper prefixes inherit the deepest verified step's calibration
+        // rather than defaulting to unity, preventing upward drift when shallow shapes run.
+        for prev in (0..depth).rev() {
+            if let Some(factor) = self.calibration.get(prev).and_then(|entry| entry.local_factor()) {
+                return factor;
+            }
+            if let Some(entry) = global.get(prev).filter(|entry| entry.observed) {
+                return entry.factor();
+            }
+        }
+        global.get(depth).map_or(1.0, |entry| entry.factor())
+    }
+
     fn calibration_factor(&self, depth: usize, global: &[DepthCalibration]) -> f64 {
-        let global_entry = global.get(depth).copied().unwrap_or(DepthCalibration::new(1.0));
-        self.calibration.get(depth).map_or_else(|| global_entry.factor(), |entry| entry.factor(global_entry))
+        if let Some(factor) = self.calibration.get(depth).and_then(|entry| entry.local_factor()) {
+            return factor;
+        }
+        self.prior_calibration_factor(depth, global)
     }
 
     fn calibration_information(&self, depth: usize, generated: u32) -> f64 {
         self.calibration.get(depth).map_or(REQUEST_CALIBRATION_PRIOR_WEIGHT, |entry| entry.information_at(generated))
     }
 
-    fn observe_calibration(&mut self, depth: usize, realized: f64, predicted: f64, generated: u32, global: &[DepthCalibration]) {
+    fn observe_calibration(&mut self, depth: usize, realized: f64, predicted: f64, sample_weight: f64, generated: u32, global: &[DepthCalibration]) {
+        let prior = self.prior_calibration_factor(depth, global);
         if let Some(entry) = self.calibration.get_mut(depth) {
-            let global_entry = global.get(depth).copied().unwrap_or(DepthCalibration::new(1.0));
-            entry.observe(realized, predicted, generated, global_entry);
+            entry.observe(realized, predicted, sample_weight, generated, prior);
         }
     }
 }
@@ -295,38 +333,92 @@ impl Forecast {
 pub(super) struct Forecasts {
     requests: [Option<Forecast>; REQUEST_LANES],
     pub(super) population: Vec<f32>,
+    population_weight: Vec<f32>,
     calibration: Vec<DepthCalibration>,
     surplus: SurplusHistory,
 }
 
 impl Forecasts {
     pub(super) fn new(token_capacity: usize) -> Self {
-        let population: Vec<f32> = (0..token_capacity - 1)
+        let depths = token_capacity - 1;
+        let population: Vec<f32> = (0..depths)
             .map(|i| 0.5f32.powi(i as i32 + 1)).collect();
-        let calibration = population.iter().map(|&p| DepthCalibration::new(f64::from(p))).collect();
+        let population_weight = vec![POPULATION_PRIOR_WEIGHT; depths];
+        let calibration = vec![DepthCalibration::new(0.5); depths];
         Self {
             requests: std::array::from_fn(|_| None),
             population,
+            population_weight,
             calibration,
             surplus: SurplusHistory::new(),
         }
     }
 
-    /// Moves the mean survival of the prefix at `depth` toward one observed value.
+    /// Moves the mean survival of the prefix at `depth` toward one observed value,
+    /// warming up from `POPULATION_PRIOR_WEIGHT` to `POPULATION_MAX_WEIGHT`.
     pub(super) fn observe_population(&mut self, depth: usize, prefix: f32) {
         debug_assert!(prefix.is_finite() && (0.0..=1.0).contains(&prefix));
-        self.population[depth] += POPULATION_WEIGHT * (prefix - self.population[depth]);
+        let weight = (self.population_weight[depth] + 1.0).min(POPULATION_MAX_WEIGHT);
+        self.population_weight[depth] = weight;
+        self.population[depth] += (prefix - self.population[depth]) / weight;
     }
 
-    /// Calibrates raw GPU prefix confidence against realized verification outcomes at `depth`.
+    /// Updates the host population prior along the conditional per-step chain rule from
+    /// one lane's observed cumulative prefix survivals, keeping deeper unobserved prefixes
+    /// proportional to observed shallower acceptance.
+    pub(super) fn observe_population_row(&mut self, observed: &[(usize, f64)]) {
+        if observed.is_empty() {
+            return;
+        }
+        let len = self.population.len();
+        let mut conditional = Vec::with_capacity(len);
+        let mut prev_pop = 1.0f64;
+        for &p in &self.population {
+            let target = f64::from(p).clamp(0.0, prev_pop);
+            conditional.push(if prev_pop > 1e-6 { (target / prev_pop).clamp(0.0, 1.0) } else { 0.0 });
+            prev_pop = target;
+        }
+        let mut prev_realized = 1.0f64;
+        for &(depth, realized) in observed {
+            let sample_weight = prev_realized.clamp(0.0, 1.0);
+            if sample_weight > 1e-6 {
+                let cond = (realized / sample_weight).clamp(0.0, 1.0);
+                let weight = (f64::from(self.population_weight[depth]) + sample_weight)
+                    .min(f64::from(POPULATION_MAX_WEIGHT));
+                self.population_weight[depth] = weight as f32;
+                conditional[depth] += sample_weight * (cond - conditional[depth]) / weight;
+            }
+            prev_realized = realized.clamp(0.0, prev_realized);
+        }
+        let mut survival = 1.0f64;
+        for (dst, cond) in self.population.iter_mut().zip(conditional) {
+            survival *= cond.clamp(0.0, 1.0);
+            *dst = survival as f32;
+        }
+    }
+
+    /// Calibrates raw per-step GPU confidence against realized conditional survival at `depth`.
+    #[cfg(test)]
     pub(super) fn observe_calibration(&mut self, depth: usize, realized: f64, predicted: f64) {
+        self.observe_calibration_weighted(depth, realized, predicted, 1.0);
+    }
+
+    pub(super) fn observe_calibration_weighted(&mut self, depth: usize, realized: f64, predicted: f64, sample_weight: f64) {
         if let Some(entry) = self.calibration.get_mut(depth) {
-            entry.observe(realized, predicted);
+            entry.observe_weighted(realized, predicted, sample_weight);
         }
     }
 
     #[cfg(test)]
     pub(super) fn calibration_factor(&self, depth: usize) -> f64 {
+        if let Some(entry) = self.calibration.get(depth).filter(|entry| entry.observed) {
+            return entry.factor();
+        }
+        for prev in (0..depth).rev() {
+            if let Some(entry) = self.calibration.get(prev).filter(|entry| entry.observed) {
+                return entry.factor();
+            }
+        }
         self.calibration.get(depth).map_or(1.0, |entry| entry.factor())
     }
 
@@ -394,19 +486,30 @@ impl RequestScheduler {
     }
 
     pub(super) fn pending_token_ceiling(&self, handle: RequestHandle) -> usize {
-        self.submissions.values().map(|submission| submission.lanes.iter()
-            .filter(|lane| lane.request == handle)
-            .map(|lane| submission.lane_advance_ceiling(lane)).sum::<usize>()).sum()
+        self.submissions
+            .values()
+            .filter_map(|submission| submission.as_text())
+            .map(|submission| {
+                submission
+                    .lanes
+                    .iter()
+                    .filter(|lane| lane.request == handle)
+                    .map(|lane| submission.lane_advance_ceiling(lane))
+                    .sum::<usize>()
+            })
+            .sum()
     }
 
     pub(super) fn speculative_curve(&self, request: &LiveRequest, optimistic: bool) -> Vec<f64> {
-        if self.proposal_source == speculation::ProposalSource::Mtp && self.gpu_confidence() {
+        if self.gpu_confidence() {
             let forecast = self.forecasts.requests[request.handle.slot as usize].as_ref()
                 .filter(|forecast| forecast.request == request.handle)
                 .cloned().unwrap_or_else(|| Forecast::new(request.handle, &self.forecasts.population, request.generated_tokens));
+            let mut cumulative_factor = 1.0f64;
             let mut bound = 1.0f64;
             forecast.prefixes.iter().enumerate().map(|(depth, estimate)| {
-                let calibrated = estimate.mean() * forecast.calibration_factor(depth, &self.forecasts.calibration);
+                cumulative_factor *= forecast.calibration_factor(depth, &self.forecasts.calibration);
+                let calibrated = estimate.mean() * cumulative_factor;
                 let value = if optimistic {
                     let info = estimate.weight_at(request.generated_tokens)
                         .min(forecast.calibration_information(depth, request.generated_tokens));
@@ -418,7 +521,7 @@ impl RequestScheduler {
                 bound
             }).collect()
         } else {
-            request.acceptance.curve(self.proposal_source, request.generated_tokens, optimistic)
+            request.acceptance.curve(request.generated_tokens, optimistic)
         }
     }
 
@@ -473,8 +576,14 @@ impl RequestScheduler {
             if mask & (1 << slot) == 0 { return Vec::new(); }
             let request = self.slots[slot].request.as_ref().unwrap();
             if gpu { self.speculative_curve(request, optimistic) }
-            else { request.acceptance.curve(self.proposal_source, request.generated_tokens, optimistic)
-                .into_iter().map(|probability| probability.powf(self.policy.adaptive_verification_alpha) * values[slot].output_token).collect() }
+            else {
+                let alpha = self.policy.adaptive_verification_alpha;
+                request.acceptance.curve(request.generated_tokens, optimistic)
+                    .into_iter().map(|probability| {
+                        let powered = if alpha == 1.0 { probability } else { probability.powf(alpha) };
+                        powered * values[slot].output_token
+                    }).collect()
+            }
         });
         let mut positions = Vec::new();
         for slot in bits(mask) {
@@ -496,8 +605,13 @@ impl RequestScheduler {
         for &slot in available {
             let request = self.slots[slot].request.as_ref().unwrap();
             let limit = self.speculative_tokens(request, width.min(drafts + 1));
-            probabilities[slot] = request.acceptance.curve(self.proposal_source, request.generated_tokens, optimistic)
-                .into_iter().map(|probability| probability.powf(self.policy.adaptive_verification_alpha)).collect();
+            let alpha = self.policy.adaptive_verification_alpha;
+            let curve = request.acceptance.curve(request.generated_tokens, optimistic);
+            probabilities[slot] = if alpha == 1.0 {
+                curve
+            } else {
+                curve.into_iter().map(|probability| probability.powf(alpha)).collect()
+            };
             for position in 0..limit.saturating_sub(1) {
                 scores.push((probabilities[slot][position] * values[slot].output_token, position, slot));
             }
@@ -514,10 +628,10 @@ impl RequestScheduler {
 
     pub(super) fn speculative_information(&self, request: &LiveRequest, depth: usize) -> f64 {
         self.forecasts.requests[request.handle.slot as usize].as_ref().filter(|forecast| forecast.request == request.handle)
-            .map_or_else(|| request.acceptance.information(self.proposal_source, depth, request.generated_tokens),
+            .map_or_else(|| request.acceptance.information(depth, request.generated_tokens),
                 |forecast| {
                     let info = forecast.prefixes[depth].weight_at(request.generated_tokens);
-                    if self.proposal_source == speculation::ProposalSource::Mtp && self.gpu_confidence() {
+                    if self.gpu_confidence() {
                         info.min(forecast.calibration_information(depth, request.generated_tokens))
                     } else {
                         info
@@ -529,13 +643,25 @@ impl RequestScheduler {
         self.proposal_forecast_tokens(request, width, false)
     }
 
-    fn proposal_forecast_tokens(&self, request: &LiveRequest, width: usize, optimistic: bool) -> f64 {
+    pub(super) fn proposal_forecast_tokens(&self, request: &LiveRequest, width: usize, optimistic: bool) -> f64 {
+        if width <= 1 {
+            return f64::from(width != 0);
+        }
         forecast_tokens(&self.powered_curve(request, optimistic), width)
     }
 
     /// Prefix survival raised to the adaptive verification exponent.
     pub(super) fn powered_curve(&self, request: &LiveRequest, optimistic: bool) -> Vec<f64> {
-        self.speculative_curve(request, optimistic).into_iter().map(|p| p.powf(self.policy.adaptive_verification_alpha)).collect()
+        #[cfg(test)]
+        CURVE_EVALUATIONS.set(CURVE_EVALUATIONS.get() + 1);
+        let curve = self.speculative_curve(request, optimistic);
+        if self.policy.adaptive_verification_alpha == 1.0 {
+            return curve;
+        }
+        curve
+            .into_iter()
+            .map(|p| p.powf(self.policy.adaptive_verification_alpha))
+            .collect()
     }
 
     pub(super) fn speculative_duration(&self, request: &LiveRequest, batch: usize, width: usize) -> Option<u64> {
@@ -555,7 +681,7 @@ impl RequestScheduler {
         // A model that does not report GPU confidence feeds the population from host estimates instead.
         let gpu_confidence = self.gpu_confidence();
         let mut round_cal = if gpu_confidence {
-            vec![(0.0f64, 0.0f64, 0usize); self.forecasts.calibration.len()]
+            vec![(0.0f64, 0.0f64, 0.0f64, 0usize); self.forecasts.calibration.len()]
         } else {
             Vec::new()
         };
@@ -579,8 +705,12 @@ impl RequestScheduler {
                 .unwrap_or_else(|| Forecast::new(lane.request, &self.forecasts.population, generated));
             let depth_limit = lane.tokens.saturating_sub(1).min(step.draft_tokens);
             let cal_factors = if gpu_confidence && depth_limit >= 1 {
+                let mut cumulative_factor = 1.0f64;
                 (0..depth_limit)
-                    .map(|depth| forecast.calibration_factor(depth, &self.forecasts.calibration))
+                    .map(|depth| {
+                        cumulative_factor *= forecast.calibration_factor(depth, &self.forecasts.calibration);
+                        cumulative_factor
+                    })
                     .collect::<Vec<_>>()
             } else {
                 Vec::new()
@@ -600,12 +730,13 @@ impl RequestScheduler {
             } else {
                 Vec::new()
             };
-            let mut predicted_prefixes = Vec::with_capacity(depth_limit);
+            let mut step_confidences = Vec::with_capacity(depth_limit);
             let mut prefix = 1.0f32;
             let mut actual_bound = 1.0f64;
             for depth in 0..depth_limit {
-                prefix *= confidence[row][depth];
-                predicted_prefixes.push(prefix);
+                let step_c = confidence[row][depth];
+                step_confidences.push(step_c);
+                prefix *= step_c;
                 if !host_pred.is_empty() {
                     let calibrated = f64::from(prefix) * cal_factors[depth];
                     actual_bound = actual_bound.min(calibrated.clamp(0.0, 1.0));
@@ -618,28 +749,42 @@ impl RequestScheduler {
                 self.forecasts.observe_surplus(actual_cal, std::mem::take(&mut host_pred));
             }
             if gpu_confidence {
+                let mut prev_realized = 1.0f64;
                 for &(_, depth, realized) in row_realized {
-                    if let Some(&predicted) = predicted_prefixes.get(depth) {
-                        let pred = f64::from(predicted);
-                        forecast.observe_calibration(depth, realized, pred, generated, &self.forecasts.calibration);
-                        if let Some(acc) = round_cal.get_mut(depth) {
-                            acc.0 += realized;
-                            acc.1 += pred;
-                            acc.2 += 1;
+                    if let Some(&step_c) = step_confidences.get(depth) {
+                        let sample_weight = prev_realized.clamp(0.0, 1.0);
+                        if sample_weight > 1e-6 {
+                            let cond_realized = (realized / sample_weight).clamp(0.0, 1.0);
+                            let cond_pred = f64::from(step_c).clamp(0.0, 1.0);
+                            forecast.observe_calibration(
+                                depth, cond_realized, cond_pred, sample_weight, generated, &self.forecasts.calibration,
+                            );
+                            if let Some(acc) = round_cal.get_mut(depth) {
+                                acc.0 += sample_weight * cond_realized;
+                                acc.1 += sample_weight * cond_pred;
+                                acc.2 += sample_weight;
+                                acc.3 += 1;
+                            }
                         }
+                        prev_realized = realized;
                     }
                 }
             }
             self.forecasts.requests[lane.request.slot as usize] = Some(forecast);
         }
         // Update the global calibration prior once per completed round using the round's
-        // mean realized and predicted survival across contributing lanes, so a single
-        // correlated large-batch dip cannot overwrite the population prior in one step.
+        // survival-weighted conditional realized and predicted probabilities across contributing
+        // lanes, so a single correlated large-batch dip cannot overwrite the prior in one step.
         if gpu_confidence {
-            for (depth, (sum_real, sum_pred, count)) in round_cal.into_iter().enumerate() {
-                if count > 0 {
-                    let denom = count as f64;
-                    self.forecasts.observe_calibration(depth, sum_real / denom, sum_pred / denom);
+            for (depth, (sum_real, sum_pred, sum_w, count)) in round_cal.into_iter().enumerate() {
+                if count > 0 && sum_w > 1e-6 {
+                    let round_w = (sum_w / count as f64).clamp(0.0, 1.0);
+                    self.forecasts.observe_calibration_weighted(
+                        depth,
+                        (sum_real / sum_w).clamp(0.0, 1.0),
+                        (sum_pred / sum_w).clamp(0.0, 1.0),
+                        round_w,
+                    );
                 }
             }
         }
@@ -711,11 +856,19 @@ impl RequestScheduler {
         Some(Candidate { host_lengths: Some(host_lengths), draft_tokens: shape.drafts, kind: GraphKind::Speculative,
             mask, batch: shape.batch, capacity: shape.width, packed_token_capacity: shape.tokens,
             prefill_capacity: 0, prefill_slot: None, work: 0, duration_ns: shape.nanos,
-            rate: ValueRate::new(shape.nanos, value, age), feedback: false })
+            rate: ValueRate::new(shape.nanos, value, age), feedback: false, cold_seed_prefill: false })
     }
 
+    #[cfg(test)]
     pub(super) fn packed_round_candidates(&self, output: &mut Vec<Candidate>,
         values: &[LaneValue; REQUEST_LANES], age: f64, optimistic: bool) {
+        let mut curves = CurveCache::new(optimistic);
+        self.packed_round_candidates_with_curves(output, values, age, optimistic, &mut curves);
+    }
+
+    /// Price packed speculative rounds while reusing per-lane powered curves for the same `optimistic` mode.
+    pub(super) fn packed_round_candidates_with_curves(&self, output: &mut Vec<Candidate>,
+        values: &[LaneValue; REQUEST_LANES], age: f64, optimistic: bool, curves: &mut CurveCache) {
         let available: Vec<_> = self.slots.iter().enumerate().filter_map(|(slot, entry)| {
             let request = entry.request.as_ref()?;
             (request.phase == RequestPhase::Decode && self.eligible(request)).then_some(slot)
@@ -723,8 +876,6 @@ impl RequestScheduler {
         let mut forecasts = HashMap::new();
         let mut fixed_prefixes = HashMap::new();
         let mut host_rankings = HashMap::new();
-        // Lane forecasts stay fixed while shapes compete; evaluate each at most once.
-        let mut curves: [Option<Vec<f64>>; REQUEST_LANES] = std::array::from_fn(|_| None);
         let mut order = Vec::with_capacity(available.len());
         let mut frontier = std::collections::BinaryHeap::new();
         for shape in self.costs.packed_round_shapes() {
@@ -737,7 +888,7 @@ impl RequestScheduler {
                         let request = self.slots[slot].request.as_ref().unwrap();
                         let length = self.speculative_tokens(request, shape.width.min(shape.drafts + 1));
                         let expected = f64::from(length != 0) + request.acceptance.curve(
-                            self.proposal_source, request.generated_tokens, false)[..length.saturating_sub(1)]
+                            request.generated_tokens, false)[..length.saturating_sub(1)]
                             .iter().map(|&probability| {
                                 if self.policy.adaptive_verification_alpha == 1.0 { probability }
                                 else { probability.powf(self.policy.adaptive_verification_alpha) }
@@ -759,7 +910,10 @@ impl RequestScheduler {
                 for &slot in &available {
                     let request = self.slots[slot].request.as_ref().unwrap();
                     let limit = self.speculative_tokens(request, (shape.drafts + 1).min(shape.width));
-                    let curve = curves[slot].get_or_insert_with(|| self.powered_curve(request, optimistic));
+                    if limit <= 1 {
+                        continue;
+                    }
+                    let curve = curves.get_or_insert_with(slot, optimistic, || self.powered_curve(request, optimistic));
                     let mut before = 1.0;
                     for position in 0..limit.saturating_sub(1) {
                         let total = forecast_tokens(curve, position + 2);
@@ -775,7 +929,7 @@ impl RequestScheduler {
                     values[slot].output_token).collect();
                 let mut ranks: [Vec<usize>; REQUEST_LANES] = std::array::from_fn(|_| Vec::new());
                 for (rank, &(_, _, slot)) in scores.iter().enumerate() { ranks[slot].push(rank); }
-                let surplus = if self.proposal_source == speculation::ProposalSource::Mtp && self.gpu_confidence() {
+                let surplus = if self.gpu_confidence() {
                     self.forecasts.surplus_table(depth_cap)
                 } else {
                     None
@@ -873,7 +1027,7 @@ impl RequestScheduler {
                 output.push(Candidate { host_lengths, draft_tokens: shape.drafts, kind: GraphKind::Speculative,
                     mask, batch: shape.batch, capacity: shape.width, packed_token_capacity: shape.tokens,
                     prefill_capacity: 0, prefill_slot: None, work: 0, duration_ns: nanos,
-                    rate: ValueRate::new(nanos, value, age), feedback: false,
+                    rate: ValueRate::new(nanos, value, age), feedback: false, cold_seed_prefill: false,
                     });
             }
         }

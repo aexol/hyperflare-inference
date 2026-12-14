@@ -72,10 +72,17 @@ impl Fixture {
                                 ready: node.ready,
                                 last_use: node.last_use,
                                 child_count: node.child_count,
+                                only_child: node.only_child,
                                 direct_pins: node.direct_pins,
                                 pins: node.pins,
                                 accessed: node.accessed,
                                 role: node.role,
+                                preserve_boundary: node.preserve_boundary,
+                                reused: node.reused,
+                                prefill_ns: node.prefill_ns,
+                                snapshot_backing_pages: node.snapshot_backing_pages,
+                                host_restore_ns: node.host_restore_ns,
+                                clock_base_l: node.clock_base_l,
                             },
                         )
                     })
@@ -90,6 +97,9 @@ impl Fixture {
                 ready_checkpoints: cache.ready_checkpoints,
                 unready_checkpoints: cache.unready_checkpoints,
                 tail_pages: cache.tail_pages,
+                ready_tail_pages: cache.ready_tail_pages,
+                direct_pinned_checkpoints: cache.direct_pinned_checkpoints,
+                inflation_l: cache.inflation_l,
             },
             ids: self.ids,
             histories: self.histories.clone(),
@@ -409,6 +419,11 @@ impl Fixture {
         }
         assert_eq!(pages, self.cache.owned_pages);
         assert_eq!(snapshots, self.cache.owned_snapshots);
+        assert_eq!(
+            self.cache.has_pins(),
+            self.cache.nodes.values().any(|node| node.direct_pins != 0),
+            "has_pins drifted from direct_pins"
+        );
     }
 
     fn assert_rejections_transactional(&self) {
@@ -492,10 +507,14 @@ impl Fixture {
 
     fn key(&self) -> Vec<u64> {
         let mut key = self.projection();
-        // Relative retention order preserves eviction choices without an unbounded clock.
+        // Relative retention order and reuse/turnover state preserve future eviction
+        // choices without an unbounded clock.
         let mut ordered: Vec<_> = self.cache.nodes.values().collect();
-        ordered.sort_by_key(|node| (node.retention_rank(), node.id));
-        key.extend(ordered.iter().map(|node| self.semantic(node.id) as u64));
+        ordered.sort_by_key(|node| self.cache.eviction_key(node));
+        for node in ordered {
+            key.push(self.semantic(node.id) as u64);
+            key.push(u64::from(node.reused));
+        }
         key
     }
 

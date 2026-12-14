@@ -22,6 +22,7 @@ use crate::{
 pub use crate::slab::rank_part;
 
 /// Poll a store until the requested completion arrives.
+#[track_caller]
 pub fn poll_until(
     store: &mut dyn crate::HostStore,
     deadline: Instant,
@@ -255,6 +256,15 @@ impl SimulatedGpu {
         let (copier, memory) = Self::new(geometry)?;
         Ok((std::sync::Arc::new(std::sync::Mutex::new(copier)), memory))
     }
+
+    pub fn shared_with(geometry: &[CacheGeometry], memory: GpuMemory) -> Result<crate::SharedCopier> {
+        Ok(std::sync::Arc::new(std::sync::Mutex::new(Self {
+            layout: Layout::new(geometry)?,
+            mapped_rows: true,
+            memory,
+            replies: Vec::new(),
+        })))
+    }
 }
 
 impl PageCopier for SimulatedGpu {
@@ -347,6 +357,7 @@ impl PageCopier for SimulatedGpu {
             bytes: job.pages.len() as u64 * self.layout.page_record_bytes
                 + u64::from(job.row.is_some()) * self.layout.row_record_bytes,
             elapsed: std::time::Duration::from_micros(1),
+            active_elapsed: None,
         });
         Ok(())
     }
@@ -400,6 +411,7 @@ pub fn checkpoint(
         chain_pages,
         tail_pages,
         slot,
+        prefill_saved_ns: 0,
     }
 }
 
@@ -760,6 +772,7 @@ impl PageCopier for CodecCopier {
             result: Ok(()),
             bytes,
             elapsed: std::time::Duration::from_micros(1),
+            active_elapsed: None,
         });
         Ok(())
     }

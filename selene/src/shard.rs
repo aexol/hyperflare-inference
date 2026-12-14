@@ -358,6 +358,29 @@ fn write_frames(mut stream: TcpStream, jobs: Receiver<Vec<u8>>, progress: Arc<Ou
 }
 
 impl Link {
+    /// Wait up to `timeout` for incoming bytes or connection close.
+    #[cfg(unix)]
+    pub(crate) fn wait_readable(&self, timeout: Duration) {
+        if self.broken.is_some() {
+            return;
+        }
+        use std::os::fd::AsRawFd as _;
+        let mut pollfd = libc::pollfd {
+            fd: self.stream.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ms = if timeout.is_zero() {
+            0
+        } else {
+            timeout.as_millis().clamp(1, i32::MAX as u128) as libc::c_int
+        };
+        // `POLLERR` and `POLLHUP` wake `poll` immediately so the next `receive()`
+        // drains `self.received` and surfaces the closed link.
+        // SAFETY: `pollfd` references one live socket descriptor owned by `self.stream`.
+        let _ = unsafe { libc::poll(&mut pollfd, 1, ms) };
+    }
+
     /// The next complete frame, if one has arrived.
     pub fn receive(&mut self) -> Result<Option<(u8, Vec<u8>)>> {
         if let Some(error) = &self.broken {
@@ -463,26 +486,30 @@ impl Kind {
         })
     }
 
-    fn of(event: &TransportEvent) -> (Self, JobId, Result<u64>) {
+    fn of(event: &TransportEvent) -> (Self, JobId, Result<u64>, Duration) {
         match event {
             TransportEvent::Stored { id, result, header } => {
                 debug_assert!(header.as_ref().is_none_or(|h| !h.replicated()));
-                (Self::Stored, *id, copy(result))
+                (Self::Stored, *id, copy(result), Duration::ZERO)
             }
             TransportEvent::StoreInvalidated { id, error } => {
-                (Self::StoreInvalidated, *id, Err(error.clone()))
+                (Self::StoreInvalidated, *id, Err(error.clone()), Duration::ZERO)
             }
-            TransportEvent::Fetched { id, result } => (Self::Fetched, *id, copy(result)),
+            TransportEvent::Fetched {
+                id,
+                result,
+                excluded_wait,
+            } => (Self::Fetched, *id, copy(result), *excluded_wait),
             TransportEvent::Truncated { id, result } => {
-                (Self::Truncated, *id, copy(result).map(|()| 0))
+                (Self::Truncated, *id, copy(result).map(|()| 0), Duration::ZERO)
             }
             TransportEvent::Unlinked { id, result } => {
-                (Self::Unlinked, *id, copy(result).map(|()| 0))
+                (Self::Unlinked, *id, copy(result).map(|()| 0), Duration::ZERO)
             }
         }
     }
 
-    fn event(self, id: JobId, result: Result<u64>) -> TransportEvent {
+    fn event(self, id: JobId, result: Result<u64>, excluded_wait: Duration) -> TransportEvent {
         match self {
             Self::Stored => TransportEvent::Stored {
                 id,
@@ -495,7 +522,11 @@ impl Kind {
                     .err()
                     .unwrap_or_else(|| invalid("invalidated store lacks a failure")),
             },
-            Self::Fetched => TransportEvent::Fetched { id, result },
+            Self::Fetched => TransportEvent::Fetched {
+                id,
+                result,
+                excluded_wait,
+            },
             Self::Truncated => TransportEvent::Truncated {
                 id,
                 result: result.map(drop),
@@ -542,12 +573,22 @@ fn name(path: &Path) -> Result<&str> {
 struct Pending {
     kind: Kind,
     results: Vec<Option<Result<u64>>>,
+    /// True when any rank reported `StoreInvalidated` (for example after a
+    /// post-rename failure), so callers must not assume the prior file survived.
+    invalidated: bool,
     /// Rank zero's committed header (carrying packed v4 metadata when compressed).
     header: Option<Box<Header>>,
+    /// Shard-wide packed summary merged across rank zero and every peer rank.
+    shard_packed: crate::shared::packed::ShardPacked,
     /// A store's record file, removed from the ranks that wrote it when another rank failed.
     path: Option<PathBuf>,
     /// The store a cleanup unlink belongs to, with the failure it reports.
     cleanup: Option<(JobId, Error)>,
+    /// Maximum active fetch duration (`elapsed_since_start - rank_excluded_wait`)
+    /// observed across ranks that completed a fetch successfully.
+    max_active: Duration,
+    /// True when at least one rank reported nonzero `excluded_wait` on a fetch.
+    saw_excluded_wait: bool,
     started: Instant,
 }
 
@@ -558,6 +599,8 @@ pub struct Sharded {
     peers: Vec<Link>,
     pending: HashMap<(Kind, JobId), Pending>,
     events: Vec<TransportEvent>,
+    /// Shard-wide packed format summaries for completed stores, taken by `DiskStore`.
+    completed_shard_packed: HashMap<JobId, crate::shared::packed::ShardPacked>,
     next_internal: u64,
     closed: bool,
     /// A job this transport accepted can no longer be accounted for. No event
@@ -572,6 +615,7 @@ impl Sharded {
             peers,
             pending: HashMap::new(),
             events: Vec::new(),
+            completed_shard_packed: HashMap::new(),
             next_internal: INTERNAL_JOBS,
             closed: false,
             poison: None,
@@ -604,9 +648,13 @@ impl Sharded {
             Pending {
                 kind,
                 results,
+                invalidated: false,
                 header: None,
+                shard_packed: crate::shared::packed::ShardPacked::default(),
                 path,
                 cleanup: None,
+                max_active: Duration::ZERO,
+                saw_excluded_wait: false,
                 started: Instant::now(),
             },
         );
@@ -619,27 +667,57 @@ impl Sharded {
         rank: usize,
         result: Result<u64>,
         header: Option<Box<Header>>,
+        shard_packed: crate::shared::packed::ShardPacked,
+        excluded_wait: Duration,
     ) {
         if self.poison.is_some() {
             return;
         }
-        let Some(pending) = self.pending.get_mut(&(kind, id)) else {
+        let (pending_kind, invalidated) = match kind {
+            Kind::StoreInvalidated => (Kind::Stored, true),
+            other => (other, false),
+        };
+        let Some(pending) = self.pending.get_mut(&(pending_kind, id)) else {
             return;
         };
         if rank == 0 && header.is_some() {
             pending.header = header;
         }
         if pending.results[rank].is_none() {
+            pending.invalidated |= invalidated;
+            if pending_kind == Kind::Stored && result.is_ok() {
+                if rank == 0
+                    && let Some(local_header) = pending.header.as_deref()
+                {
+                    pending
+                        .shard_packed
+                        .merge(&crate::shared::packed::ShardPacked::from_header(local_header));
+                }
+                pending.shard_packed.merge(&shard_packed);
+            }
+            if pending_kind == Kind::Fetched && result.is_ok() {
+                let rank_active = pending.started.elapsed().saturating_sub(excluded_wait);
+                pending.max_active = pending.max_active.max(rank_active);
+                pending.saw_excluded_wait |= !excluded_wait.is_zero();
+            }
             pending.results[rank] = Some(result);
         }
         if pending.results.iter().all(Option::is_some) {
-            let pending = self.pending.remove(&(kind, id)).unwrap();
+            let pending = self.pending.remove(&(pending_kind, id)).unwrap();
             self.finish(id, pending);
         }
     }
 
-    fn record(&mut self, kind: Kind, id: JobId, rank: usize, result: Result<u64>) {
-        self.record_with_header(kind, id, rank, result, None);
+    fn record(
+        &mut self,
+        kind: Kind,
+        id: JobId,
+        rank: usize,
+        result: Result<u64>,
+        shard_packed: crate::shared::packed::ShardPacked,
+        excluded_wait: Duration,
+    ) {
+        self.record_with_header(kind, id, rank, result, None, shard_packed, excluded_wait);
     }
 
     fn finish(&mut self, id: JobId, pending: Pending) {
@@ -674,13 +752,24 @@ impl Sharded {
         }
         let Some(error) = failure else {
             let result = pending.results[0].as_ref().map_or(Ok(0), copy);
+            let excluded_wait = if pending.kind == Kind::Fetched && pending.saw_excluded_wait {
+                pending.started.elapsed().saturating_sub(pending.max_active)
+            } else {
+                Duration::ZERO
+            };
             let event = match pending.kind {
-                Kind::Stored => TransportEvent::Stored {
-                    id,
-                    result,
-                    header: pending.header,
-                },
-                kind => kind.event(id, result),
+                Kind::Stored => {
+                    if result.is_ok() && pending.shard_packed.packed {
+                        self.completed_shard_packed
+                            .insert(id, pending.shard_packed);
+                    }
+                    TransportEvent::Stored {
+                        id,
+                        result,
+                        header: pending.header,
+                    }
+                }
+                kind => kind.event(id, result, excluded_wait),
             };
             self.events.push(event);
             return;
@@ -694,7 +783,11 @@ impl Sharded {
             .collect();
         match (pending.kind, pending.path) {
             (Kind::Stored, Some(path)) if !wrote.is_empty() => self.remove(&wrote, path, id, error),
-            (kind, _) => self.events.push(kind.event(id, Err(error))),
+            (Kind::Stored, _) if pending.invalidated => {
+                self.events
+                    .push(TransportEvent::StoreInvalidated { id, error });
+            }
+            (kind, _) => self.events.push(kind.event(id, Err(error), Duration::ZERO)),
         }
     }
 
@@ -726,9 +819,13 @@ impl Sharded {
         let pending = Pending {
             kind: Kind::Unlinked,
             results,
+            invalidated: false,
             header: None,
+            shard_packed: crate::shared::packed::ShardPacked::default(),
             path: None,
             cleanup: Some((store, error)),
+            max_active: Duration::ZERO,
+            saw_excluded_wait: false,
             started: Instant::now(),
         };
         if pending.results.iter().all(Option::is_some) {
@@ -742,12 +839,20 @@ impl Sharded {
         let mut events = Vec::new();
         let _ = self.local.poll(&mut events);
         for event in events {
-            let (kind, id, result) = Kind::of(&event);
+            let (kind, id, result, excluded_wait) = Kind::of(&event);
             let header = match event {
                 TransportEvent::Stored { header, .. } => header,
                 _ => None,
             };
-            self.record_with_header(kind, id, 0, result, header);
+            self.record_with_header(
+                kind,
+                id,
+                0,
+                result,
+                header,
+                crate::shared::packed::ShardPacked::default(),
+                excluded_wait,
+            );
         }
     }
 
@@ -758,8 +863,10 @@ impl Sharded {
                 let received = self.peers[index].receive();
                 match received {
                     Ok(None) => break,
-                    Ok(Some((EVENT, payload))) => match decode_event(&payload) {
-                        Ok((kind, id, result)) => self.record(kind, id, rank, result),
+                    Ok(Some((EVENT, payload))) => match decode_event_full(&payload) {
+                        Ok((kind, id, result, excluded_wait, shard_packed)) => {
+                            self.record(kind, id, rank, result, shard_packed, excluded_wait)
+                        }
                         Err(error) => {
                             self.peers[index].fail(error);
                         }
@@ -820,11 +927,89 @@ impl Sharded {
     }
 }
 
+const MAX_SHARD_PROFILES: usize = 64;
+
+fn encode_profile_list(writer: &mut Writer, profiles: &[[u8; 32]]) {
+    let count = profiles.len().min(MAX_SHARD_PROFILES);
+    writer.u8(count as u8);
+    for profile in &profiles[..count] {
+        writer.bytes(profile);
+    }
+}
+
+fn decode_profile_list(reader: &mut Reader<'_>) -> Result<Vec<[u8; 32]>> {
+    let count = reader.u8()? as usize;
+    if count > MAX_SHARD_PROFILES {
+        return Err(invalid("prefix record profile list exceeds its limit"));
+    }
+    let mut profiles = Vec::with_capacity(count);
+    for _ in 0..count {
+        let bytes: [u8; 32] = reader.take(32)?.try_into().unwrap();
+        profiles.push(bytes);
+    }
+    profiles.sort_unstable();
+    profiles.dedup();
+    Ok(profiles)
+}
+
+fn encode_shard_packed(writer: &mut Writer, packed: &crate::shared::packed::ShardPacked) {
+    writer.u8(u8::from(packed.packed));
+    if packed.packed {
+        encode_profile_list(writer, &packed.page_profiles);
+        encode_profile_list(writer, &packed.row_profiles);
+    }
+}
+
+fn decode_shard_packed(reader: &mut Reader<'_>) -> Result<crate::shared::packed::ShardPacked> {
+    let packed = reader.u8()? != 0;
+    if !packed {
+        return Ok(crate::shared::packed::ShardPacked::default());
+    }
+    let page_profiles = decode_profile_list(reader)?;
+    let row_profiles = decode_profile_list(reader)?;
+    Ok(crate::shared::packed::ShardPacked {
+        packed: true,
+        page_profiles,
+        row_profiles,
+    })
+}
+
 fn encode_event(kind: Kind, id: JobId, result: &Result<u64>) -> Vec<u8> {
+    encode_event_full(kind, id, result, Duration::ZERO, None)
+}
+
+#[cfg(test)]
+fn encode_event_with_wait(
+    kind: Kind,
+    id: JobId,
+    result: &Result<u64>,
+    excluded_wait: Duration,
+) -> Vec<u8> {
+    encode_event_full(kind, id, result, excluded_wait, None)
+}
+
+fn encode_event_full(
+    kind: Kind,
+    id: JobId,
+    result: &Result<u64>,
+    excluded_wait: Duration,
+    shard_packed: Option<&crate::shared::packed::ShardPacked>,
+) -> Vec<u8> {
     let mut writer = Writer::new(EVENT);
     writer.u8(kind.code()).u64(id.0);
     match result {
-        Ok(value) => writer.u8(1).u64(*value),
+        Ok(value) => {
+            writer.u8(1).u64(*value);
+            if kind == Kind::Fetched && !excluded_wait.is_zero() {
+                let nanos = u64::try_from(excluded_wait.as_nanos()).unwrap_or(u64::MAX);
+                writer.u64(nanos);
+            } else if kind == Kind::Stored
+                && let Some(packed) = shard_packed.filter(|p| p.packed)
+            {
+                encode_profile_list(&mut writer, &packed.page_profiles);
+                encode_profile_list(&mut writer, &packed.row_profiles);
+            }
+        }
         Err(error) => {
             let code = if error.is_record_read() {
                 3
@@ -833,18 +1018,54 @@ fn encode_event(kind: Kind, id: JobId, result: &Result<u64>) -> Vec<u8> {
             } else {
                 0
             };
-            writer.u8(code).text(&error.to_string())
+            writer.u8(code).text(&error.to_string());
         }
     };
     writer.finish()
 }
 
+#[cfg(test)]
 fn decode_event(payload: &[u8]) -> Result<(Kind, JobId, Result<u64>)> {
+    let (kind, id, result, _, _) = decode_event_full(payload)?;
+    Ok((kind, id, result))
+}
+
+#[cfg(test)]
+fn decode_event_with_wait(payload: &[u8]) -> Result<(Kind, JobId, Result<u64>, Duration)> {
+    let (kind, id, result, excluded_wait, _) = decode_event_full(payload)?;
+    Ok((kind, id, result, excluded_wait))
+}
+
+fn decode_event_full(
+    payload: &[u8],
+) -> Result<(
+    Kind,
+    JobId,
+    Result<u64>,
+    Duration,
+    crate::shared::packed::ShardPacked,
+)> {
     let mut reader = Reader(payload);
     let kind = Kind::decode(reader.u8()?)?;
     let id = JobId(reader.u64()?);
+    let mut excluded_wait = Duration::ZERO;
+    let mut shard_packed = crate::shared::packed::ShardPacked::default();
     let result = match reader.u8()? {
-        1 => Ok(reader.u64()?),
+        1 => {
+            let value = reader.u64()?;
+            if kind == Kind::Fetched && !reader.0.is_empty() {
+                excluded_wait = Duration::from_nanos(reader.u64()?);
+            } else if kind == Kind::Stored && !reader.0.is_empty() {
+                let page_profiles = decode_profile_list(&mut reader)?;
+                let row_profiles = decode_profile_list(&mut reader)?;
+                shard_packed = crate::shared::packed::ShardPacked {
+                    packed: true,
+                    page_profiles,
+                    row_profiles,
+                };
+            }
+            Ok(value)
+        }
         0 => Err(invalid(reader.text()?.to_owned())),
         2 => Err(Error::caused_by(
             reader.text()?.to_owned(),
@@ -854,7 +1075,7 @@ fn decode_event(payload: &[u8]) -> Result<(Kind, JobId, Result<u64>)> {
         _ => return Err(invalid("invalid prefix record event result")),
     };
     reader.end()?;
-    Ok((kind, id, result))
+    Ok((kind, id, result, excluded_wait, shard_packed))
 }
 
 impl DiskTransport for Sharded {
@@ -868,6 +1089,10 @@ impl DiskTransport for Sharded {
 
     fn decode_counters(&self) -> Option<crate::codec_copy::DecodeCounters> {
         self.local.decode_counters()
+    }
+
+    fn take_shard_packed(&mut self, id: JobId) -> Option<crate::shared::packed::ShardPacked> {
+        self.completed_shard_packed.remove(&id)
     }
 
     fn store_empty(
@@ -985,6 +1210,7 @@ impl DiskTransport for Sharded {
         if let Some(error) = &self.poison {
             events.clear();
             self.events.clear();
+            self.completed_shard_packed.clear();
             return Err(error.clone());
         }
         if !self.closed {
@@ -996,6 +1222,7 @@ impl DiskTransport for Sharded {
             // Nothing completed here can be trusted to describe the peer's state.
             events.clear();
             self.events.clear();
+            self.completed_shard_packed.clear();
             return Err(error.clone());
         }
         events.append(&mut self.events);
@@ -1015,43 +1242,67 @@ impl DiskTransport for Sharded {
         self.absorb_local();
         let deadline = Instant::now() + CLOSE_TIMEOUT + REPLY_TIMEOUT;
         let mut failure = local.err();
-        for index in 0..self.peers.len() {
-            let rank = index + 1;
-            let result = loop {
-                match self.peers[index].receive() {
-                    Ok(Some((EVENT, payload))) => match decode_event(&payload) {
-                        Ok((kind, id, result)) => self.record(kind, id, rank, result),
-                        Err(error) => break Err(self.peers[index].fail(error)),
-                    },
-                    Ok(Some((CLOSED, payload))) => break decode_closed(&payload),
-                    Ok(Some(_)) => {
-                        break Err(
-                            self.peers[index].fail(invalid("unexpected prefix record message"))
-                        );
-                    }
-                    Ok(None) if Instant::now() >= deadline => {
-                        break Err(self.peers[index]
-                            .fail(invalid("prefix record peer did not close in time")));
-                    }
-                    Ok(None) => std::thread::sleep(IDLE),
-                    Err(error) => break Err(error),
+        let mut pending: Vec<bool> = vec![true; self.peers.len()];
+        let mut remaining = self.peers.len();
+        while remaining > 0 {
+            let mut progressed = false;
+            for index in 0..self.peers.len() {
+                if !pending[index] {
+                    continue;
                 }
-            };
-            if let Err(error) = result {
-                self.abandon(rank, error.clone());
-                failure.get_or_insert(invalid(format!("rank {rank}: {error}")));
+                let rank = index + 1;
+                let done = match self.peers[index].receive() {
+                    Ok(Some((EVENT, payload))) => {
+                        progressed = true;
+                        match decode_event_full(&payload) {
+                            Ok((kind, id, result, excluded_wait, shard_packed)) => {
+                                self.record(kind, id, rank, result, shard_packed, excluded_wait);
+                                None
+                            }
+                            Err(error) => Some(Err(self.peers[index].fail(error))),
+                        }
+                    }
+                    Ok(Some((CLOSED, payload))) => {
+                        progressed = true;
+                        Some(decode_closed(&payload))
+                    }
+                    Ok(Some(_)) => {
+                        progressed = true;
+                        Some(Err(
+                            self.peers[index].fail(invalid("unexpected prefix record message"))
+                        ))
+                    }
+                    Ok(None) if Instant::now() >= deadline => Some(Err(self.peers[index]
+                        .fail(invalid("prefix record peer did not close in time")))),
+                    Ok(None) => None,
+                    Err(error) => {
+                        progressed = true;
+                        Some(Err(error))
+                    }
+                };
+                if let Some(result) = done {
+                    pending[index] = false;
+                    remaining -= 1;
+                    if let Err(error) = result {
+                        self.abandon(rank, error.clone());
+                        failure.get_or_insert(invalid(format!("rank {rank}: {error}")));
+                    }
+                }
+            }
+            if remaining > 0 && !progressed {
+                std::thread::sleep(IDLE);
             }
         }
-        self.closed = true;
-        // A poisoned transport never confirms its drain: the caller retains it,
-        // and with it the registered staging its transfers may still use.
+        // A poisoned or failed close never confirms its drain: the caller retains it,
+        // and retries must not report Ok(()) on an undrained transport.
         if let Some(error) = &self.poison {
             return Err(error.clone());
         }
-        match failure {
-            Some(error) => Err(error),
-            None => Ok(()),
+        if let Some(error) = failure {
+            return Err(error);
         }
+        self.closed = true;
+        Ok(())
     }
 }
 
@@ -1146,9 +1397,14 @@ impl Peer {
                             || !local.matches(&self.geometry)
                             || shape(&local)? != shape(&logical)?
                         {
-                            return Err(invalid(format!(
-                                "packed record {} does not match rank zero's layout",
-                                record::file_name(&logical.key)
+                            return Ok(Some((
+                                Kind::Fetched,
+                                id,
+                                invalid(format!(
+                                    "packed record {} does not match rank zero's layout",
+                                    record::file_name(&logical.key)
+                                ))
+                                .with_record_read(),
                             )));
                         }
                         local
@@ -1180,11 +1436,39 @@ impl Peer {
             let path = file(&self.directory, reader.text()?)?;
             let mut length = reader.u64()?;
             reader.end()?;
-            if let Ok(mut file) = std::fs::File::open(&path)
-                && let Ok(metadata) = Header::read_metadata(&mut file)
-                && let Ok(local) = Header::decode(&metadata)
-            {
-                length = local.row_segment;
+            match std::fs::File::open(&path) {
+                Ok(mut file) => {
+                    let metadata = match Header::read_metadata(&mut file) {
+                        Ok(metadata) => metadata,
+                        Err(error) => {
+                            return Ok(Some((
+                                Kind::Truncated,
+                                id,
+                                record::io_failure(
+                                    format!("read record header {}", path.display()),
+                                    error,
+                                ),
+                            )));
+                        }
+                    };
+                    let is_v4 = metadata.len() >= 12
+                        && &metadata[..8] == b"FLARECKP"
+                        && u32::from_le_bytes(metadata[8..12].try_into().unwrap())
+                            == crate::shared::packed::REVISION;
+                    match Header::decode(&metadata) {
+                        Ok(local) => length = local.row_segment,
+                        Err(error) if is_v4 => return Ok(Some((Kind::Truncated, id, error))),
+                        Err(_) => {}
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    return Ok(Some((
+                        Kind::Truncated,
+                        id,
+                        record::io_failure(format!("open record {}", path.display()), error),
+                    )));
+                }
             }
             let result = self.staged.truncate(id, path, length);
             return Ok(result.err().map(|error| (Kind::Truncated, id, error)));
@@ -1202,18 +1486,36 @@ impl Peer {
         let mut events = Vec::new();
         self.staged.poll(&mut events)?;
         for event in &events {
-            let (kind, id, result) = Kind::of(event);
-            self.link.send(&encode_event(kind, id, &result))?;
+            let (kind, id, result, excluded_wait) = Kind::of(event);
+            let shard_packed = match event {
+                TransportEvent::Stored {
+                    result: Ok(_),
+                    header: Some(header),
+                    ..
+                } => {
+                    let summary = crate::shared::packed::ShardPacked::from_header(header);
+                    summary.packed.then_some(summary)
+                }
+                _ => None,
+            };
+            self.link.send(&encode_event_full(
+                kind,
+                id,
+                &result,
+                excluded_wait,
+                shard_packed.as_ref(),
+            ))?;
         }
         Ok(())
     }
 
     /// Drain the transport and report the outcome to rank zero.
     ///
-    /// `Err` means the drain is unconfirmed: the caller must retain this peer,
-    /// and with it the registered staging its copy and I/O threads may use.
-    fn shutdown(&mut self) -> Result<()> {
+    /// Returns `(drained, result)`. Only `drained == false` means the local
+    /// transport could not be confirmed quiet and must be retained by the caller.
+    fn shutdown(&mut self) -> (bool, Result<()>) {
         let closed = self.staged.close();
+        let drained = closed.is_ok();
         let forwarded = self.forward();
         let mut writer = Writer::new(CLOSED);
         match &closed {
@@ -1221,7 +1523,7 @@ impl Peer {
             Err(error) => writer.u8(0).text(&error.to_string()),
         };
         let sent = self.link.send(&writer.finish());
-        closed.and(forwarded).and(sent)
+        (drained, closed.and(forwarded).and(sent))
     }
 
     /// Serve rank zero until it closes the connection or the link fails.
@@ -1251,12 +1553,22 @@ impl Peer {
             }
             self.forward()?;
             let (outbound, inbound) = self.staged.in_flight();
-            std::thread::sleep(if progressed || outbound + inbound > 0 {
-                BUSY
+            if progressed || outbound + inbound > 0 {
+                std::thread::sleep(BUSY);
             } else {
-                IDLE
-            });
+                self.wait_idle();
+            }
         }
+    }
+
+    #[cfg(unix)]
+    fn wait_idle(&self) {
+        self.link.wait_readable(IDLE);
+    }
+
+    #[cfg(not(unix))]
+    fn wait_idle(&self) {
+        std::thread::sleep(IDLE);
     }
 }
 
@@ -1264,8 +1576,8 @@ pub fn serve(mut peer: Peer) -> Result<()> {
     let outcome = peer.run();
     // Rank zero's CLOSE and a failed link both end the service, and both need
     // the transport drained before its staging can be released.
-    let shutdown = peer.shutdown();
-    if shutdown.is_err() {
+    let (drained, shutdown) = peer.shutdown();
+    if !drained {
         // The drain is unconfirmed: keep the transport, its transfer threads,
         // its disk thread, and its registered staging alive together.
         std::mem::forget(peer);
@@ -1279,6 +1591,14 @@ pub fn serve(mut peer: Peer) -> Result<()> {
 // ---------------------------------------------------------------------------------------------
 // Joining the ranks before serving
 
+/// What a peer rank reports per scanned record during startup agreement.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerSummary {
+    pub shape: [u8; 16],
+    pub row: bool,
+    pub packed: crate::shared::packed::ShardPacked,
+}
+
 /// What a rank's scan holds, as the agreement compares it.
 pub fn summary(scanned: &[Scanned]) -> Result<Vec<u8>> {
     let mut writer = Writer::new(SUMMARY);
@@ -1288,6 +1608,10 @@ pub fn summary(scanned: &[Scanned]) -> Result<Vec<u8>> {
             .key(&record.header.key)
             .bytes(&shape(&record.header)?)
             .u8(record.row as u8);
+        encode_shard_packed(
+            &mut writer,
+            &crate::shared::packed::ShardPacked::from_header(&record.header),
+        );
     }
     Ok(writer.finish())
 }
@@ -1321,14 +1645,16 @@ fn shape(header: &Header) -> Result<[u8; 16]> {
     Ok(hash.finalize().into())
 }
 
-pub fn decode_summary(payload: &[u8]) -> Result<HashMap<PrefixKey, ([u8; 16], bool)>> {
+pub fn decode_summary(payload: &[u8]) -> Result<HashMap<PrefixKey, PeerSummary>> {
     let mut reader = Reader(payload);
-    let count = reader.count(41)?;
+    let count = reader.count(42)?;
     let mut records = HashMap::with_capacity(count);
     for _ in 0..count {
         let key = reader.key()?;
         let shape: [u8; 16] = reader.take(16)?.try_into().unwrap();
-        records.insert(key, (shape, reader.u8()? != 0));
+        let row = reader.u8()? != 0;
+        let packed = decode_shard_packed(&mut reader)?;
+        records.insert(key, PeerSummary { shape, row, packed });
     }
     reader.end()?;
     Ok(records)
@@ -1336,23 +1662,42 @@ pub fn decode_summary(payload: &[u8]) -> Result<HashMap<PrefixKey, ([u8; 16], bo
 
 /// The records every rank holds with equal headers, each with its row when every rank has it,
 /// closed under parents: a record whose parent is not agreed is dropped too.
+#[cfg(test)]
 pub fn agree(
     scanned: &[Scanned],
-    peers: &[HashMap<PrefixKey, ([u8; 16], bool)>],
+    peers: &[HashMap<PrefixKey, PeerSummary>],
 ) -> Result<HashMap<PrefixKey, bool>> {
+    Ok(agree_with_packed(scanned, peers)?.0)
+}
+
+/// Like [`agree`], and also returns the shard-wide packed summary merged across all ranks for
+/// each surviving agreed key that is packed on at least one rank.
+pub fn agree_with_packed(
+    scanned: &[Scanned],
+    peers: &[HashMap<PrefixKey, PeerSummary>],
+) -> Result<(
+    HashMap<PrefixKey, bool>,
+    HashMap<PrefixKey, crate::shared::packed::ShardPacked>,
+)> {
     let mut agreed = HashMap::new();
+    let mut shard_packed = HashMap::new();
     for record in scanned {
         let shape = shape(&record.header)?;
         let mut row = record.row;
+        let mut merged = crate::shared::packed::ShardPacked::from_header(&record.header);
         let everywhere = peers.iter().all(|peer| match peer.get(&record.header.key) {
-            Some((peer_shape, peer_row)) if *peer_shape == shape => {
-                row &= peer_row;
+            Some(peer_summary) if peer_summary.shape == shape => {
+                row &= peer_summary.row;
+                merged.merge(&peer_summary.packed);
                 true
             }
             _ => false,
         });
         if everywhere {
             agreed.insert(record.header.key, row);
+            if merged.packed {
+                shard_packed.insert(record.header.key, merged);
+            }
         }
     }
     let parents: HashMap<PrefixKey, Option<PrefixKey>> = scanned
@@ -1365,10 +1710,28 @@ pub fn agree(
             .filter(|key| parents[key].is_some_and(|parent| !agreed.contains_key(&parent)))
             .copied()
             .collect();
-        if orphans.is_empty() {
-            return Ok(agreed);
+        if !orphans.is_empty() {
+            for key in orphans {
+                agreed.remove(&key);
+            }
+            continue;
         }
-        for key in orphans {
+        let mut has_child = std::collections::HashSet::new();
+        for key in agreed.keys() {
+            if let Some(parent) = parents[key] {
+                has_child.insert(parent);
+            }
+        }
+        let dead_leaves: Vec<PrefixKey> = agreed
+            .iter()
+            .filter(|(key, row)| !**row && !has_child.contains(*key))
+            .map(|(key, _)| *key)
+            .collect();
+        if dead_leaves.is_empty() {
+            shard_packed.retain(|key, _| agreed.contains_key(key));
+            return Ok((agreed, shard_packed));
+        }
+        for key in dead_leaves {
             agreed.remove(&key);
         }
     }
@@ -1401,37 +1764,9 @@ pub fn decode_agreed(payload: &[u8]) -> Result<HashMap<PrefixKey, bool>> {
 ///
 /// Failing here stops startup: a predictable token would let any host on the
 /// network claim a peer's record connection.
-#[cfg(unix)]
 pub fn nonce() -> Result<[u8; 16]> {
-    let mut random = [0u8; 16];
-    std::fs::File::open("/dev/urandom")
-        .and_then(|mut source| source.read_exact(&mut random))
-        .map_err(|error| record::io_failure("read a prefix record token", error))?;
-    Ok(random)
-}
-
-/// Windows has no `/dev/urandom`; the system-preferred CSPRNG fills the same token.
-#[cfg(windows)]
-pub fn nonce() -> Result<[u8; 16]> {
-    use windows_sys::Win32::Security::Cryptography::{
-        BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
-    };
-    let mut random = [0u8; 16];
-    let status = unsafe {
-        BCryptGenRandom(
-            std::ptr::null_mut(),
-            random.as_mut_ptr(),
-            random.len() as u32,
-            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-        )
-    };
-    if status < 0 {
-        return Err(record::io_failure(
-            "read a prefix record token",
-            std::io::Error::other(format!("BCryptGenRandom failed with NTSTATUS {status:#x}")),
-        ));
-    }
-    Ok(random)
+    crate::shared::identity::random_bytes()
+        .map_err(|error| record::io_failure("read a prefix record token", error))
 }
 
 #[cfg(test)]

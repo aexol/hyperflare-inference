@@ -36,6 +36,7 @@ class BasePreparationConfig:
     retain_graphs: bool = False
     kernel_cache: Path | None = None
     tuning_replica: TuningReplica | None = None
+    preparation_capabilities: tuple[tuple[int, int], ...] | None = field(default=None, kw_only=True)
 
     @property
     def max_active(self) -> int:
@@ -99,7 +100,7 @@ class BasePreparationConfig:
     def speculative_graph_budget(self) -> int | None:
         if self.parameters.speculation is None:
             return None
-        return self.parameters.speculation.graph_budget
+        return self.parameters.speculation.effective_graph_budget(self.parameters.max_concurrency)
 
     @property
     def prompt_logprobs(self) -> bool:
@@ -123,11 +124,14 @@ class BasePreparationConfig:
 def common_preparation_kwargs(plan, *, compile_forwards: bool | None = None, kernel_cache: Path | None,
                               retain_graphs: bool) -> dict:
     """Extract the shared PreparationConfig keyword arguments from a sizing Plan."""
+    from ignition.planning import preparation_capabilities
+
     parameters = plan.parameters
     if compile_forwards is not None and parameters.compiled_forwards != compile_forwards:
         parameters = replace(parameters, compiled_forwards=bool(compile_forwards))
     return {
         "parameters": parameters,
+        "preparation_capabilities": preparation_capabilities(plan.recipe),
         "tuning_replica": plan.tuning_replica,
         "context": plan.declared_context,
         "snapshot_budget_bytes": plan.snapshots * plan.costs.state_row_bytes,

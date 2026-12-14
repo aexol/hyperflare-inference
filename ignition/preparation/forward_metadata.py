@@ -37,9 +37,11 @@ _NON_OBJECT_NEW_TYPES = (
 
 
 def _uses_custom_object_state(value):
+    from .source_identity import is_prepared_object_module
+
     return (
         hasattr(value, '__dict__')
-        and type(value).__module__.startswith(('ignition.', 'b12x.'))
+        and is_prepared_object_module(type(value).__module__)
         and not inspect.isclass(value)
         and not isinstance(value, _NON_OBJECT_NEW_TYPES)
     )
@@ -157,6 +159,31 @@ def _tensor(storage, shape, stride, offset, dtype, device, requires_grad, kind):
     return value
 
 
+def _restore_stage_payload(forward, args, isolate_outputs=False):
+    from .aot import _StageCompilePayload
+
+    restored = None if args is None else tuple(
+        _fake_stage_tensor(*arg[1:]) if isinstance(arg, tuple) and len(arg) == 6 and arg[0] == "__flare_stage_spec__"
+        else arg
+        for arg in args
+    )
+    return _StageCompilePayload(forward, restored, isolate_outputs=isolate_outputs)
+
+
+def _fake_stage_tensor(shape, stride, dtype, device, requires_grad):
+    with torch._C._DisableTorchDispatch():
+        if stride is None:
+            meta = torch.empty(shape, dtype=dtype, device='meta')
+        else:
+            meta = torch.empty_strided(shape, stride, dtype=dtype, device='meta')
+        meta.requires_grad_(requires_grad)
+    value = FakeTensor(_MODE.get(), meta, device)
+    # Mark as FakeTensor so _GuardPickler emits deferred=True, pytype=torch.Tensor:
+    # real execution enforces torch.Tensor while deferred validation accepts FakeTensor.
+    _TENSOR_KINDS.get()[value] = FakeTensor
+    return value
+
+
 def _object(cls):
     return object.__new__(cls)
 
@@ -179,14 +206,30 @@ class _ForwardPickler(pickle.Pickler):
         from triton.compiler import CompiledKernel
         from cutlass.base_dsl.jit_executor import JitCompiledFunction
         from cutlass.cute.runtime import _Tensor as CuTeRuntimeTensor
-        from b12x._lib.compile_plan import CompiledCuTeProgram, DeferredCuTeKernel, DeferredTritonKernel
-        from b12x.preparation import PreparationSession
+        from b12x.preparation import (
+            CompiledCuTeProgram,
+            DeferredCuTeKernel,
+            DeferredTritonKernel,
+            PreparationSession,
+            PreparedSlot,
+            PreparedState,
+        )
         from b12x.preparation.device import DetectedDevice
-        from b12x.preparation.types import _PreparedSlot, _Prepared
         from torch._dynamo.aot_compile_types import _deserialize_triton_kernel, _serialize_triton_kernel
+        from .aot import StageTensorSpec, _StageCompilePayload
         from .device_binding import restore_device, restore_prepared_device
         from .core_storage import CoreStorage
-        from .peer_storage import PeerStorage
+        from .peer_storage import PeerSlab, PeerSlabSlice, PeerStorage
+
+        if isinstance(value, _StageCompilePayload):
+            encoded_args = None if value.example_args is None else tuple(
+                ("__flare_stage_spec__", item.shape, item.stride, item.dtype, item.device, item.requires_grad)
+                if isinstance(item, StageTensorSpec) else item
+                for item in value.example_args
+            )
+            return _restore_stage_payload, (value.forward, encoded_args, value.isolate_outputs)
+        if isinstance(value, StageTensorSpec):
+            return _fake_stage_tensor, (value.shape, value.stride, value.dtype, value.device, value.requires_grad)
 
         if isinstance(value, PreparationSession):
             return _Unavailable, ("b12x preparation session",)
@@ -208,10 +251,10 @@ class _ForwardPickler(pickle.Pickler):
             if user_attrs:
                 return _tensor, args, user_attrs, None, None, _set_state
             return _tensor, args
-        if isinstance(value, _PreparedSlot):
+        if isinstance(value, PreparedSlot):
             # Tracing needs selected layouts; normal plan pickling clears prepared state.
             return _object, (type(value),), dict(vars(value)), None, None, _set_state
-        if isinstance(value, _Prepared):
+        if isinstance(value, PreparedState):
             state = dict(vars(value))
             for name in ('retained', 'owners', 'closers', 'users'):
                 state[name] = _Unavailable(f'b12x prepared {name}')
@@ -250,7 +293,7 @@ class _ForwardPickler(pickle.Pickler):
                               ctypes._CFuncPtr, ctypes.Structure, ctypes.Array, ctypes._SimpleCData,
                               CompiledKernel, JitCompiledFunction, CompiledCuTeProgram, CuTeRuntimeTensor, local,
                               DeferredCuTeKernel, DeferredTritonKernel, PreparationSession, CoreStorage,
-                              PeerStorage, *_LOCK_TYPES)):
+                              PeerStorage, PeerSlab, PeerSlabSlice, *_LOCK_TYPES)):
             # Preparation sessions, allocators and peer storage retain process-local contexts, not forward
             # metadata; collective runtimes keep peer storage for teardown. CuTe runtime tensors describe
             # device pointers, and their __class__ is not their type, so default pickling rejects them.

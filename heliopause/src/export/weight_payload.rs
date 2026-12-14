@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::{invalid, Result};
 
@@ -72,6 +72,36 @@ pub(crate) struct WeightPackingParameters {
     pub locality_tile: u64,
 }
 
+fn default_one_u64() -> u64 {
+    1
+}
+
+/// One rectangular 1D, 2D, or 3D byte-slice partition of a declared weight view.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub(crate) struct PartitionPart {
+    pub shard_index: u32,
+    pub byte_offset: u64,
+    pub outer_rows: u64,
+    pub outer_stride_bytes: u64,
+    pub atom_row_bytes: u64,
+    #[serde(default = "default_one_u64")]
+    pub inner_count: u64,
+    #[serde(default)]
+    pub inner_stride_bytes: u64,
+}
+
+/// Byte-level sharding geometry declared for one weight view.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum PartitionSpec {
+    Replicated,
+    Opaque,
+    Partitioned {
+        lcm_shards: u32,
+        parts: Vec<PartitionPart>,
+    },
+}
+
 /// One declared tensor view. `alias_of` names an earlier declared view that
 /// owns the same bytes; an alias contributes no stored span.
 #[derive(Clone, Debug, Deserialize)]
@@ -89,6 +119,8 @@ pub(crate) struct WeightViewInput {
     pub packing_parameters: Option<WeightPackingParameters>,
     #[serde(default)]
     pub statistics_domain: String,
+    #[serde(default)]
+    pub partition: Option<PartitionSpec>,
     pub element_bytes: u64,
     pub shape: Vec<u64>,
     pub stride: Vec<u64>,
@@ -160,6 +192,96 @@ pub(crate) struct WeightPayloadCatalog {
 
 /// Name of the payload that holds unclassified retained bytes.
 pub(crate) const INITIAL_STATE_PAYLOAD: &str = "initial-state";
+
+pub(crate) fn exclude_covered_views(
+    views: &mut Vec<WeightViewInput>,
+    ranges: &[(u64, u64)],
+) -> Result<()> {
+    if ranges.is_empty() || views.is_empty() {
+        return Ok(());
+    }
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+    for &(start, length) in ranges {
+        if length == 0 {
+            continue;
+        }
+        let end = start
+            .checked_add(length)
+            .ok_or_else(|| invalid("strided initializer address range overflow"))?;
+        merged.push((start, end));
+    }
+    if merged.is_empty() {
+        return Ok(());
+    }
+    merged.sort_unstable();
+    let mut compact: Vec<(u64, u64)> = Vec::with_capacity(merged.len());
+    for (start, end) in merged {
+        if let Some(last) = compact.last_mut()
+            && start <= last.1
+        {
+            last.1 = last.1.max(end);
+        } else {
+            compact.push((start, end));
+        }
+    }
+    let mut excluded_names = BTreeSet::new();
+    for view in views.iter() {
+        if view.alias_of.is_some() {
+            continue;
+        }
+        let runs = occupied_runs(view)?;
+        if runs.is_empty() {
+            continue;
+        }
+        let mut all_covered = true;
+        let mut any_overlap = false;
+        for (rel_start, rel_end) in runs {
+            let abs_start = view
+                .address
+                .checked_add(rel_start)
+                .ok_or_else(|| invalid("weight view address overflow"))?;
+            let abs_end = view
+                .address
+                .checked_add(rel_end)
+                .ok_or_else(|| invalid("weight view address overflow"))?;
+            let mut covered_this = false;
+            for &(lo, hi) in &compact {
+                if hi <= abs_start {
+                    continue;
+                }
+                if lo >= abs_end {
+                    break;
+                }
+                any_overlap = true;
+                if lo <= abs_start && abs_end <= hi {
+                    covered_this = true;
+                    break;
+                }
+            }
+            if !covered_this {
+                all_covered = false;
+            }
+        }
+        if all_covered {
+            excluded_names.insert(view.name.clone());
+        } else if any_overlap {
+            return Err(invalid(format!(
+                "weight view {:?} partially overlaps a strided initializer",
+                view.name
+            )));
+        }
+    }
+    if !excluded_names.is_empty() {
+        views.retain(|view| {
+            !excluded_names.contains(&view.name)
+                && !view
+                    .alias_of
+                    .as_ref()
+                    .is_some_and(|target| excluded_names.contains(target))
+        });
+    }
+    Ok(())
+}
 
 pub(crate) fn extract(request: &WeightPayloadRequest) -> Result<WeightPayloadCatalog> {
     let retained = request.allocations.iter().map(|a| a.name.as_str()).collect();
@@ -253,7 +375,11 @@ pub(crate) fn extract_retained(
     for view in &request.views {
         let allocation = allocations.find(view)?;
         let relative = view.address - allocation.address;
-        let placed = occupied_runs(view)?
+        let runs = occupied_runs(view)?;
+        if let Some(partition) = &view.partition {
+            validate_partition_spec(&view.name, partition, &runs)?;
+        }
+        let placed = runs
             .into_iter()
             .map(|(start, end)| {
                 let start = start
@@ -457,53 +583,71 @@ fn number_payload(spans: Vec<PayloadSpan>) -> Vec<PayloadSpan> {
 
 /// Element extent of a view, validating shape, stride, and element width.
 fn element_extent(view: &WeightViewInput) -> Result<u64> {
-    if view.element_bytes == 0 {
-        return Err(invalid(format!("weight view {:?} has no element width", view.name)));
+    element_extent_for_layout(&view.name, view.element_bytes, &view.shape, &view.stride)
+}
+
+fn element_extent_for_layout(
+    name: &str,
+    element_bytes: u64,
+    shape: &[u64],
+    stride: &[u64],
+) -> Result<u64> {
+    if element_bytes == 0 {
+        return Err(invalid(format!("weight view {name:?} has no element width")));
     }
-    if view.shape.len() != view.stride.len() {
+    if shape.len() != stride.len() {
         return Err(invalid(format!(
-            "weight view {:?} shape and stride ranks differ",
-            view.name
+            "weight view {name:?} shape and stride ranks differ"
         )));
     }
-    if view.shape.iter().any(|size| *size == 0) {
-        return Err(invalid(format!("weight view {:?} has an empty dimension", view.name)));
+    if shape.iter().any(|size| *size == 0) {
+        return Err(invalid(format!(
+            "weight view {name:?} has an empty dimension"
+        )));
     }
-    let extent = view
-        .shape
+    let extent = shape
         .iter()
-        .zip(&view.stride)
+        .zip(stride)
         .try_fold(1u64, |extent, (&size, &stride)| {
             (size - 1)
                 .checked_mul(stride)
                 .and_then(|span| extent.checked_add(span))
         })
-        .and_then(|extent| extent.checked_mul(view.element_bytes))
-        .ok_or_else(|| invalid(format!("weight view {:?} extent overflow", view.name)))?;
+        .and_then(|extent| extent.checked_mul(element_bytes))
+        .ok_or_else(|| invalid(format!("weight view {name:?} extent overflow")))?;
     Ok(extent)
 }
 
 /// Exact occupied byte intervals of a view, relative to its own address.
 /// A strided dimension contributes separate runs; a view never owns its holes.
-fn occupied_runs(view: &WeightViewInput) -> Result<Vec<(u64, u64)>> {
-    let element = view.element_bytes;
-    let mut dimensions: Vec<(u64, u64)> = view
-        .shape
+pub(crate) fn occupied_runs(view: &WeightViewInput) -> Result<Vec<(u64, u64)>> {
+    occupied_runs_for_layout(&view.name, view.element_bytes, &view.shape, &view.stride)
+}
+
+/// Exact occupied byte intervals of a tensor layout, relative to offset 0.
+/// A strided dimension contributes separate runs; a view never owns its holes.
+pub(crate) fn occupied_runs_for_layout(
+    name: &str,
+    element_bytes: u64,
+    shape: &[u64],
+    stride: &[u64],
+) -> Result<Vec<(u64, u64)>> {
+    let _ = element_extent_for_layout(name, element_bytes, shape, stride)?;
+    let mut dimensions: Vec<(u64, u64)> = shape
         .iter()
         .copied()
-        .zip(view.stride.iter().copied())
+        .zip(stride.iter().copied())
         .filter(|(size, _)| *size > 1)
         .collect();
     for (size, stride) in &dimensions {
         if *stride == 0 {
             return Err(invalid(format!(
-                "weight view {:?} broadcasts dimension {size} over one address",
-                view.name
+                "weight view {name:?} broadcasts dimension {size} over one address"
             )));
         }
     }
     if dimensions.is_empty() {
-        return Ok(vec![(0, element)]);
+        return Ok(vec![(0, element_bytes)]);
     }
     // Fold dimensions by byte stride so a transposed or permuted contiguous
     // view becomes one run instead of one run per element.
@@ -521,7 +665,7 @@ fn occupied_runs(view: &WeightViewInput) -> Result<Vec<(u64, u64)>> {
         folded += 1;
     }
     let run = run_elements
-        .checked_mul(element)
+        .checked_mul(element_bytes)
         .ok_or_else(|| invalid("weight view run overflow"))?;
     let outer = &dimensions[folded..];
     if outer.is_empty() {
@@ -534,8 +678,7 @@ fn occupied_runs(view: &WeightViewInput) -> Result<Vec<(u64, u64)>> {
     })?;
     if count > MAX_RUNS as u64 {
         return Err(invalid(format!(
-            "weight view {:?} needs {count} runs, above the {MAX_RUNS} run limit",
-            view.name
+            "weight view {name:?} needs {count} runs, above the {MAX_RUNS} run limit"
         )));
     }
     let mut runs = Vec::with_capacity(count as usize);
@@ -552,14 +695,16 @@ fn occupied_runs(view: &WeightViewInput) -> Result<Vec<(u64, u64)>> {
                 .ok_or_else(|| invalid("weight view offset overflow"))?;
         }
         let begin = start
-            .checked_mul(element)
+            .checked_mul(element_bytes)
             .ok_or_else(|| invalid("weight view offset overflow"))?;
-        runs.push((begin, begin + run));
+        let end = begin
+            .checked_add(run)
+            .ok_or_else(|| invalid("weight view offset overflow"))?;
+        runs.push((begin, end));
         let mut dimension = 0;
         loop {
             if dimension == outer.len() {
-                runs.sort_unstable();
-                return Ok(merge_runs(runs));
+                return Ok(super::reachability::merge_ranges(runs));
             }
             indices[dimension] += 1;
             if indices[dimension] < outer[dimension].0 {
@@ -569,18 +714,6 @@ fn occupied_runs(view: &WeightViewInput) -> Result<Vec<(u64, u64)>> {
             dimension += 1;
         }
     }
-}
-
-fn merge_runs(runs: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
-    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(runs.len());
-    for (start, end) in runs {
-        match merged.last_mut() {
-            Some(last) if last.1 == start => last.1 = end,
-            Some(last) if last.1 >= end => {}
-            _ => merged.push((start, end)),
-        }
-    }
-    merged
 }
 
 struct AllocationIndex<'a> {
@@ -630,56 +763,66 @@ impl<'a> AllocationIndex<'a> {
 }
 
 /// Deterministic first-declaration ownership of shared bytes.
+///
+/// Each allocation stores disjoint, non-adjacent claimed intervals as `start -> end`.
 struct Claimed {
-    ranges: BTreeMap<String, Vec<(u64, u64)>>,
+    ranges: BTreeMap<String, BTreeMap<u64, u64>>,
 }
 
 impl Claimed {
     fn new(allocations: &[WeightAllocationInput]) -> Self {
         let ranges = allocations
             .iter()
-            .map(|allocation| (allocation.name.clone(), Vec::new()))
+            .map(|allocation| (allocation.name.clone(), BTreeMap::new()))
             .collect();
         Self { ranges }
     }
 
     fn claim(&mut self, allocation: &str, start: u64, end: u64) -> Vec<(u64, u64)> {
+        if start >= end {
+            return Vec::new();
+        }
         let claimed = self.ranges.entry(allocation.to_string()).or_default();
         let mut pieces = Vec::new();
         let mut cursor = start;
-        for (taken_start, taken_end) in claimed.iter().copied() {
-            if taken_end <= cursor || taken_start >= end {
-                continue;
+        let mut merged_start = start;
+        let mut merged_end = end;
+        let mut to_remove = Vec::new();
+
+        if let Some((&prev_start, &prev_end)) = claimed.range(..=start).next_back() {
+            if prev_end >= start {
+                merged_start = prev_start;
+                merged_end = merged_end.max(prev_end);
+                to_remove.push(prev_start);
+                cursor = cursor.max(prev_end);
+            }
+        }
+        for (&taken_start, &taken_end) in claimed.range(start..) {
+            if taken_start > end {
+                break;
             }
             if taken_start > cursor {
                 pieces.push((cursor, taken_start.min(end)));
             }
             cursor = cursor.max(taken_end);
-            if cursor >= end {
-                break;
-            }
+            merged_end = merged_end.max(taken_end);
+            to_remove.push(taken_start);
         }
         if cursor < end {
             pieces.push((cursor, end));
         }
-        for piece in &pieces {
-            claimed.push(*piece);
+        for key in to_remove {
+            claimed.remove(&key);
         }
-        claimed.sort_unstable();
-        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(claimed.len());
-        for (start, end) in claimed.drain(..) {
-            match merged.last_mut() {
-                Some(last) if last.1 == start => last.1 = end,
-                Some(last) if last.1 >= end => {}
-                _ => merged.push((start, end)),
-            }
-        }
-        *claimed = merged;
+        claimed.insert(merged_start, merged_end);
         pieces
     }
 
-    fn ranges(&self, allocation: &str) -> &[(u64, u64)] {
-        self.ranges.get(allocation).map(Vec::as_slice).unwrap_or(&[])
+    fn ranges(&self, allocation: &str) -> Vec<(u64, u64)> {
+        self.ranges
+            .get(allocation)
+            .map(|map| map.iter().map(|(&s, &e)| (s, e)).collect())
+            .unwrap_or_default()
     }
 }
 
@@ -713,6 +856,308 @@ fn complement(ranges: &[(u64, u64)], low: u64, high: u64) -> Vec<(u64, u64)> {
     pieces
 }
 
+fn first_uncovered_row(
+    occupied: &[(u64, u64)],
+    part: &PartitionPart,
+    inner_span: u64,
+    part_end: u64,
+) -> Option<u64> {
+    let mut start = part.byte_offset;
+    let first = occupied.partition_point(|&(_, end)| end <= start);
+    for &(lo, hi) in &occupied[first..] {
+        if hi <= start {
+            continue;
+        }
+        if start < lo || start + part.atom_row_bytes > hi {
+            break;
+        }
+        if part_end <= hi {
+            return None;
+        }
+
+        // The checked strides order rows by address. Skip every row that fits in
+        // this occupied run, even when a slab contains millions of inner rows.
+        let last_fit = hi - part.atom_row_bytes;
+        let phase = (last_fit - part.byte_offset) % part.outer_stride_bytes;
+        let slab = last_fit - phase;
+        start = if phase >= inner_span - part.atom_row_bytes {
+            slab + part.outer_stride_bytes
+        } else {
+            slab + (phase / part.inner_stride_bytes + 1) * part.inner_stride_bytes
+        };
+    }
+    Some(start)
+}
+
+fn parts_pairwise_disjoint(parts: &[PartitionPart]) -> bool {
+    let mut envelopes: Vec<(u64, u64)> = Vec::with_capacity(parts.len());
+    let mut inner_groups: BTreeMap<(u64, u64, u64, u64), Vec<(u64, u64)>> = BTreeMap::new();
+    let mut outer_groups: BTreeMap<(u64, u64), Vec<(u64, u64)>> = BTreeMap::new();
+
+    for part in parts {
+        match (part.outer_rows, part.inner_count) {
+            (1, 1) => {
+                let Some(end) = part.byte_offset.checked_add(part.atom_row_bytes) else {
+                    return false;
+                };
+                envelopes.push((part.byte_offset, end));
+            }
+            (1, ic) => {
+                outer_groups
+                    .entry((ic, part.inner_stride_bytes))
+                    .or_default()
+                    .push((part.byte_offset, part.atom_row_bytes));
+            }
+            (oc, 1) => {
+                outer_groups
+                    .entry((oc, part.outer_stride_bytes))
+                    .or_default()
+                    .push((part.byte_offset, part.atom_row_bytes));
+            }
+            (oc, ic) => {
+                inner_groups
+                    .entry((oc, part.outer_stride_bytes, ic, part.inner_stride_bytes))
+                    .or_default()
+                    .push((part.byte_offset, part.atom_row_bytes));
+            }
+        }
+    }
+
+    for ((outer_count, outer_stride, inner_count, inner_stride), mut members) in inner_groups {
+        members.sort_unstable();
+        let Some(inner_repeat_span) = (inner_count - 1).checked_mul(inner_stride) else {
+            return false;
+        };
+        let mut idx = 0usize;
+        while idx < members.len() {
+            let base = members[idx].0;
+            let mut prev_phase_end = 0u64;
+            let mut max_phase_end = 0u64;
+            let mut count_in_cluster = 0usize;
+            while idx < members.len() {
+                let (off, nbytes) = members[idx];
+                let Some(phase) = off.checked_sub(base) else {
+                    return false;
+                };
+                let Some(phase_end) = phase.checked_add(nbytes) else {
+                    return false;
+                };
+                let fits_outer = inner_repeat_span
+                    .checked_add(phase_end)
+                    .is_some_and(|span| span <= outer_stride);
+                if phase_end > inner_stride || !fits_outer {
+                    if count_in_cluster > 0 {
+                        break;
+                    }
+                    return false;
+                }
+                if phase < prev_phase_end {
+                    return false;
+                }
+                prev_phase_end = phase_end;
+                max_phase_end = max_phase_end.max(phase_end);
+                count_in_cluster += 1;
+                idx += 1;
+            }
+            let Some(inner_span) = inner_repeat_span.checked_add(max_phase_end) else {
+                return false;
+            };
+            outer_groups
+                .entry((outer_count, outer_stride))
+                .or_default()
+                .push((base, inner_span));
+        }
+    }
+
+    for ((outer_count, outer_stride), mut members) in outer_groups {
+        members.sort_unstable();
+        let Some(outer_repeat_span) = (outer_count - 1).checked_mul(outer_stride) else {
+            return false;
+        };
+        let mut idx = 0usize;
+        while idx < members.len() {
+            let base = members[idx].0;
+            let mut prev_phase_end = 0u64;
+            let mut max_phase_end = 0u64;
+            let mut count_in_cluster = 0usize;
+            while idx < members.len() {
+                let (off, span) = members[idx];
+                let Some(phase) = off.checked_sub(base) else {
+                    return false;
+                };
+                let Some(phase_end) = phase.checked_add(span) else {
+                    return false;
+                };
+                if phase_end > outer_stride {
+                    if count_in_cluster > 0 {
+                        break;
+                    }
+                    return false;
+                }
+                if phase < prev_phase_end {
+                    return false;
+                }
+                prev_phase_end = phase_end;
+                max_phase_end = max_phase_end.max(phase_end);
+                count_in_cluster += 1;
+                idx += 1;
+            }
+            let Some(cluster_span) = outer_repeat_span.checked_add(max_phase_end) else {
+                return false;
+            };
+            let Some(cluster_end) = base.checked_add(cluster_span) else {
+                return false;
+            };
+            envelopes.push((base, cluster_end));
+        }
+    }
+
+    envelopes.sort_unstable();
+    !envelopes.windows(2).any(|pair| pair[1].0 < pair[0].1)
+}
+
+/// Validate a view's declared partition geometry against its view-relative occupied intervals.
+pub(crate) fn validate_partition_spec(
+    view_name: &str,
+    spec: &PartitionSpec,
+    occupied: &[(u64, u64)],
+) -> Result<()> {
+    let PartitionSpec::Partitioned { lcm_shards, parts } = spec else {
+        return Ok(());
+    };
+    if *lcm_shards == 0 {
+        return Err(invalid(format!(
+            "weight view {view_name:?} partition requires lcm_shards >= 1"
+        )));
+    }
+    if parts.is_empty() {
+        return Err(invalid(format!(
+            "weight view {view_name:?} partitioned spec requires at least one part"
+        )));
+    }
+    if occupied.is_empty() {
+        return Err(invalid(format!(
+            "weight view {view_name:?} has no occupied bytes for partition"
+        )));
+    }
+    let mut total_part_bytes = 0u64;
+    for (part_idx, part) in parts.iter().enumerate() {
+        if part.shard_index >= *lcm_shards {
+            return Err(invalid(format!(
+                "weight view {view_name:?} partition part {part_idx} shard_index {} >= lcm_shards {lcm_shards}",
+                part.shard_index
+            )));
+        }
+        if part.outer_rows == 0 {
+            return Err(invalid(format!(
+                "weight view {view_name:?} partition part {part_idx} requires outer_rows >= 1"
+            )));
+        }
+        if part.atom_row_bytes == 0 {
+            return Err(invalid(format!(
+                "weight view {view_name:?} partition part {part_idx} requires atom_row_bytes >= 1"
+            )));
+        }
+        if part.inner_count == 0 {
+            return Err(invalid(format!(
+                "weight view {view_name:?} partition part {part_idx} requires inner_count >= 1"
+            )));
+        }
+        let inner_span = if part.inner_count == 1 {
+            if part.inner_stride_bytes != 0 {
+                return Err(invalid(format!(
+                    "weight view {view_name:?} partition part {part_idx} requires inner_stride_bytes == 0 when inner_count == 1"
+                )));
+            }
+            part.atom_row_bytes
+        } else {
+            if part.inner_stride_bytes < part.atom_row_bytes {
+                return Err(invalid(format!(
+                    "weight view {view_name:?} partition part {part_idx} inner_stride_bytes {} < atom_row_bytes {}",
+                    part.inner_stride_bytes, part.atom_row_bytes
+                )));
+            }
+            (part.inner_count - 1)
+                .checked_mul(part.inner_stride_bytes)
+                .and_then(|n| n.checked_add(part.atom_row_bytes))
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "weight view {view_name:?} partition part {part_idx} inner span overflow"
+                    ))
+                })?
+        };
+        if part.outer_stride_bytes < inner_span {
+            return Err(invalid(format!(
+                "weight view {view_name:?} partition part {part_idx} outer_stride_bytes {} < inner_span {inner_span}",
+                part.outer_stride_bytes
+            )));
+        }
+        let outer_span = (part.outer_rows - 1)
+            .checked_mul(part.outer_stride_bytes)
+            .and_then(|n| n.checked_add(inner_span))
+            .ok_or_else(|| {
+                invalid(format!(
+                    "weight view {view_name:?} partition part {part_idx} outer span overflow"
+                ))
+            })?;
+        let part_end = part.byte_offset.checked_add(outer_span).ok_or_else(|| {
+            invalid(format!(
+                "weight view {view_name:?} partition part {part_idx} offset overflow"
+            ))
+        })?;
+        let part_bytes = part
+            .outer_rows
+            .checked_mul(part.inner_count)
+            .and_then(|n| n.checked_mul(part.atom_row_bytes))
+            .ok_or_else(|| {
+                invalid(format!(
+                    "weight view {view_name:?} partition part {part_idx} byte count overflow"
+                ))
+            })?;
+        total_part_bytes = total_part_bytes.checked_add(part_bytes).ok_or_else(|| {
+            invalid(format!(
+                "weight view {view_name:?} partition total byte count overflow"
+            ))
+        })?;
+
+        if let Some(start) = first_uncovered_row(occupied, part, inner_span, part_end) {
+            if occupied.len() == 1 {
+                return Err(invalid(format!(
+                    "weight view {view_name:?} partition part {part_idx} span [{}..{part_end}) exceeds occupied view bytes",
+                    part.byte_offset
+                )));
+            }
+            let end = start + part.atom_row_bytes;
+            return Err(invalid(format!(
+                "weight view {view_name:?} partition part {part_idx} run [{start}..{end}) lies outside occupied view bytes"
+            )));
+        }
+    }
+    if !parts_pairwise_disjoint(parts) {
+        return Err(invalid(format!(
+            "weight view {view_name:?} partition parts overlap"
+        )));
+    }
+    let total_occupied_bytes = occupied.iter().try_fold(0u64, |sum, &(start, end)| {
+        let len = end.checked_sub(start).ok_or_else(|| {
+            invalid(format!(
+                "weight view {view_name:?} has invalid occupied interval [{start}..{end})"
+            ))
+        })?;
+        sum.checked_add(len).ok_or_else(|| {
+            invalid(format!(
+                "weight view {view_name:?} occupied byte count overflow"
+            ))
+        })
+    })?;
+    if total_part_bytes != total_occupied_bytes {
+        return Err(invalid(format!(
+            "weight view {view_name:?} partition covers {total_part_bytes} bytes, expected all {total_occupied_bytes} occupied bytes"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -735,6 +1180,7 @@ mod tests {
             packing: "bfloat16".into(),
             packing_parameters: None,
             statistics_domain: String::new(),
+            partition: None,
             element_bytes: 2,
             shape,
             stride,
@@ -1215,5 +1661,159 @@ mod tests {
             vec![]
         ))
         .is_err());
+    }
+
+    #[test]
+    fn claimed_tracks_disjoint_and_overlapping_pieces_in_order() {
+        let mut claimed = Claimed::new(&[allocation("device-0", 0, 0x1000)]);
+        assert_eq!(claimed.claim("device-0", 10, 20), vec![(10, 20)]);
+        assert_eq!(claimed.claim("device-0", 30, 40), vec![(30, 40)]);
+        assert_eq!(
+            claimed.claim("device-0", 5, 45),
+            vec![(5, 10), (20, 30), (40, 45)]
+        );
+        assert_eq!(claimed.ranges("device-0"), vec![(5, 45)]);
+        assert_eq!(claimed.claim("device-0", 45, 60), vec![(45, 60)]);
+        assert_eq!(claimed.ranges("device-0"), vec![(5, 60)]);
+        assert!(claimed.claim("device-0", 10, 50).is_empty());
+    }
+
+    #[test]
+    fn exclude_covered_views_drops_strided_views_and_aliases_and_rejects_partial_overlap() {
+        let covered = view("experts.w1", 0x1000, vec![8], vec![1]);
+        let mut alias = view("experts.w1_alias", 0x1000, vec![8], vec![1]);
+        alias.alias_of = Some("experts.w1".into());
+        let kept = view("router.w", 0x2000, vec![8], vec![1]);
+        let mut views = vec![covered, alias, kept];
+        exclude_covered_views(&mut views, &[(0x1000, 16)]).unwrap();
+        assert_eq!(views.len(), 1);
+        assert_eq!(views[0].name, "router.w");
+
+        let partial = view("overlap.w", 0x1008, vec![8], vec![1]);
+        let mut partial_views = vec![partial];
+        let err = exclude_covered_views(&mut partial_views, &[(0x1000, 16)]).unwrap_err();
+        assert!(err.to_string().contains("partially overlaps"));
+    }
+
+    #[test]
+    fn padded_lcm_partition_covers_interleaved_columns_without_claiming_padding() {
+        // Two interleaved BF16 columns with padding between slabs and optionally between rows.
+        for (slabs, rows, stride) in [(2, 1, 4), (2, 3, 8), (128, 12_288, 4)] {
+            let pitch = rows * stride + 256;
+            let weights = allocation("weights", 0x1000, slabs * pitch);
+            let mut scales = view(
+                "scales",
+                0x1000,
+                vec![slabs, rows, 2],
+                vec![pitch / 2, stride / 2, 1],
+            );
+            scales.partition = Some(PartitionSpec::Partitioned {
+                lcm_shards: 2,
+                parts: (0..2)
+                    .map(|shard_index| PartitionPart {
+                        shard_index,
+                        byte_offset: u64::from(shard_index) * 2,
+                        outer_rows: slabs,
+                        outer_stride_bytes: pitch,
+                        atom_row_bytes: 2,
+                        inner_count: rows,
+                        inner_stride_bytes: if rows == 1 { 0 } else { stride },
+                    })
+                    .collect(),
+            });
+            let mut input = request(vec![weights], vec![scales]);
+            let catalog = extract(&input).unwrap();
+            assert_eq!(catalog.groups[0].nbytes, slabs * rows * 4);
+            assert_eq!(catalog.state.nbytes, slabs * (pitch - rows * 4));
+
+            // The byte count still matches, but the second shard slab starts in a gap.
+            input.views[0].stride[0] += 1;
+            let error = extract(&input).unwrap_err().to_string();
+            assert!(error.contains("outside occupied view bytes"), "{error}");
+        }
+    }
+
+    #[test]
+    fn partial_partition_coverage_and_zero_dimensions_are_rejected_while_0d_scalars_succeed() {
+        let alloc = allocation("device-0", 0x1000, 0x1000);
+
+        // Missing 1 byte out of a 64-byte view must be rejected loudly.
+        let mut missing_one_byte = view("w.missing_byte", 0x1000, vec![64], vec![1]);
+        missing_one_byte.element_bytes = 1;
+        missing_one_byte.partition = Some(PartitionSpec::Partitioned {
+            lcm_shards: 2,
+            parts: vec![
+                PartitionPart {
+                    shard_index: 0,
+                    byte_offset: 0,
+                    outer_rows: 1,
+                    outer_stride_bytes: 32,
+                    atom_row_bytes: 32,
+                    inner_count: 1,
+                    inner_stride_bytes: 0,
+                },
+                PartitionPart {
+                    shard_index: 1,
+                    byte_offset: 32,
+                    outer_rows: 1,
+                    outer_stride_bytes: 31,
+                    atom_row_bytes: 31,
+                    inner_count: 1,
+                    inner_stride_bytes: 0,
+                },
+            ],
+        });
+        let err = extract(&request(vec![alloc.clone()], vec![missing_one_byte]))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("covers 63 bytes, expected all 64"), "{err}");
+
+        // Missing trailing rows in a 2D view must be rejected loudly.
+        let mut missing_rows = view("w.missing_rows", 0x1000, vec![4, 32], vec![32, 1]);
+        missing_rows.element_bytes = 1;
+        missing_rows.partition = Some(PartitionSpec::Partitioned {
+            lcm_shards: 2,
+            parts: vec![
+                PartitionPart {
+                    shard_index: 0,
+                    byte_offset: 0,
+                    outer_rows: 3,
+                    outer_stride_bytes: 32,
+                    atom_row_bytes: 16,
+                    inner_count: 1,
+                    inner_stride_bytes: 0,
+                },
+                PartitionPart {
+                    shard_index: 1,
+                    byte_offset: 16,
+                    outer_rows: 3,
+                    outer_stride_bytes: 32,
+                    atom_row_bytes: 16,
+                    inner_count: 1,
+                    inner_stride_bytes: 0,
+                },
+            ],
+        });
+        let err = extract(&request(vec![alloc.clone()], vec![missing_rows]))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("covers 96 bytes, expected all 128"), "{err}");
+
+        // Zero-sized dimensions must fail cleanly in occupied_runs and exclude_covered_views without panicking.
+        for bad_shape in [vec![0u64], vec![0, 4], vec![4, 0]] {
+            let bad_stride = vec![1u64; bad_shape.len()];
+            let zero_dim = view("w.zero_dim", 0x1000, bad_shape, bad_stride);
+            assert!(occupied_runs(&zero_dim).is_err());
+            let mut views = vec![zero_dim];
+            assert!(exclude_covered_views(&mut views, &[(0x1000, 16)]).is_err());
+        }
+
+        // 0D scalar views (empty shape and stride) occupy exactly element_bytes.
+        let mut scalar = view("w.scalar", 0x1000, vec![], vec![]);
+        scalar.element_bytes = 4;
+        assert_eq!(occupied_runs(&scalar).unwrap(), vec![(0, 4)]);
+        let catalog = extract(&request(vec![alloc], vec![scalar])).unwrap();
+        assert_eq!(catalog.groups.len(), 1);
+        assert_eq!(catalog.groups[0].nbytes, 4);
     }
 }

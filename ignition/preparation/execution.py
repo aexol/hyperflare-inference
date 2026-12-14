@@ -17,6 +17,33 @@ from ignition.components.completion import validate_completion_buffers
 from .graphs import PreparedGraphBundle
 
 
+_DIFFUSION_KINDS = ("diffusion_encode", "diffusion_denoise", "diffusion_decode")
+_RESERVED_OUTPUT_BUFFERS = frozenset({
+    "frame_index",
+    "submission_sequence",
+    "completion_records",
+    "completion_logprobs",
+    "prompt_logprobs",
+    "proposal_confidence",
+    "completion_speculative_survival",
+    "readiness_timestamps",
+})
+
+
+@dataclass(frozen=True)
+class OutputReadback:
+    """Registered device buffer copied back to the host when a graph completes."""
+
+    buffer_name: str
+    rank_zero_only: bool = True
+
+    def __post_init__(self):
+        if not isinstance(self.buffer_name, str) or not self.buffer_name.strip():
+            raise ValueError("output readback requires a nonempty buffer_name")
+        if type(self.rank_zero_only) is not bool:
+            raise TypeError("output readback rank_zero_only must be a bool")
+
+
 @dataclass(frozen=True)
 class GraphSignature:
     kind: str
@@ -29,10 +56,11 @@ class GraphSignature:
     packed_token_capacity: int = 0
     draft_tokens: int | None = None
     confidence_width: int = 0
+    output_bindings: tuple[OutputReadback, ...] = ()
 
     def __post_init__(self):
         if self.kind not in ("init", "restore", "snapshot", "prefill", "terminal_prefill", "scored_prefill",
-                             "decode", "resume", "vision", "speculative", "mixed"):
+                             "decode", "resume", "vision", "speculative", "mixed", *_DIFFUSION_KINDS):
             raise ValueError("unknown prepared graph operation")
         if self.kind == "scored_prefill" and (self.batch_capacity != 1
                 or self.token_capacity < 64 or self.token_capacity % 64
@@ -48,8 +76,26 @@ class GraphSignature:
             raise ValueError("speculative graphs require speculation")
         if self.kind == "decode" and self.speculation_enabled is True:
             raise ValueError("ordinary decode graphs require disabled speculation")
+        if self.kind in _DIFFUSION_KINDS and self.speculation_enabled is True:
+            raise ValueError("diffusion graphs cannot enable speculation")
         if any(type(value) is not int or value <= 0 for value in (self.batch_capacity, self.token_capacity)):
             raise ValueError("graph capacities must be positive integers")
+        if self.kind in _DIFFUSION_KINDS and not 1 <= self.batch_capacity <= MAX_CONCURRENCY:
+            raise ValueError(f"diffusion graphs require batch capacities in [1, {MAX_CONCURRENCY}]")
+        if not isinstance(self.output_bindings, tuple) or any(
+            not isinstance(binding, OutputReadback) for binding in self.output_bindings
+        ):
+            raise TypeError("output_bindings must be a tuple of OutputReadback objects")
+        output_names = [binding.buffer_name for binding in self.output_bindings]
+        if len(set(output_names)) != len(output_names):
+            raise ValueError("graph output_bindings buffer names must be unique")
+        for output_name in output_names:
+            if output_name in _RESERVED_OUTPUT_BUFFERS:
+                raise ValueError(f"output_binding cannot alias reserved buffer {output_name!r}")
+            if output_name in self.inputs:
+                raise ValueError(f"output_binding {output_name!r} cannot be listed in graph inputs")
+        if self.kind == "diffusion_decode" and not self.output_bindings:
+            raise ValueError("diffusion_decode graphs require at least one output_binding")
         if self.kind == "speculative" and (
                 not 1 <= self.batch_capacity <= MAX_CONCURRENCY or not 1 <= self.token_capacity < 1 << 31):
             raise ValueError(f"speculative graphs require batch capacities in [1, {MAX_CONCURRENCY}] and positive Int32 verification widths")
@@ -75,9 +121,24 @@ class GraphSignature:
                 raise ValueError("draft depth requires a speculation-enabled graph")
         elif self.prefill_capacity:
             raise ValueError("only mixed graphs declare a separate prefill capacity")
-        if (type(self.packed_token_capacity) is not int or self.packed_token_capacity < 0
-                or (self.packed_token_capacity and (self.kind != "speculative"
-                    or not self.batch_capacity <= self.packed_token_capacity <= self.batch_capacity * self.token_capacity))):
+        if type(self.packed_token_capacity) is not int or self.packed_token_capacity < 0:
+            raise ValueError("packed token capacity must be a nonnegative integer")
+        if self.kind in ("prefill", "terminal_prefill") and self.batch_capacity >= 2:
+            if (not 2 <= self.batch_capacity <= MAX_CONCURRENCY
+                    or self.packed_token_capacity < 64
+                    or self.packed_token_capacity % 64
+                    or self.packed_token_capacity >= 1 << 31
+                    or self.token_capacity > self.packed_token_capacity
+                    or not self.batch_capacity <= self.packed_token_capacity <= self.batch_capacity * self.token_capacity):
+                raise ValueError(
+                    "packed prefill graphs require aligned total token capacity within the batch and per-request bounds"
+                )
+            if any(name in self.inputs for name in (
+                    "vision_token_indices", "vision_feature_slot", "vision_left", "vision_right")):
+                raise ValueError("packed prefill graphs do not support vision inputs")
+        elif self.packed_token_capacity and (
+                self.kind != "speculative"
+                or not self.batch_capacity <= self.packed_token_capacity <= self.batch_capacity * self.token_capacity):
             raise ValueError("packed verification capacity must fit the batch and per-request prefix bounds")
         if self.kind == "speculative":
             if "speculative_prefix_limits" in self.inputs and (
@@ -153,6 +214,222 @@ class PersistentWorker:
             raise ValueError("persistent worker stop_flag_offset must be a nonnegative 4-byte-aligned integer")
 
 
+def set_graph_instantiation_flags(graph, flags: int | None) -> int | None:
+    """Attach or clear validated CUDA graph instantiation flags on a recorded retained graph.
+
+    Must be called after ``record_export_graph`` / ``capture_forwards`` (which resets prior
+    overrides before recording). When ``flags`` is an integer bitmask, validates that ``graph``
+    retains a live CUDA graph template (rejecting ``RecordedExportGraph`` and post-release
+    metadata wrappers) and ORs ``flags`` with any permitted flags already on the instantiated
+    executable so flags such as ``AUTO_FREE_ON_LAUNCH`` are preserved. Passing ``None`` clears
+    any explicit override.
+    """
+    from .runtime_core import (
+        _validated_executable_instantiation_flags,
+        validate_instantiation_flags,
+        validate_retained_template,
+    )
+
+    if flags is None:
+        if hasattr(graph, "_flare_instantiation_flags"):
+            delattr(graph, "_flare_instantiation_flags")
+        return None
+    validate_instantiation_flags(flags)
+    validate_retained_template(graph)
+    prior_flags = 0
+    raw_exec = getattr(graph, "raw_cuda_graph_exec", None)
+    if callable(raw_exec):
+        try:
+            has_exec = bool(int(raw_exec()))
+        except RuntimeError:
+            has_exec = False
+        if has_exec:
+            prior_flags = _validated_executable_instantiation_flags(graph)
+    combined = prior_flags | flags
+    graph._flare_instantiation_flags = combined
+    return combined
+
+
+def graph_instantiation_flags(graph) -> int | None:
+    """Return the CUDA graph instantiation flags override recorded on ``graph``, or ``None`` when unset."""
+    flags = getattr(graph, "_flare_instantiation_flags", None)
+    return None if flags is None else int(flags)
+
+
+def reject_in_process_async_transfers(channels) -> None:
+    """Reject in-process execution when async transfer channels require native core serving."""
+    if channels:
+        raise ValueError(
+            "async transfer channels require native core serving (export a core and serve with flare run)"
+        )
+
+
+@dataclass(frozen=True)
+class AsyncTransferChannel:
+    """Stateless async extent-copy channel driven by a mapped-host command ring."""
+
+    name: str
+    device_pool: str
+    control_buffer: str
+    control_offset: int = 0
+    control_bytes: int = 0
+    device_completions_buffer: str | None = None
+    device_completions_offset: int = 0
+    completion_slots: int = 64
+    ring_capacity: int = 64
+    max_host_pool_bytes: int = 0
+    alignment: int = 4096
+    extent_directory: str = ""
+    extent_segments: tuple[str, ...] = ()
+    extent_segment_names: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        if not isinstance(self.name, str) or not self.name.strip():
+            raise ValueError("async transfer channel requires a nonempty name")
+        if not isinstance(self.device_pool, str) or not self.device_pool.strip():
+            raise ValueError("async transfer channel requires a nonempty device_pool name")
+        if not isinstance(self.control_buffer, str) or not self.control_buffer.strip():
+            raise ValueError("async transfer channel requires a nonempty control_buffer name")
+        if type(self.control_offset) is not int or self.control_offset < 0 or self.control_offset % 64:
+            raise ValueError("async transfer control_offset must be nonnegative and 64-byte aligned")
+        if type(self.control_bytes) is not int or self.control_bytes < 0:
+            raise ValueError("async transfer control_bytes must be a nonnegative integer")
+        if self.device_completions_buffer is not None and (
+            not isinstance(self.device_completions_buffer, str) or not self.device_completions_buffer.strip()
+        ):
+            raise ValueError("async transfer device_completions_buffer must be a nonempty name or None")
+        if (
+            type(self.device_completions_offset) is not int
+            or self.device_completions_offset < 0
+            or self.device_completions_offset % 8
+        ):
+            raise ValueError("async transfer device_completions_offset must be nonnegative and 8-byte aligned")
+        if type(self.completion_slots) is not int or not 0 < self.completion_slots < (1 << 32):
+            raise ValueError("async transfer completion_slots must be a positive uint32")
+        if (
+            type(self.ring_capacity) is not int
+            or not 16 <= self.ring_capacity <= 4096
+            or (self.ring_capacity & (self.ring_capacity - 1)) != 0
+        ):
+            raise ValueError("async transfer ring_capacity must be a power of two in [16, 4096]")
+        if type(self.max_host_pool_bytes) is not int or not 0 <= self.max_host_pool_bytes < (1 << 64):
+            raise ValueError("async transfer max_host_pool_bytes must be a uint64")
+        if (
+            type(self.alignment) is not int
+            or self.alignment < 4096
+            or self.alignment >= (1 << 32)
+            or (self.alignment & (self.alignment - 1)) != 0
+        ):
+            raise ValueError("async transfer alignment must be a power of two >= 4096")
+        if bool(self.extent_directory) != bool(self.extent_segments):
+            raise ValueError("async transfer extent_directory and extent_segments must be set together")
+        if self.extent_directory and self.alignment > 4096:
+            raise ValueError(
+                f"async transfer alignment {self.alignment} exceeds core container alignment 4096 "
+                "for external extents"
+            )
+        if self.extent_segment_names and len(self.extent_segment_names) != len(self.extent_segments):
+            raise ValueError("async transfer extent_segment_names must match extent_segments length")
+
+
+@dataclass(frozen=True)
+class StridedFieldSpec:
+    """One tensor slice scattered from each fixed-stride record of a shared file payload."""
+
+    address: int
+    destination_stride: int
+    source_offset: int
+    nbytes: int
+    inner_count: int = 1
+    inner_source_stride: int = 0
+    inner_destination_stride: int = 0
+
+    def __post_init__(self):
+        if type(self.address) is not int or self.address <= 0:
+            raise ValueError("strided field address must be a positive integer")
+        if type(self.nbytes) is not int or self.nbytes <= 0:
+            raise ValueError("strided field nbytes must be a positive integer")
+        if type(self.source_offset) is not int or self.source_offset < 0:
+            raise ValueError("strided field source_offset must be nonnegative")
+        if type(self.inner_count) is not int or self.inner_count < 0:
+            raise ValueError("strided field inner_count must be a nonnegative integer")
+        if type(self.inner_source_stride) is not int or self.inner_source_stride < 0:
+            raise ValueError("strided field inner_source_stride must be nonnegative")
+        if type(self.inner_destination_stride) is not int or self.inner_destination_stride < 0:
+            raise ValueError("strided field inner_destination_stride must be nonnegative")
+        if self.inner_count <= 1:
+            if self.inner_source_stride != 0 or self.inner_destination_stride != 0:
+                raise ValueError("strided field inner strides must be 0 when inner_count <= 1")
+            inner_dst_span = self.nbytes
+        else:
+            if self.inner_source_stride < self.nbytes:
+                raise ValueError("strided field inner_source_stride must be >= nbytes")
+            if self.inner_destination_stride < self.nbytes:
+                raise ValueError("strided field inner_destination_stride must be >= nbytes")
+            inner_dst_span = (self.inner_count - 1) * self.inner_destination_stride + self.nbytes
+        if type(self.destination_stride) is not int or self.destination_stride < inner_dst_span:
+            raise ValueError("strided field destination_stride must cover its inner span")
+
+
+@dataclass(frozen=True)
+class StridedInitializerSpec:
+    """File-backed fixed-stride record table scattered into resident GPU/host allocations at load."""
+
+    source_path: str
+    record_stride: int
+    record_count: int
+    fields: tuple[StridedFieldSpec, ...]
+    source_offset: int = 0
+    payload_name: str | None = None
+
+    def __post_init__(self):
+        if not isinstance(self.source_path, str) or not self.source_path.strip():
+            raise ValueError("strided initializer requires a nonempty source_path")
+        if type(self.source_offset) is not int or self.source_offset < 0:
+            raise ValueError("strided initializer source_offset must be nonnegative")
+        if type(self.record_stride) is not int or self.record_stride <= 0:
+            raise ValueError("strided initializer record_stride must be positive")
+        if type(self.record_count) is not int or self.record_count <= 0:
+            raise ValueError("strided initializer record_count must be positive")
+        if not self.fields or any(not isinstance(f, StridedFieldSpec) for f in self.fields):
+            raise ValueError("strided initializer requires at least one StridedFieldSpec")
+        for f in self.fields:
+            inner_src_span = (
+                f.nbytes
+                if f.inner_count <= 1
+                else (f.inner_count - 1) * f.inner_source_stride + f.nbytes
+            )
+            if f.source_offset + inner_src_span > self.record_stride:
+                raise ValueError("strided field source range exceeds record_stride")
+
+    def to_native_dict(self) -> dict[str, Any]:
+        return {
+            "source_path": self.source_path,
+            "source_offset": self.source_offset,
+            "record_stride": self.record_stride,
+            "record_count": self.record_count,
+            "fields": [
+                {
+                    "address": f.address,
+                    "destination_stride": f.destination_stride,
+                    "source_offset": f.source_offset,
+                    "nbytes": f.nbytes,
+                    **(
+                        {
+                            "inner_count": f.inner_count,
+                            "inner_source_stride": f.inner_source_stride,
+                            "inner_destination_stride": f.inner_destination_stride,
+                        }
+                        if f.inner_count > 1
+                        else {}
+                    ),
+                }
+                for f in self.fields
+            ],
+            "payload_name": self.payload_name,
+        }
+
+
 class PreparedExecution(PreparedGraphBundle):
     """Retain immutable graph ownership and export the matching native ABI.
 
@@ -164,7 +441,9 @@ class PreparedExecution(PreparedGraphBundle):
 
     def __init__(self, *, signatures: Mapping[str, GraphSignature], max_active: int = 4,
                  estimated_durations_ns=None, export_zero_ranges=(), export_events=None,
-                 tuning_graphs=None, tuned_bindings=None, persistent_workers=(), **kwargs):
+                 tuning_graphs=None, tuned_bindings=None, persistent_workers=(),
+                 async_transfers=(), strided_initializers=(), deployment_id: str | None = None,
+                 **kwargs):
         serving = dict(kwargs.pop("graphs"))
         tuners = dict(tuning_graphs or {})
         if set(serving).intersection(tuners):
@@ -193,6 +472,17 @@ class PreparedExecution(PreparedGraphBundle):
         self.serving_graphs = MappingProxyType(serving)
         self.tuning_graphs = MappingProxyType(tuners)
         self.persistent_workers = workers
+        if async_transfers is None:
+            channels = ()
+        elif isinstance(async_transfers, AsyncTransferChannel):
+            raise TypeError("async_transfers must be a sequence of AsyncTransferChannel objects")
+        else:
+            channels = tuple(async_transfers)
+        if any(not isinstance(value, AsyncTransferChannel) for value in channels):
+            raise TypeError("async transfer channels must be AsyncTransferChannel objects")
+        if len({ch.name for ch in channels}) != len(channels):
+            raise ValueError("async transfer channel names must be unique")
+        self.async_transfers = channels
         bindings = {name: tuple(values) for name, values in (tuned_bindings or {}).items()}
         if not bindings.keys() <= serving.keys():
             raise ValueError("tuned bindings must name serving graphs")
@@ -216,6 +506,32 @@ class PreparedExecution(PreparedGraphBundle):
                 raise ValueError("graph width, draft depth, or confidence exceeds completion token capacity")
         uploads = {"frame_index", "submission_sequence", "logprob_requested", "logprob_token_ids", "logprob_token_id_counts"}
         uploads.update(field for signature in signatures.values() for field in signature.inputs)
+        all_outputs = set()
+        for name, signature in signatures.items():
+            for binding in signature.output_bindings:
+                if binding.buffer_name not in self.buffers:
+                    raise ValueError(
+                        f"graph {name!r} output_binding references unregistered buffer {binding.buffer_name!r}"
+                    )
+                out_tensor = self.buffers[binding.buffer_name]
+                if not out_tensor.is_contiguous():
+                    raise ValueError(
+                        f"output_binding {binding.buffer_name!r} in graph {name!r} must be contiguous"
+                    )
+                nbytes = out_tensor.numel() * out_tensor.element_size()
+                if (
+                    out_tensor.ndim < 1
+                    or out_tensor.shape[0] != signature.batch_capacity
+                    or nbytes <= 0
+                    or nbytes % signature.batch_capacity != 0
+                ):
+                    raise ValueError(
+                        f"output_binding {binding.buffer_name!r} in graph {name!r} must have shape[0] == "
+                        f"{signature.batch_capacity} with positive byte extent divisible by batch_capacity"
+                    )
+                all_outputs.add(binding.buffer_name)
+        if uploads.intersection(all_outputs):
+            raise ValueError("graph output_bindings cannot receive host uploads")
         for name, tuner in tuners.items():
             if not {*tuner.outputs, tuner.status_buffer} <= self.buffers.keys():
                 raise ValueError("tuning graphs reference unregistered persistent buffers")
@@ -224,6 +540,8 @@ class PreparedExecution(PreparedGraphBundle):
                 raise ValueError("tuning graph status must be int32[1]")
             if uploads.intersection((*tuner.outputs, tuner.status_buffer)):
                 raise ValueError("tuning outputs and status cannot receive host uploads")
+            if all_outputs.intersection((*tuner.outputs, tuner.status_buffer)):
+                raise ValueError("tuning storage cannot overlap graph output_bindings")
         for values in bindings.values():
             if any(not isinstance(value, TunedBinding) for value in values):
                 raise TypeError("serving tuning dependencies must be TunedBinding objects")
@@ -241,6 +559,26 @@ class PreparedExecution(PreparedGraphBundle):
             stop_nbytes = stop_tensor.numel() * stop_tensor.element_size()
             if worker.stop_flag_offset + 4 > stop_nbytes:
                 raise ValueError("persistent worker stop flag exceeds its registered buffer")
+        for ch in self.async_transfers:
+            if ch.control_buffer not in self.buffers:
+                raise ValueError("async transfer control_buffer must be a registered execution buffer")
+            if ch.control_buffer in uploads:
+                raise ValueError("async transfer control_buffer cannot receive host uploads")
+            ctrl_tensor = self.buffers[ch.control_buffer]
+            ctrl_buf_bytes = ctrl_tensor.numel() * ctrl_tensor.element_size()
+            min_ctrl = 256 + ch.ring_capacity * 64 + ch.completion_slots * 8
+            ctrl_len = (ctrl_buf_bytes - ch.control_offset) if ch.control_bytes == 0 else ch.control_bytes
+            if ctrl_len < min_ctrl or ch.control_offset + ctrl_len > ctrl_buf_bytes:
+                raise ValueError("async transfer control region does not fit its registered buffer")
+            if ch.device_completions_buffer is not None:
+                if ch.device_completions_buffer not in self.buffers:
+                    raise ValueError("async transfer device_completions_buffer must be a registered execution buffer")
+                if ch.device_completions_buffer in uploads:
+                    raise ValueError("async transfer device_completions_buffer cannot receive host uploads")
+                comp_tensor = self.buffers[ch.device_completions_buffer]
+                comp_buf_bytes = comp_tensor.numel() * comp_tensor.element_size()
+                if ch.device_completions_offset + ch.completion_slots * 8 > comp_buf_bytes:
+                    raise ValueError("async transfer device_completions exceeds its registered buffer")
         self.signatures = MappingProxyType(dict(signatures))
         durations = dict.fromkeys(self.serving_graphs, 0) if estimated_durations_ns is None else dict(estimated_durations_ns)
         if durations.keys() != self.serving_graphs.keys() or any(
@@ -250,6 +588,10 @@ class PreparedExecution(PreparedGraphBundle):
         self.max_active = max_active
         self.export_zero_ranges = tuple(export_zero_ranges)
         self.export_events = dict(export_events or {})
+        self.strided_initializers = tuple(strided_initializers or ())
+        if any(not isinstance(s, StridedInitializerSpec) for s in self.strided_initializers):
+            raise TypeError("strided_initializers entries must be StridedInitializerSpec objects")
+        self.deployment_id = deployment_id
 
     def manifest(self, *, all_variants=False) -> dict[str, Any]:
         return self._manifest(all_variants=all_variants, export_graphs=False)
@@ -308,6 +650,11 @@ class PreparedExecution(PreparedGraphBundle):
             if signature.draft_tokens is not None:
                 graphs[-1].update(draft_tokens=signature.draft_tokens,
                                   verify_tokens=signature.token_capacity, draft_source=1)
+            if signature.output_bindings:
+                graphs[-1]["output_bindings"] = [
+                    {"buffer_name": binding.buffer_name, "rank_zero_only": binding.rank_zero_only}
+                    for binding in signature.output_bindings
+                ]
         abi_version = 6
         return {"abi_version": abi_version, "completion_token_capacity": self.completion_token_capacity,
                 "context": context, "device": self.device,
@@ -326,6 +673,38 @@ class PreparedExecution(PreparedGraphBundle):
                         },
                     }
                     for worker in self.persistent_workers
+                ],
+                "async_transfers": [
+                    {
+                        "name": ch.name,
+                        "device_pool": ch.device_pool,
+                        "control": {
+                            "allocation": ch.control_buffer,
+                            "offset": ch.control_offset,
+                        },
+                        "control_bytes": (
+                            ch.control_bytes
+                            if ch.control_bytes
+                            else self.buffers[ch.control_buffer].numel()
+                            * self.buffers[ch.control_buffer].element_size()
+                            - ch.control_offset
+                        ),
+                        **(
+                            {}
+                            if ch.device_completions_buffer is None
+                            else {
+                                "device_completions": {
+                                    "allocation": ch.device_completions_buffer,
+                                    "offset": ch.device_completions_offset,
+                                }
+                            }
+                        ),
+                        "completion_slots": ch.completion_slots,
+                        "ring_capacity": ch.ring_capacity,
+                        "max_host_pool_bytes": ch.max_host_pool_bytes,
+                        "alignment": ch.alignment,
+                    }
+                    for ch in self.async_transfers
                 ]}
 
     def start_executor(self, *, peers=None):
@@ -334,6 +713,7 @@ class PreparedExecution(PreparedGraphBundle):
             raise ValueError(
                 "persistent worker requires green-context runtime control (export a core and serve with flare run)"
             )
+        reject_in_process_async_transfers(self.async_transfers)
         import flare_heliopause
         import torch
 
@@ -353,6 +733,7 @@ class PreparedExecution(PreparedGraphBundle):
             raise ValueError(
                 "persistent worker requires green-context runtime control (export a core and serve with flare run)"
             )
+        reject_in_process_async_transfers(self.async_transfers)
         import flare_heliopause
         import torch
 

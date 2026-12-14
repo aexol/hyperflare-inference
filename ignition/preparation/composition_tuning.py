@@ -10,18 +10,17 @@ import torch
 
 from b12x.preparation import (
     CollectiveRequirement, FrozenMapping, Knob, MemoryRequirements,
-    PersistentMemory, Plan, PreparationSession, PreparedCall, TuningContract,
+    PersistentMemory, PreparationSession, PreparedCall, TuningContract,
+    custom_plan, is_composite_plan, plan_variants,
 )
 
 
 def plan_identity(plan):
     """Describe selected programs and their invocation without live resource handles."""
-    from b12x.preparation.types import _CompositePlan
-
-    if isinstance(plan, _CompositePlan):
+    if is_composite_plan(plan):
         return dict(component=plan.component_id, version=plan.composite_semantic_version,
                     capacity=plan.capacity_metadata,
-                    variants=tuple((count, plan_identity(child)) for count, child in plan.variants.items()))
+                    variants=tuple((count, plan_identity(child)) for count, child in plan_variants(plan).items()))
     if plan.selection is None or plan.prepared is None:
         raise ValueError("composition identity requires prepared child plans")
     contract, selection = plan.contract, plan.selection
@@ -106,9 +105,19 @@ def trial_session(session, *, device, coordinator, **overrides):
     """
     from .tuning import RecordedPreparationSession
 
-    namespace = session.namespace.to_dict()
+    base_namespace = session.namespace.to_dict()
+    namespace = dict(base_namespace)
     checkpoint, schema, numerics = (namespace.pop(key) for key in (
         "checkpoint", "workload_schema", "numerical_policy"))
+    if "forward_namespace" not in overrides and hasattr(session, "forward_namespace"):
+        forward_ns = session.forward_namespace.to_dict()
+        extra = {
+            key: value
+            for key, value in forward_ns.items()
+            if key not in base_namespace or base_namespace[key] != value
+        }
+        if extra:
+            overrides["forward_namespace"] = extra
     return RecordedPreparationSession(device=device, checkpoint=checkpoint, workload_schema=schema,
         numerical_policy=numerics, namespace=namespace, coordinator=coordinator,
         compile_workers=session.requested_compile_workers, autotune_effort=session.autotune_effort,
@@ -169,10 +178,15 @@ def race_compositions(candidates, *, operation, geometry, numerics, workload, de
         catalog={name: candidate.identity() for name, candidate in candidates.items()}))
     borrowed = MemoryRequirements(persistent=(PersistentMemory(
         ("prepared-compositions", id(candidates)), resident_bytes, resident_bytes),))
-    plan = Plan(contract=_CONTRACT, query=query, _device=f"cuda:{session.device.ordinal}",
-        _compile_jobs=lambda config, device: (), _memory_requirements=lambda config, device: borrowed,
-        _materialize=lambda selection, device: candidates[selection.config["implementation"]],
-        _benchmark_call=lambda candidate: candidate.prepared_call())
+    plan = custom_plan(
+        contract=_CONTRACT,
+        query=query,
+        device=f"cuda:{session.device.ordinal}",
+        compile_jobs=lambda config, device: (),
+        memory_requirements=lambda config, device: borrowed,
+        materialize=lambda selection, device: candidates[selection.config["implementation"]],
+        benchmark_call=lambda candidate: candidate.prepared_call(),
+    )
     request = plan.request(name=operation, prepare_call=lambda candidate: candidate.prepared_call(),
         collective=CollectiveRequirement(operation, coordinator.ranks))
     scope = (composition_race_session(session, coordinator=coordinator, cache_policy=cache_policy)

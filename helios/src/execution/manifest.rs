@@ -79,6 +79,9 @@ pub enum GraphKind {
     Mixed,
     Resume,
     Vision,
+    DiffusionEncode,
+    DiffusionDenoise,
+    DiffusionDecode,
 }
 
 impl GraphKind {
@@ -86,16 +89,34 @@ impl GraphKind {
         matches!(self, Self::Prefill | Self::TerminalPrefill | Self::ScoredPrefill)
     }
 
+    pub fn is_diffusion(self) -> bool {
+        matches!(
+            self,
+            Self::DiffusionEncode | Self::DiffusionDenoise | Self::DiffusionDecode
+        )
+    }
+
+    pub fn pipelines(self) -> bool {
+        matches!(
+            self,
+            Self::Decode | Self::Speculative | Self::Prefill | Self::DiffusionDenoise
+        )
+    }
+
     pub fn samples(self) -> bool {
+        self.is_text_forward()
+    }
+
+    pub(crate) fn is_text_forward(self) -> bool {
         matches!(
             self,
             Self::Prefill
                 | Self::TerminalPrefill
                 | Self::ScoredPrefill
+                | Self::Resume
                 | Self::Decode
                 | Self::Speculative
                 | Self::Mixed
-                | Self::Resume
         )
     }
 }
@@ -134,6 +155,9 @@ impl TryFrom<&str> for GraphKind {
             "mixed" => Ok(Self::Mixed),
             "resume" => Ok(Self::Resume),
             "vision" => Ok(Self::Vision),
+            "diffusion_encode" => Ok(Self::DiffusionEncode),
+            "diffusion_denoise" => Ok(Self::DiffusionDenoise),
+            "diffusion_decode" => Ok(Self::DiffusionDecode),
             _ => Err(Error::execution(
                 ExecutionError::Manifest,
                 format!("unsupported graph kind {value:?}"),
@@ -163,6 +187,23 @@ pub struct InputBinding {
     pub buffer_name: String,
     pub host_offset: usize,
     pub nbytes: usize,
+}
+
+/// Device-to-host readback binding for one registered output buffer on a graph.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutputReadback {
+    pub buffer_name: String,
+    pub rank_zero_only: bool,
+}
+
+/// Compute checked byte extent for an output buffer covering `batch_capacity` items.
+pub(crate) fn checked_output_readback_bytes(
+    per_item_bytes: usize,
+    batch_capacity: usize,
+) -> Option<usize> {
+    per_item_bytes
+        .checked_mul(batch_capacity)
+        .filter(|&bytes| bytes > 0)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -201,9 +242,25 @@ pub struct GraphDescriptor {
     pub estimated_duration_ns: u64,
     pub input_bindings: Vec<InputBinding>,
     pub tuned_bindings: Vec<TunedBinding>,
+    /// Registered device buffers read back to the host after this graph completes.
+    pub output_bindings: Vec<OutputReadback>,
 }
 
 impl GraphDescriptor {
+    /// Whether this graph may overlap with adjacent frames in the two-slot transport queue.
+    /// Any graph declaring `output_bindings` drains before and after execution so
+    /// single-buffered device output storage cannot be overwritten before readback completes.
+    pub fn can_pipeline(&self) -> bool {
+        self.kind.pipelines() && self.output_bindings.is_empty()
+    }
+
+    /// Output readbacks copied on every rank. Non-zero ranks skip the others.
+    pub fn all_rank_output_bindings(&self) -> impl Iterator<Item = &OutputReadback> {
+        self.output_bindings
+            .iter()
+            .filter(|binding| !binding.rank_zero_only)
+    }
+
     pub fn packed_tokens(&self) -> usize {
         if self.packed_token_capacity != 0 {
             return self.packed_token_capacity;
@@ -220,14 +277,92 @@ impl GraphDescriptor {
     }
 }
 
-/// A check every completed frame passes before its results are published: a transport for
-/// collectives between hosts that failed leaves the frame's results untrustworthy.
-#[derive(Clone)]
-pub struct CollectiveHealth(pub std::sync::Arc<dyn Fn() -> crate::Result<()> + Send + Sync>);
+/// Runtime interface for a rank's cross-host collective transport.
+pub trait CollectiveTransport: Send + Sync {
+    /// Fast, data-race-free check safe while a GPU frame is still running
+    /// (checks CPU proxy failure state without reading GPU-written control words).
+    fn check_running(&self) -> crate::Result<()>;
+    /// Full post-frame check after the frame transfer event completes.
+    fn health(&self) -> crate::Result<()>;
+    /// True when a legacy 32-bit sequence transport has reached its between-frame rollover
+    /// threshold.
+    fn needs_rollover(&self) -> bool {
+        false
+    }
+    /// Device address and byte length of the collective counters buffer zeroed during rollover.
+    fn counters_region(&self) -> Option<(u64, usize)> {
+        None
+    }
+    /// Stop the proxy worker and drain all in-flight RDMA writes and relay mailboxes.
+    fn pause_and_drain(&self) -> crate::Result<()> {
+        Ok(())
+    }
+    /// Zero host control and flag regions, reset sequence tracking, and restart the proxy worker.
+    fn reset_and_resume(&self) -> crate::Result<()> {
+        Ok(())
+    }
+}
 
-impl std::fmt::Debug for CollectiveHealth {
+/// Shared handle to a rank's cross-host collective transport.
+#[derive(Clone)]
+pub struct CollectiveHandle(pub std::sync::Arc<dyn CollectiveTransport>);
+
+impl CollectiveHandle {
+    pub fn new(transport: std::sync::Arc<dyn CollectiveTransport>) -> Self {
+        Self(transport)
+    }
+}
+
+impl std::ops::Deref for CollectiveHandle {
+    type Target = dyn CollectiveTransport;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref()
+    }
+}
+
+impl std::fmt::Debug for CollectiveHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("CollectiveHealth")
+        f.write_str("CollectiveHandle")
+    }
+}
+
+/// Per-rank health check for prepared `AsyncTransfer` channels: any latched fatal transfer fault
+/// or unexpected channel stop invalidates startup tuning, graph submission, and frame completions.
+#[derive(Clone)]
+pub struct AsyncTransferHealth {
+    check: std::sync::Arc<dyn Fn(bool) -> crate::Result<()> + Send + Sync>,
+}
+
+impl AsyncTransferHealth {
+    /// Construct a health check whose closure receives `allow_paused`: `false` during awake
+    /// serving (requiring `Running`), `true` during sleep or sleep/wake transitions (allowing
+    /// `Idle` / `Draining` while still failing on fatal faults, `Stopped`, or `FailedDrain`).
+    pub fn with_pause_mode(
+        check: std::sync::Arc<dyn Fn(bool) -> crate::Result<()> + Send + Sync>,
+    ) -> Self {
+        Self { check }
+    }
+
+    /// Construct a health check that runs the same predicate in awake and paused modes.
+    pub fn new(check: std::sync::Arc<dyn Fn() -> crate::Result<()> + Send + Sync>) -> Self {
+        Self {
+            check: std::sync::Arc::new(move |_allow_paused| check()),
+        }
+    }
+
+    pub fn check(&self) -> crate::Result<()> {
+        (self.check)(false)
+    }
+
+    pub fn check_allowing_paused(&self) -> crate::Result<()> {
+        (self.check)(true)
+    }
+}
+
+impl std::fmt::Debug for AsyncTransferHealth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AsyncTransferHealth")
     }
 }
 
@@ -420,7 +555,10 @@ impl PersistentWorkerDescriptor {
 pub struct ExecutionManifest {
     pub engram: Option<crate::engram::Binding>,
     /// Present when this rank's graphs launch collectives over a transport between hosts.
-    pub collectives: Option<CollectiveHealth>,
+    pub collectives: Option<CollectiveHandle>,
+    /// Present when this rank owns `AsyncTransfer` channels whose fatal faults invalidate
+    /// startup tuning, graph submission, and frame completions.
+    pub async_transfers: Option<AsyncTransferHealth>,
     /// This rank's prefix checkpoint storage, present after cache allocation.
     pub cache: Option<flare_selene::CacheGeometry>,
     /// Host prefix store resources shared by every rank, present when configured.
@@ -431,14 +569,51 @@ pub struct ExecutionManifest {
     pub device: i32,
     pub max_active: usize,
     pub input_frame_bytes: usize,
+    /// Number of asynchronous transfer channels declared by this rank's execution contract.
+    pub async_transfer_channels: usize,
+    /// Signed rank module owned by the CUDA context for the executor's lifetime.
+    pub queued_upload_module: Option<usize>,
     pub buffers: Vec<BufferDescriptor>,
     pub graphs: Vec<GraphDescriptor>,
+    /// True for each graph index whose reconstructed CUDA graph contains at least
+    /// one `Node::Copy` endpoint in peer memory (`Memory::Peer`). Empty when not
+    /// populated (e.g. non-core manifests); absent entries default to `false`.
+    pub peer_copy_graphs: Vec<bool>,
     pub tuning_graphs: Vec<TuningGraphDescriptor>,
     /// Optional dedicated persistent worker graphs launched once after startup tuning.
     pub persistent_workers: Vec<PersistentWorkerDescriptor>,
 }
 
+/// Shared geometry check for Contract 3 packed multi-request prefill (`Prefill` / `TerminalPrefill`,
+/// `batch >= 2`). Enforces `2 <= batch <= max_batch`, `1 <= width <= packed`, 64-aligned `packed`
+/// within `[max(64, batch), min(batch * width, i32::MAX)]`, and optional `packed <= max_chunk`.
+pub(crate) fn valid_packed_prefill_geometry(
+    batch: usize,
+    width: usize,
+    packed: usize,
+    max_batch: usize,
+    max_chunk: Option<usize>,
+) -> bool {
+    (2..=max_batch).contains(&batch)
+        && width > 0
+        && width <= packed
+        && packed >= batch
+        && packed <= batch.saturating_mul(width)
+        && packed >= 64
+        && packed.is_multiple_of(64)
+        && packed <= i32::MAX as usize
+        && max_chunk.is_none_or(|chunk| packed <= chunk)
+}
+
 impl ExecutionManifest {
+    /// Verify that every `AsyncTransfer` channel owned by this rank remains healthy and running.
+    pub fn check_async_transfers(&self) -> Result<()> {
+        if let Some(health) = &self.async_transfers {
+            health.check()?;
+        }
+        Ok(())
+    }
+
     fn validate_persistent_workers(&self) -> Result<()> {
         if self.persistent_workers.len() > 1 {
             return Err(Error::execution(
@@ -522,6 +697,16 @@ impl ExecutionManifest {
     fn validate_tuning(&self) -> Result<()> {
         let host_inputs: HashSet<_> = self.graphs.iter().flat_map(|graph|
             graph.input_bindings.iter().map(|binding| binding.buffer_name.as_str())).collect();
+        let graph_outputs: HashSet<_> = self
+            .graphs
+            .iter()
+            .flat_map(|graph| {
+                graph
+                    .output_bindings
+                    .iter()
+                    .map(|binding| binding.buffer_name.as_str())
+            })
+            .collect();
         let mut names: HashSet<&str> = self.graphs.iter().map(|graph| graph.name.as_str()).collect();
         let mut producers = HashMap::new();
         let mut statuses = HashSet::new();
@@ -542,7 +727,10 @@ impl ExecutionManifest {
             }
         }
         for name in producers.keys().chain(statuses.iter()) {
-            if host_inputs.contains(name) || matches!(*name, "completion_records" | "completion_logprobs" | "prompt_logprobs" | "proposal_confidence" | "completion_speculative_survival" | "readiness_timestamps") {
+            if host_inputs.contains(name)
+                || graph_outputs.contains(name)
+                || matches!(*name, "completion_records" | "completion_logprobs" | "prompt_logprobs" | "proposal_confidence" | "completion_speculative_survival" | "readiness_timestamps")
+            {
                 return Err("tuning storage cannot overlap request transport storage".into());
             }
         }
@@ -695,6 +883,40 @@ impl ExecutionManifest {
             })
     }
 
+    /// Maximum total readback bytes across any graph for outputs this rank participates in.
+    pub fn max_output_readback_bytes(&self, rank_zero: bool) -> Result<usize> {
+        let mut max_bytes = 0usize;
+        for graph in &self.graphs {
+            let mut graph_bytes = 0usize;
+            for binding in &graph.output_bindings {
+                if !rank_zero && binding.rank_zero_only {
+                    continue;
+                }
+                let buffer = self.buffer(&binding.buffer_name)?;
+                if graph.batch_capacity == 0
+                    || buffer.nbytes == 0
+                    || !buffer.nbytes.is_multiple_of(graph.batch_capacity)
+                {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        format!(
+                            "output binding {:?} in {} requires positive byte extent divisible by batch_capacity",
+                            binding.buffer_name, graph.name
+                        ),
+                    ));
+                }
+                graph_bytes = graph_bytes.checked_add(buffer.nbytes).ok_or_else(|| {
+                    Error::execution(
+                        ExecutionError::Manifest,
+                        format!("output readback byte size overflow in {}", graph.name),
+                    )
+                })?;
+            }
+            max_bytes = max_bytes.max(graph_bytes);
+        }
+        Ok(max_bytes)
+    }
+
     pub fn validate(&self) -> Result<()> {
         if self.completion_token_capacity == 0 || self.completion_token_capacity > u32::MAX as usize
             || self.completion_token_capacity.checked_add(COMPLETION_METADATA_FIELDS)
@@ -819,7 +1041,7 @@ impl ExecutionManifest {
             if buffer.dtype != Dtype::Float32 || buffer.shape.len() != 3
                 || buffer.shape[0] != 2 || buffer.shape[1] != self.request_capacity()
                 || !(1..self.completion_token_capacity).contains(&buffer.shape[2]) {
-                return Err("proposal confidence requires two float32 frames indexed by request slot and draft prefix".into());
+                return Err("proposal confidence requires [2, request_capacity, draft_capacity] float32 frames indexed by submission row (sized to max_active.next_power_of_two()) and draft depth 1..=completion_token_capacity - 1".into());
             }
         }
         if let Some(buffer) = self.buffers.iter().find(|buffer| buffer.name == "readiness_timestamps") {
@@ -831,18 +1053,106 @@ impl ExecutionManifest {
             }
         }
         self.validate_tuning()?;
+        if !self.peer_copy_graphs.is_empty() && self.peer_copy_graphs.len() != self.graphs.len() {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "peer_copy_graphs length must match graphs when populated",
+            ));
+        }
         let mut names = HashSet::new();
         let mut host_spans = HashMap::<&str, (usize, usize)>::new();
+        let all_outputs: HashSet<&str> = self
+            .graphs
+            .iter()
+            .flat_map(|graph| {
+                graph
+                    .output_bindings
+                    .iter()
+                    .map(|binding| binding.buffer_name.as_str())
+            })
+            .collect();
         for graph in &self.graphs {
+            if graph.kind == GraphKind::DiffusionDecode && graph.output_bindings.is_empty() {
+                return Err(Error::execution(
+                    ExecutionError::Manifest,
+                    format!(
+                        "diffusion decode graph {} requires at least one output binding",
+                        graph.name
+                    ),
+                ));
+            }
+            let mut graph_outputs = HashSet::new();
+            for binding in &graph.output_bindings {
+                if binding.buffer_name.is_empty()
+                    || !graph_outputs.insert(binding.buffer_name.as_str())
+                {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        format!("empty or duplicate output binding in {}", graph.name),
+                    ));
+                }
+                if matches!(
+                    binding.buffer_name.as_str(),
+                    "frame_index"
+                        | "submission_sequence"
+                        | "completion_records"
+                        | "completion_logprobs"
+                        | "prompt_logprobs"
+                        | "proposal_confidence"
+                        | "completion_speculative_survival"
+                        | "readiness_timestamps"
+                ) {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        format!(
+                            "output binding cannot alias reserved buffer {:?}",
+                            binding.buffer_name
+                        ),
+                    ));
+                }
+                let out_buf = self.buffer(&binding.buffer_name)?;
+                if graph.batch_capacity == 0
+                    || out_buf.nbytes == 0
+                    || out_buf.shape.first() != Some(&graph.batch_capacity)
+                    || !out_buf.nbytes.is_multiple_of(graph.batch_capacity)
+                {
+                    return Err(Error::execution(
+                        ExecutionError::Manifest,
+                        format!(
+                            "output binding {:?} in {} must match leading batch_capacity {} with positive evenly divisible byte extent",
+                            binding.buffer_name, graph.name, graph.batch_capacity
+                        ),
+                    ));
+                }
+            }
             if graph.kind == GraphKind::Speculative {
                 if graph.packed_token_capacity < graph.batch_capacity
-                    || graph.packed_token_capacity > graph.batch_capacity.saturating_mul(graph.token_capacity)
+                    || graph.packed_token_capacity
+                        > graph.batch_capacity.saturating_mul(graph.token_capacity)
                     || graph.draft_tokens > self.completion_token_capacity - 1
-                    || (graph.token_capacity == 1 && graph.draft_tokens != 0) {
+                    || (graph.token_capacity == 1 && graph.draft_tokens != 0)
+                {
                     return Err("speculative B/D/W/P geometry is invalid".into());
                 }
+            } else if matches!(graph.kind, GraphKind::Prefill | GraphKind::TerminalPrefill)
+                && graph.batch_capacity >= 2
+            {
+                if graph.draft_tokens != 0
+                    || !valid_packed_prefill_geometry(
+                        graph.batch_capacity,
+                        graph.token_capacity,
+                        graph.packed_token_capacity,
+                        self.request_capacity(),
+                        None,
+                    )
+                {
+                    return Err("packed prefill B/W/P geometry is invalid".into());
+                }
             } else if graph.packed_token_capacity != 0 || graph.draft_tokens != 0 {
-                return Err("draft depth and target rows require a speculative operation".into());
+                return Err(
+                    "draft depth and target rows require a speculative or packed prefill operation"
+                        .into(),
+                );
             }
             if graph.confidence_width > 0 {
                 let confidence = self.buffer("proposal_confidence")?;
@@ -854,7 +1164,7 @@ impl ExecutionManifest {
                     || confidence.shape[1] != self.request_capacity()
                     || confidence.shape[2] < graph.confidence_width
                     || confidence.shape[2] > self.completion_token_capacity - 1 {
-                    return Err("confidence output requires [2, request_slots, draft_capacity] float32 frames".into());
+                    return Err("confidence output requires a speculative graph whose confidence_width equals draft_tokens and [2, request_capacity, draft_capacity] float32 submission-row frames covering confidence_width within draft depth 1..=completion_token_capacity - 1".into());
                 }
             }
             if graph.name.is_empty() || !names.insert(&graph.name) {
@@ -879,13 +1189,30 @@ impl ExecutionManifest {
                     (1..=self.request_capacity()).contains(&graph.batch_capacity)
                         && (1..=self.completion_token_capacity).contains(&graph.token_capacity)
                 }
-                GraphKind::Prefill | GraphKind::TerminalPrefill | GraphKind::ScoredPrefill => {
+                GraphKind::Prefill | GraphKind::TerminalPrefill => {
+                    if graph.batch_capacity == 1 {
+                        [1, 16].contains(&graph.token_capacity)
+                            || (graph.token_capacity >= 64
+                                && graph.token_capacity.is_multiple_of(64))
+                    } else {
+                        // `batch_capacity >= 2` packed prefill geometry was validated above.
+                        graph.batch_capacity >= 2
+                    }
+                }
+                GraphKind::ScoredPrefill => {
                     graph.batch_capacity == 1
                         && ([1, 16].contains(&graph.token_capacity)
                             || (graph.token_capacity >= 64
                                 && graph.token_capacity.is_multiple_of(64)))
                 }
                 GraphKind::Vision => graph.batch_capacity == 1 && graph.token_capacity > 0,
+                GraphKind::DiffusionEncode
+                | GraphKind::DiffusionDenoise
+                | GraphKind::DiffusionDecode => {
+                    (1..=self.request_capacity()).contains(&graph.batch_capacity)
+                        && graph.token_capacity > 0
+                        && graph.batch_capacity.checked_mul(graph.token_capacity).is_some()
+                }
                 _ => {
                     (1..=self.request_capacity()).contains(&graph.batch_capacity)
                         && graph.token_capacity == 1
@@ -900,6 +1227,7 @@ impl ExecutionManifest {
             let mut bound = HashSet::new();
             for binding in &graph.input_bindings {
                 if !bound.insert(binding.buffer_name.as_str())
+                    || all_outputs.contains(binding.buffer_name.as_str())
                     || ["completion_records", "completion_logprobs", "prompt_logprobs", "readiness_timestamps",
                         "completion_speculative_survival"].contains(&binding.buffer_name.as_str())
                 {
@@ -976,6 +1304,12 @@ impl ExecutionManifest {
             return Err(Error::execution(
                 ExecutionError::Manifest,
                 "different input buffers overlap in host frame",
+            ));
+        }
+        if self.max_output_readback_bytes(true)? > isize::MAX as usize {
+            return Err(Error::execution(
+                ExecutionError::Manifest,
+                "output readback extent exceeds addressable memory",
             ));
         }
         Ok(())

@@ -40,11 +40,13 @@ fn scheduler_with_resources(
                 max_images: 4,
                 patches_per_feature: 4,
                 patch_capacities: vec![256, 1024, 4096, 16_384],
+                patch_features: 0,
             },
             draft_pages_per_request: 1,
             completion_inputs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: Some(rows),
+            core_parameters: vec![],
         },
     )
     .unwrap();
@@ -386,6 +388,12 @@ fn window_boundaries_keep_bidirectional_image_spans_inside_one_prefill() {
 #[test]
 fn partial_image_prefix_reuse_preserves_canonical_indices_and_only_counts_initial_reuse() {
     let mut scheduler = scheduler(64, 4);
+    scheduler
+        .configure_policy(PolicyConfig {
+            checkpoint_extra_work_fraction: 0.1,
+            ..Default::default()
+        })
+        .unwrap();
     let images = inputs(12);
     let endpoint = images[4].token_span.start + 512;
     let mut specification = specification(&images);

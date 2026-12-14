@@ -18,9 +18,8 @@ import torch
 from b12x.preparation import (
     AutotuneEffort, FrozenMapping, MemoryRequirements, PreparationDisplay, PreparationSession,
     autotune_effort as b12x_autotune_effort,
+    declaration_key, iter_plans,
 )
-from b12x.preparation.session import _declaration_key, _plans_of
-from b12x.preparation.types import _CompositePlan
 
 from .scratch import ScratchArena
 from .tuning_shards import component_key, local_components, materialization_key, portable_declaration
@@ -67,10 +66,14 @@ def _prepare_compiler_toolchain():
 
 
 def with_autotune_effort(prepare):
-    """Apply the preparation config's effort throughout bootstrap declarations."""
+    """Apply the rank's tuning effort and bind its recipe architectures to captured bundles."""
+    from .graphs import capture_capabilities
+
     @wraps(prepare)
     def scoped(snapshot, config, *args, **kwargs):
-        with b12x_autotune_effort(config.autotune_effort):
+        with b12x_autotune_effort(config.autotune_effort), capture_capabilities(
+            getattr(config, "preparation_capabilities", None)
+        ):
             return prepare(snapshot, config, *args, **kwargs)
 
     return scoped
@@ -89,9 +92,10 @@ class RecordedPreparationSession(PreparationSession):
     """
 
     def __init__(self, *, device, checkpoint: str, workload_schema: str,
-                 numerical_policy: str, search_limits=None, namespace=None, race_budget=None,
-                 coordinator=None, headroom_bytes=0, benchmark_storage=None, compile_workers=None,
-                 tuning_replica=None, autotune_effort="default", native_dense_activations=False, lock_gpu_clocks=False):
+                 numerical_policy: str, search_limits=None, namespace=None, forward_namespace=None,
+                 race_budget=None, coordinator=None, headroom_bytes=0, benchmark_storage=None,
+                 compile_workers=None, tuning_replica=None, autotune_effort="default",
+                 native_dense_activations=False, lock_gpu_clocks=False):
         if not isinstance(checkpoint, str) or not checkpoint:
             raise ValueError("tuning requires an exact checkpoint revision")
         if any(not isinstance(value, str) or not value for value in (workload_schema, numerical_policy)):
@@ -102,6 +106,10 @@ class RecordedPreparationSession(PreparationSession):
             raise ValueError("tuning namespace cannot override its workload identity")
         identity.update(checkpoint=checkpoint, workload_schema=workload_schema,
                         numerical_policy=numerical_policy)
+        forward_extra = dict(forward_namespace or {})
+        if reserved.intersection(forward_extra):
+            raise ValueError("forward namespace cannot override its workload identity")
+        self.forward_namespace = FrozenMapping({**identity, **forward_extra})
         self.autotune_effort = AutotuneEffort(autotune_effort).value
         self.native_dense_activations = native_dense_activations
         self.lock_gpu_clocks = lock_gpu_clocks
@@ -130,10 +138,34 @@ class RecordedPreparationSession(PreparationSession):
         self._sharded = False
         self._workload_schema = workload_schema
         self._search_limits = dict(search_limits or {})
+        self._extra_auxiliary_streams = []
         self.tuning_report = None
 
+    def add_auxiliary_streams(self, streams) -> None:
+        """Register auxiliary CUDA streams whose cuBLAS workspaces stay outside transient pools."""
+        extra = getattr(self, "_extra_auxiliary_streams", None)
+        if extra is None:
+            extra = []
+            self._extra_auxiliary_streams = extra
+        if isinstance(streams, (list, tuple, set)):
+            items = streams
+        elif hasattr(streams, "__iter__") and not isinstance(streams, (str, bytes)):
+            items = tuple(streams)
+        else:
+            items = (streams,)
+        for stream in items:
+            if stream is None:
+                continue
+            handle = getattr(stream, "cuda_stream", None)
+            if type(handle) is not int or not callable(getattr(stream, "synchronize", None)):
+                raise TypeError(f"auxiliary stream must be a CUDA stream object, got {type(stream).__name__}")
+            if handle <= 0:
+                raise ValueError(f"auxiliary stream requires a non-default positive CUDA stream handle, got {handle}")
+            if stream not in extra:
+                extra.append(stream)
+
     def _require_collecting(self):
-        self._check_thread()
+        self.check_thread()
         if self._tune_status != "collecting":
             raise RuntimeError("preparation declarations are closed after tuning begins")
 
@@ -297,7 +329,7 @@ class RecordedPreparationSession(PreparationSession):
         self._scratch_arena = arena
 
     def benchmark_resource(self, key: Hashable, factory):
-        self._check_thread()
+        self.check_thread()
         if self._tune_status != "tuning":
             raise RuntimeError("shared benchmark resources exist only during candidate tuning")
         if key not in self._benchmark_resources:
@@ -305,13 +337,14 @@ class RecordedPreparationSession(PreparationSession):
             # fixture; keeping every completed shape's inputs can exhaust GPU memory.
             self.release_benchmark_cache()
             # Retired pools release fixture segments once their final trial owner drops them.
-            with (nullcontext() if self.benchmark_storage is None else self.benchmark_storage.transient()):
+            with (nullcontext() if self.benchmark_storage is None
+                  else self.benchmark_storage.transient(allow_pinned=True)):
                 self._benchmark_resources[key] = factory()
         return self._benchmark_resources[key]
 
     def release_benchmark_cache(self):
         """Drop cached fixtures; live trial calls and borrowed state retain their owners."""
-        self._check_thread()
+        self.check_thread()
         if self._tune_status != "tuning":
             raise RuntimeError("benchmark fixtures can only be retired during tuning")
         self._benchmark_resources = {key: value for key, value in self._benchmark_resources.items()
@@ -331,7 +364,7 @@ class RecordedPreparationSession(PreparationSession):
     def _restore_benchmark_resources(self):
         if not self._benchmark_restorers:
             return
-        self._synchronize()
+        self.synchronize()
         failures = []
         for restore in self._benchmark_restorers.values():
             try:
@@ -339,7 +372,7 @@ class RecordedPreparationSession(PreparationSession):
             except BaseException as error:
                 failures.append(error)
         try:
-            self._synchronize()
+            self.synchronize()
         except BaseException as error:
             failures.append(error)
         if failures:
@@ -355,7 +388,7 @@ class RecordedPreparationSession(PreparationSession):
         arena = self._scratch_arena
         groups, keys, envelopes = {}, {}, {}
         for request in requests:
-            key = _declaration_key(request.plan)
+            key = declaration_key(request.plan)
             keys[id(request.plan)] = key
             # Memory bounds are independent of execution order. Each subset must
             # stand alone while the tuning batch retains its dependency graph.
@@ -364,7 +397,9 @@ class RecordedPreparationSession(PreparationSession):
             groups.setdefault(key, []).append(request)
 
         def scratch_bytes(plan):
-            key = keys[id(plan)]
+            key = keys.get(id(plan))
+            if key is None:
+                return plan.memory_requirements().scratch_nbytes
             if key not in envelopes:
                 # Bound every binding in the group while enumerating configs once.
                 envelopes[key] = self.candidate_memory_envelope(groups[key])
@@ -414,10 +449,12 @@ class RecordedPreparationSession(PreparationSession):
         self._tune_status = "tuning"
         results = []
         try:
-            if self._stop.is_set():
+            if self.is_cancelled():
                 raise RuntimeError("full serving preparation requires enabled, uncancelled b12x tuning")
             requests = tuple(self._recorded_requests.values())
             partial_shards = False
+            shard_rank = None
+            shard_ranks = None
             if self.tuning_replica is not None:
                 import torch.distributed as dist
                 from .tuning_replicas import ReplicaPreparation
@@ -427,24 +464,44 @@ class RecordedPreparationSession(PreparationSession):
                 ranks = (0,) if self._coordinator is None else self._coordinator.ranks
                 rank = 0 if self._coordinator is None else ranks.index(dist.get_rank())
                 self._replica_coordinator = ReplicaPreparation(self.tuning_replica, rank, ranks=ranks)
-                identities = self._replica_coordinator.gather(self.device.identity)
+                reports = self._replica_coordinator.gather(
+                    (self.device.identity, _local_tuning_catalog(requests))
+                )
+                identities = [item[0] for item in reports]
                 corresponding = identities[rank::self.tuning_replica.tensor_parallel]
                 if any(identity != corresponding[0] for identity in corresponding[1:]):
                     raise ValueError("corresponding tuning GPUs must have identical hardware geometry")
                 if self.autotune:
-                    self.configure_tuning_shard(self.tuning_replica.index, tuple(range(self.tuning_replica.replicas)))
+                    share_across_ranks = (
+                        self.tuning_replica.tensor_parallel > 1
+                        and all(item == reports[0] for item in reports[1:])
+                    )
+                    self._replica_coordinator.share_across_ranks = share_across_ranks
+                    if share_across_ranks:
+                        self._sharded = True
+                        shard_rank = self.tuning_replica.index * self.tuning_replica.tensor_parallel + rank
+                        shard_ranks = tuple(range(self.tuning_replica.processes))
+                    else:
+                        shard_rank = self.tuning_replica.index
+                        shard_ranks = tuple(range(self.tuning_replica.replicas))
+                    self.configure_tuning_shard(shard_rank, shard_ranks)
             elif self.autotune and self._coordinator is not None:
                 import torch.distributed as dist
 
                 # Candidate shards must cover the same local races on every rank.
                 self._sharded = self._coordinator.same_on_every_rank(
                     (torch.cuda.get_device_properties(self.device.ordinal).name, _local_tuning_catalog(requests)))
+                # Seed every host with rank zero's cached selections before tuning,
+                # whether the catalog is fully sharded or partially sharded, so
+                # independent host caches cannot diverge on warm retries.
+                if self._coordinator.spans_hosts:
+                    self._coordinator.share_selections(self.selection_cache())
                 if self._sharded:
-                    self.configure_tuning_shard(dist.get_rank(), self._coordinator.ranks)
+                    shard_rank = dist.get_rank()
+                    shard_ranks = self._coordinator.ranks
+                    self.configure_tuning_shard(shard_rank, shard_ranks)
                 else:
                     partial_shards = True
-                    if self._coordinator.spans_hosts:
-                        self._coordinator.share_selections(self._selection_cache())
             scratch_arena = self._reserve_scratch(requests)
             if partial_shards:
                 device = self.device
@@ -452,7 +509,7 @@ class RecordedPreparationSession(PreparationSession):
                     getattr(device, "identity", None),
                     getattr(device, "max_shared_memory_per_block", None),
                     getattr(device, "max_shared_memory_per_multiprocessor", None),
-                    getattr(self, "_scratch_limit", None),
+                    self.scratch_limit,
                 )) and getattr(device, "identity", None) is not None
             release_unused()
             # Compiler pools share the memory and CPUs of ranks on this host only.
@@ -495,17 +552,23 @@ class RecordedPreparationSession(PreparationSession):
                             result = self._prepare_mixed_batch(batch, coordination, update)
                             if result is not None:
                                 results.append(result)
-            if self._stop.is_set():
+            if self.is_cancelled():
                 raise RuntimeError("b12x tuning was cancelled before serving preparation completed")
             if (self._coordinator is not None and len(self._coordinator.ranks) > 1
-                    and not self._sharded and self._replica_coordinator is None):
+                    and (self.tuning_replica is None or self.tuning_replica.index == 0)):
                 configs, changed = self._coordinator.reconcile_selections(requests)
                 if changed:
-                    for job in self._jobs(requests):
-                        plans = {plan for request in job for plan in _plans_of(request)}
-                        results.append(self._coordinator.prepare(self, job, progress=progress,
-                            autotune=self.autotune,
-                            selected_configs={plan: config for plan, config in configs.items() if plan in plans}))
+                    if shard_ranks is not None:
+                        self.configure_tuning_shard(0, (0,))
+                    try:
+                        for job in self._jobs(requests):
+                            plans = {plan for request in job for plan in iter_plans(request)}
+                            results.append(self._coordinator.prepare(self, job, progress=progress,
+                                autotune=self.autotune,
+                                selected_configs={plan: config for plan, config in configs.items() if plan in plans}))
+                    finally:
+                        if shard_ranks is not None:
+                            self.configure_tuning_shard(shard_rank, shard_ranks)
             selections = []
             coverage = {name: value for result in results for name, value in result.coverage.items()}
             for request in requests:
@@ -516,28 +579,35 @@ class RecordedPreparationSession(PreparationSession):
                     "source": selection.source,
                     "config": request.plan.contract.config_payload(selection.config).to_dict(),
                     "coverage": FrozenMapping(coverage.get(request.name, {})).to_dict()})
-            if self._coordinator is not None and (self._sharded or self._coordinator.spans_hosts):
+            if (self._coordinator is not None
+                    and (self.tuning_replica is None or self.tuning_replica.index == 0)
+                    and (self._sharded or self._coordinator.spans_hosts)):
                 self._coordinator.agree_selections(selections)
             self._tune_status = "finalizing"
-            if self._scratch_arena is not None:
-                if self._scratch_arena.nbytes != scratch_arena["candidate_reserved_bytes"]:
-                    raise RuntimeError("candidate binding exceeded the planned scratch envelope")
-                self._synchronize()
-                selected = MemoryRequirements.sequential(request.plan.memory_requirements() for request in requests)
-                parallel = self._scratch_arena.parallel_nbytes(lambda plan:
-                    plan.memory_requirements().scratch_nbytes)
-                required = max(selected.scratch_nbytes, parallel)
-                self._scratch_arena.trim(required)
-                if self._coordinator is None:
+            from .persistent import active_core_storage
+
+            storage = active_core_storage()
+            finalizing_pool = nullcontext() if storage is None else storage.retained_storage()
+            with finalizing_pool:
+                if self._scratch_arena is not None:
+                    if self._scratch_arena.nbytes != scratch_arena["candidate_reserved_bytes"]:
+                        raise RuntimeError("candidate binding exceeded the planned scratch envelope")
+                    self.synchronize()
+                    selected = MemoryRequirements.sequential(request.plan.memory_requirements() for request in requests)
+                    parallel = self._scratch_arena.parallel_nbytes(lambda plan:
+                        plan.memory_requirements().scratch_nbytes)
+                    required = max(selected.scratch_nbytes, parallel)
+                    self._scratch_arena.trim(required, reallocate=storage is not None)
+                    if self._coordinator is None:
+                        self._scratch_arena.freeze()
+                    self._scratch_arena.finalize(group=None if self._coordinator is None else self._coordinator.group)
                     self._scratch_arena.freeze()
-                self._scratch_arena.finalize(group=None if self._coordinator is None else self._coordinator.group)
-                self._scratch_arena.freeze()
-                scratch_arena.update(selected_scratch_bytes=required,
-                                     parallel_selected_scratch_bytes=parallel,
-                                     reserved_bytes=self._scratch_arena.nbytes)
-            for callback in self._finalizers:
-                callback()
-            self._synchronize()
+                    scratch_arena.update(selected_scratch_bytes=required,
+                                         parallel_selected_scratch_bytes=parallel,
+                                         reserved_bytes=self._scratch_arena.nbytes)
+                for callback in self._finalizers:
+                    callback()
+            self.synchronize()
             self.tuning_report = {
                 "workload_schema": self._workload_schema, "namespace": self.namespace.to_dict(),
                 "autotune_effort": self.autotune_effort,
@@ -630,12 +700,12 @@ class RecordedPreparationSession(PreparationSession):
         self._finalizers.clear()
         self._recorded_requests.clear()
 
-    def _reclaim_programs(self):
+    def reclaim_programs(self):
         terminal = self.state == "CLOSED"
         if terminal:
             # Include Ignition's tuning owners in b12x's terminal heap collection.
             self._clear_tuning_owners()
-        super()._reclaim_programs()
+        super().reclaim_programs()
         if terminal:
             self._terminal_collected = True
 
@@ -653,7 +723,7 @@ class RecordedPreparationSession(PreparationSession):
                     gc.collect()
                     self._terminal_collected = True
                 self._restore_benchmark_resources()
-                self._synchronize()
+                self.synchronize()
                 if self._scratch_arena is not None:
                     self._scratch_arena._finalizers.clear()
                 self._scratch_arena = None

@@ -10,6 +10,7 @@ use flare_helios::{
 };
 pub(crate) use runtime::RuntimeIdentity;
 pub use runtime::RuntimeSettings;
+pub use flare_helios::runtime_core::DEFAULT_KV_TARGET;
 use std::{
     net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
@@ -22,6 +23,8 @@ pub struct Settings {
     pub state_file: PathBuf,
     pub bind: SocketAddr,
     pub api_key: Option<String>,
+    /// Whether the desktop application advertises a non-loopback HTTP endpoint over mDNS.
+    pub advertise: bool,
     pub max_concurrency: Option<usize>,
     pub memory_reserve: Option<u64>,
     pub hub: HubOptions,
@@ -29,7 +32,11 @@ pub struct Settings {
     pub publisher_keys: Vec<PathBuf>,
     pub thinking_token_budget: Option<u32>,
     pub scheduler_checkpoint_extra_work_fraction: Option<f64>,
+    pub sleep_on_idle: Option<std::time::Duration>,
+    pub sleep_on_idle_level: flare_helios::execution::IdleSleepLevel,
+    pub wake_on_request: bool,
     pub prefix_cache: PrefixCacheOffload,
+    pub prefix_cache_background_batch_bytes: Option<usize>,
     pub model_concurrency: std::collections::HashMap<String, usize>,
 }
 #[cfg(test)]
@@ -73,6 +80,15 @@ mod tests {
     }
 
     #[test]
+    fn mdns_advertisement_follows_the_server_configuration() {
+        for (text, expected) in [("", false), ("[server]\nadvertise=true", true), ("[server]\nadvertise=false", false)] {
+            let configuration = Configuration::parse(text).unwrap();
+            let settings = Settings::resolve(configuration, Path::new("user"), Path::new("config.toml")).unwrap();
+            assert_eq!(settings.advertise, expected);
+        }
+    }
+
+    #[test]
     fn conflicting_alias_defaults_are_rejected() {
         let config = Configuration::parse(
             "[models.first]\nmax_concurrency=2\n[models.second]\nmax_concurrency=3\n",
@@ -101,6 +117,60 @@ mod tests {
         }
         assert!(Configuration::parse("[prefix_cache]\ncompression='bogus'\n").is_err());
     }
+    #[test]
+    fn prefix_cache_background_batch_bytes_parses_and_reaches_load_options_and_identity() {
+        let default_cfg = Configuration::parse("").unwrap();
+        let default_settings =
+            Settings::resolve(default_cfg, Path::new("user"), Path::new("config.toml")).unwrap();
+        assert_eq!(
+            default_settings
+                .load_options(&[])
+                .unwrap()
+                .prefix_cache_background_batch_bytes,
+            None
+        );
+
+        let configured = Configuration::parse("[prefix_cache]\nbackground_batch_bytes='12M'\n").unwrap();
+        let settings =
+            Settings::resolve(configured, Path::new("user"), Path::new("config.toml")).unwrap();
+        assert_eq!(
+            settings
+                .load_options(&[])
+                .unwrap()
+                .prefix_cache_background_batch_bytes,
+            Some(12 << 20)
+        );
+        let explicit_default_cfg =
+            Configuration::parse("[prefix_cache]\nbackground_batch_bytes='4M'\n").unwrap();
+        let explicit_default = Settings::resolve(
+            explicit_default_cfg,
+            Path::new("user"),
+            Path::new("config.toml"),
+        )
+        .unwrap();
+        assert_eq!(
+            explicit_default
+                .load_options(&[])
+                .unwrap()
+                .prefix_cache_background_batch_bytes,
+            Some(4 << 20)
+        );
+        assert_eq!(
+            default_settings.runtime_identity(&[]).unwrap(),
+            explicit_default.runtime_identity(&[]).unwrap()
+        );
+        assert_ne!(
+            default_settings.runtime_identity(&[]).unwrap(),
+            settings.runtime_identity(&[]).unwrap()
+        );
+
+        assert!(
+            Configuration::parse("[prefix_cache]\nbackground_batch_bytes='512K'\n").is_err()
+        );
+        assert!(
+            Configuration::parse("[prefix_cache]\nbackground_batch_bytes='32M'\n").is_err()
+        );
+    }
 }
 impl Settings {
     pub fn load(path: Option<&Path>) -> Result<Self> {
@@ -125,6 +195,15 @@ impl Settings {
             ..HubOptions::default()
         };
         let memory_reserve = size(configuration.memory.reserve.as_deref(), "memory.reserve")?;
+        let prefix_cache_background_batch_bytes = size(
+            nonempty(configuration.prefix_cache.background_batch_bytes.as_deref()),
+            "prefix_cache.background_batch_bytes",
+        )?
+        .map(|bytes| {
+            flare_helios::offload::validate_background_batch_bytes(bytes)
+                .map_err(|error| format!("prefix_cache.background_batch_bytes: {error}"))
+        })
+        .transpose()?;
         let prefix_cache = PrefixCacheOffload {
             compression: nonempty(configuration.prefix_cache.compression.as_deref())
                 .map(|value| {
@@ -155,6 +234,11 @@ impl Settings {
             pool: None,
         };
         let thinking_token_budget = configuration.thinking_token_budget();
+        let sleep_on_idle = configuration
+            .sleep_on_idle()?
+            .filter(|d| !d.is_zero());
+        let sleep_on_idle_level = configuration.sleep_on_idle_level()?.unwrap_or_default();
+        let wake_on_request = configuration.wake_on_request();
         let model_concurrency = configuration
             .models
             .into_iter()
@@ -200,6 +284,8 @@ impl Settings {
                 port,
             ),
             api_key: configuration.server.api_key.filter(|key| !key.is_empty()),
+            // Settings has no control for the advertisement, so only the file enables it.
+            advertise: configuration.server.advertise.unwrap_or(false),
             max_concurrency: configuration.defaults.max_concurrency.map(|v| v.get()),
             memory_reserve,
             hub,
@@ -207,7 +293,11 @@ impl Settings {
             publisher_keys: Vec::new(),
             thinking_token_budget,
             scheduler_checkpoint_extra_work_fraction: configuration.server.scheduler_checkpoint_extra_work_fraction,
+            sleep_on_idle,
+            sleep_on_idle_level,
+            wake_on_request,
             prefix_cache,
+            prefix_cache_background_batch_bytes,
             model_concurrency,
         })
     }
@@ -230,6 +320,7 @@ impl Settings {
             max_concurrency: selected.or(self.max_concurrency),
             memory_limit: self.memory_reserve.map(MemoryLimit::Reserve),
             prefix_cache: self.prefix_cache.clone(),
+            prefix_cache_background_batch_bytes: self.prefix_cache_background_batch_bytes,
             ..LoadOptions::default()
         };
         Ok(self

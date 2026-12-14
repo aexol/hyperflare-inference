@@ -42,6 +42,8 @@ pub(crate) struct Rate {
     count: usize,
     next: usize,
     last: Option<Instant>,
+    #[cfg(test)]
+    aged: Duration,
 }
 impl Rate {
     pub(crate) fn new(seed: f64) -> Self {
@@ -52,6 +54,8 @@ impl Rate {
             count: 0,
             next: 0,
             last: None,
+            #[cfg(test)]
+            aged: Duration::ZERO,
         }
     }
     pub(crate) fn observe(&mut self, bytes: u64, elapsed: Duration) {
@@ -62,15 +66,24 @@ impl Rate {
         self.next = (self.next + 1) % 3;
         self.count = (self.count + 1).min(3);
         self.last = Some(Instant::now());
+        #[cfg(test)]
+        {
+            self.aged = Duration::ZERO;
+        }
         let mut values = self.samples;
         values[..self.count].sort_by(f64::total_cmp);
         self.median = values[self.count / 2];
     }
     pub(crate) fn get(&self) -> f64 {
         match self.last {
-            Some(last) if self.median < self.seed => (self.median
-                * 2f64.powf(last.elapsed().as_secs_f64() / RECOVERY.as_secs_f64()))
-            .min(self.seed),
+            Some(last) if self.median < self.seed => {
+                #[cfg(test)]
+                let elapsed = last.elapsed().saturating_add(self.aged);
+                #[cfg(not(test))]
+                let elapsed = last.elapsed();
+                (self.median * 2f64.powf(elapsed.as_secs_f64() / RECOVERY.as_secs_f64()))
+                    .min(self.seed)
+            }
             _ => self.median,
         }
     }
@@ -78,11 +91,17 @@ impl Rate {
     pub(crate) fn started(&mut self) {
         if self.median < self.seed {
             self.last = Some(Instant::now());
+            #[cfg(test)]
+            {
+                self.aged = Duration::ZERO;
+            }
         }
     }
     #[cfg(test)]
     pub(crate) fn age(&mut self, by: Duration) {
-        self.last = self.last.map(|last| last.checked_sub(by).expect("clock since boot"));
+        if self.last.is_some() {
+            self.aged = self.aged.saturating_add(by);
+        }
     }
 }
 
@@ -104,6 +123,15 @@ impl Default for Ranking {
         }
     }
 }
+/// Pool restore levels paired with their metric labels, in the exact order
+/// returned by [`Ranking::rates`].
+pub const POOL_LEVELS: [(Level, &str); 4] = [
+    (Level::NeighbourGpu, "neighbour_gpu"),
+    (Level::HostDram, "host_dram"),
+    (Level::HostNvme, "host_nvme"),
+    (Level::RemoteNvme, "remote_nvme"),
+];
+
 impl Ranking {
     pub(crate) fn observe(&mut self, level: Level, bytes: u64, elapsed: Duration) {
         if level != Level::ThisGpu {
@@ -115,6 +143,15 @@ impl Ranking {
     }
     pub fn part_seconds(&self, level: Level, bytes: u64) -> f64 {
         bytes as f64 / self.rates[level.index()].get()
+    }
+    /// Current transfer rates in bytes per second for pool restore levels,
+    /// ordered by [`POOL_LEVELS`].
+    pub fn rates(&self) -> [f64; 4] {
+        POOL_LEVELS.map(|(level, _)| self.rates[level.index()].get())
+    }
+    pub(crate) fn is_degraded(&self, level: Level) -> bool {
+        let rate = &self.rates[level.index()];
+        rate.get() < rate.seed
     }
     #[cfg(test)]
     pub(crate) fn for_test(costs: &[(Level, f64)]) -> Self {

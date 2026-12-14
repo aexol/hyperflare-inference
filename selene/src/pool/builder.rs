@@ -16,7 +16,7 @@ use crate::{
     PageCopier,
     copier::{Job, Reply},
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 /// Registration precedes cache sizing; copying starts with the final cache geometry.
 struct Copier {
@@ -75,6 +75,7 @@ pub struct PreparedPool {
     pub records: Option<DeferredRecords>,
     pub identity: Identity,
     listener: Option<(std::net::TcpListener, [u8; 16])>,
+    peer_count: usize,
     layout: Layout,
     copier: Arc<Mutex<Copier>>,
 }
@@ -118,6 +119,9 @@ impl PoolBuilder<'_> {
             transfers: None,
         }));
         let listener = peers.as_mut().and_then(|peers| peers.listener.take());
+        let peer_count = peers
+            .as_ref()
+            .map_or(0, |peers| peers.gpu_uuids.len().saturating_sub(1));
         let registrar: Arc<dyn HostRegistrar + Send + Sync> = Arc::new(PoolRegistrar(registrar));
         let devices = budget.devices.clone();
         let all_ranks = if let Some(peers) = &peers {
@@ -130,6 +134,14 @@ impl PoolBuilder<'_> {
             model: scope.model_identity,
             layout: scope.layout_fingerprint,
         };
+        // The pool worker sends display text to its peers. Keep the local approval error
+        // so a caller can distinguish a budget shortfall from a failed registration.
+        let approval_error = Arc::new(OnceLock::new());
+        let worker_error = Arc::clone(&approval_error);
+        let attach_error = |error: crate::Error| match approval_error.get() {
+            Some(kind) => crate::Error::caused_by(error.to_string(), std::io::Error::from(*kind)),
+            None => error,
+        };
         let config = PoolConfig {
             address: pool_address(&options.address)?,
             ca: options.ca.clone(),
@@ -141,7 +153,10 @@ impl PoolBuilder<'_> {
             claim_slots: 2,
 
             registration_context,
-            approve: Some(Arc::new(move |plan| budget.approve(plan))),
+            approve: Some(Arc::new(move |plan| budget.approve(plan).map_err(|error| {
+                let _ = worker_error.set(error.kind());
+                error.to_string()
+            }))),
         };
         let (client, agent, records) = match peers {
             Some(mut peers) if peers.rank != 0 => {
@@ -161,7 +176,7 @@ impl PoolBuilder<'_> {
                         .clone()
                         .map(|records| Box::new(records) as Box<dyn crate::pool::RankRecords>),
                     approve: config.approve,
-                })?;
+                }).map_err(attach_error)?;
                 (None, Some(agent), records)
             }
             peers => {
@@ -172,7 +187,7 @@ impl PoolBuilder<'_> {
                     registrar,
                     super::Roots::System,
                     wait,
-                )?;
+                ).map_err(attach_error)?;
                 (Some(client), None, None)
             }
         };
@@ -181,6 +196,7 @@ impl PoolBuilder<'_> {
             agent,
             records,
             listener,
+            peer_count,
             layout: copier.lock().unwrap().layout().clone(),
             copier: copier.clone(),
             identity,
@@ -256,6 +272,9 @@ impl PreparedPool {
     }
     pub fn take_listener(&mut self) -> Option<(std::net::TcpListener, [u8; 16])> {
         self.listener.take()
+    }
+    pub(crate) fn peer_count(&self) -> usize {
+        self.peer_count
     }
     pub fn approved(&self) -> bool {
         !self.registered_regions().is_empty()

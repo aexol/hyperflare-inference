@@ -129,6 +129,7 @@ class ParameterContext:
     defaults: RecipeParameters | None = None
     gpus: tuple[Any, ...] = ()
     world_size: int | None = None
+    lcm_shards: int | None = None
     explicit_flags: frozenset[str] = frozenset()
     command: str | None = None
 
@@ -139,6 +140,17 @@ class ParameterContext:
         if self.recipe is not None:
             return self.recipe.name
         return "model"
+
+
+@dataclass(frozen=True)
+class UnifiedExportVariant:
+    """One child deployment variant emitted by a parameter group during unified export."""
+
+    label: str
+    group: ParameterGroup
+    strip_flags: tuple[str, ...] = ()
+    extra_args: tuple[str, ...] = ()
+    optional_on_capacity_error: bool = False
 
 
 def _record_explicit(namespace: argparse.Namespace, option_string: str | None, dest: str) -> None:
@@ -558,7 +570,11 @@ class ParameterGroup:
             subgroup.validate(context)
 
     def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
-        """Restrict candidate tensor-parallel world sizes during planning."""
+        """Restrict candidate tensor-parallel world sizes during planning.
+
+        ``context.gpus`` contains the explicitly selected GPUs (when ``--gpus`` is given)
+        or all supported host GPUs (during automatic planning), and ``context.world_size`` is ``None``.
+        """
         for _, subgroup in self._subgroups():
             world_sizes = subgroup.filter_world_sizes(world_sizes, context)
         return world_sizes
@@ -719,6 +735,16 @@ class ParameterGroup:
             parts.extend(subgroup.status_parts(context))
         return parts
 
+    def unified_export_variants(
+        self, context: ParameterContext, *, kernel_cache: Any, staging_dir: Any = None,
+    ) -> tuple[tuple[str, ParameterGroup, tuple[str, ...], tuple[str, ...]], ...] | None:
+        """Return ordered ``(label, group, strip_flags, extra_args)`` when one export builds multiple deployments."""
+        return None
+
+    def adjust_resolved(self, root: Any, context: ParameterContext) -> Any:
+        """Optionally adjust omitted defaults on the resolved root parameters."""
+        return root
+
 
 # ---------------------------------------------------------------------------
 # Four Helios GraphOperation ABI opt-in ParameterGroups
@@ -797,11 +823,12 @@ class SpeculationParameters(ParameterGroup):
         requires_speculation=True,
         help="learned proposal method",
     )
-    mtp_only: bool = param(
-        False,
-        flag="--mtp-only",
+    mtp_only: bool | None = param(
+        None,
+        negated_flag="--include-no-mtp",
         requires_speculation=True,
-        help="omit MTP-disabled execution graphs; exported core requires speculation at runtime",
+        default_label="MTP-only graphs",
+        help="also capture MTP-disabled execution graphs so flare run --mtp-draft-tokens 0 can disable speculation at runtime",
     )
     # Domain constraints declared by the recipe (never CLI flags or manifest entries).
     max_draft_tokens: int | None = None
@@ -810,8 +837,10 @@ class SpeculationParameters(ParameterGroup):
     def __post_init__(self):
         if self.max_draft_tokens is None:
             object.__setattr__(self, "max_draft_tokens", self.draft_tokens)
+        if self.mtp_only is None:
+            object.__setattr__(self, "mtp_only", self.draft_tokens >= 1)
         if self.mtp_only and self.draft_tokens < 1:
-            raise ValueError("--mtp-only requires positive learned draft depth")
+            raise ValueError("MTP-only graph catalog requires positive learned draft depth")
         if self.method is not None and not valid_speculative_method_name(self.method):
             raise ValueError("speculative method must be omitted or a lowercase identifier")
         if any(not valid_speculative_method_name(name) for name in self.supported_methods):
@@ -830,8 +859,12 @@ class SpeculationParameters(ParameterGroup):
 
     @property
     def widths(self) -> tuple[int, ...]:
-        """Verification widths: each draft count from zero through `draft_tokens`, plus the pending input."""
-        return tuple(range(1, self.draft_tokens + 2))
+        """Verification widths: full integer range for packed rounds, geometric sparse steps for rectangular."""
+        if self.packed_verification:
+            return tuple(range(1, self.draft_tokens + 2))
+        from ignition.components.capacity import sparse_speculative_widths
+
+        return sparse_speculative_widths(self.draft_tokens)
 
     @property
     def fixed_width(self) -> int | None:
@@ -841,6 +874,19 @@ class SpeculationParameters(ParameterGroup):
         from ignition.components.capacity import speculative_token_capacity
 
         return speculative_token_capacity(max_concurrency, self.draft_tokens + 1, self.token_capacity)
+
+    def effective_graph_budget(self, max_concurrency: int) -> int | None:
+        if not (self.packed_verification and self.draft_tokens > 0):
+            return None
+        if self.graph_budget is not None:
+            return self.graph_budget
+        from ignition.components.capacity import default_packed_graph_budget
+
+        return default_packed_graph_budget(
+            max_concurrency,
+            self.draft_tokens + 1,
+            self.effective_token_capacity(max_concurrency),
+        )
 
     def add_arguments(self, parser: argparse.ArgumentParser, context: ParameterContext, *,
                       include_multi_host: bool = True) -> None:
@@ -908,9 +954,15 @@ class SpeculationParameters(ParameterGroup):
         if type(drafts) is not int or not 0 <= drafts <= limit:
             raise UsageError(f"--mtp-draft-tokens must be 0 through {limit}; --no-mtp disables speculation")
 
-        mtp_only = self.mtp_only or bool(getattr(args, "mtp_only", False))
-        if mtp_only and drafts == 0:
-            raise UsageError("--mtp-only requires positive learned draft depth; --mtp-draft-tokens 0 disables MTP at loading")
+        include_no_mtp = bool(getattr(args, "include_no_mtp", False))
+        if include_no_mtp and drafts == 0:
+            raise UsageError("--include-no-mtp requires positive learned draft depth; --mtp-draft-tokens 0 already builds MTP-disabled graphs")
+        if drafts == 0:
+            mtp_only = False
+        elif include_no_mtp:
+            mtp_only = False
+        else:
+            mtp_only = True if self.draft_tokens == 0 else bool(self.mtp_only)
 
         adaptive = self.adaptive and not bool(getattr(args, "no_mtp_adaptive_verification", False))
 
@@ -958,7 +1010,7 @@ class SpeculationParameters(ParameterGroup):
         if not 0 <= self.draft_tokens <= limit:
             raise UsageError(f"--mtp-draft-tokens must be 0 through {limit}; --no-mtp disables speculation")
         if self.mtp_only and self.draft_tokens == 0:
-            raise UsageError("--mtp-only requires positive learned draft depth; --mtp-draft-tokens 0 disables MTP at loading")
+            raise UsageError("MTP-only graph catalog requires positive learned draft depth; --mtp-draft-tokens 0 disables MTP at loading")
         if self.method is not None and context.recipe is not None:
             default_spec = (
                 context.defaults.speculation if context.defaults is not None
@@ -985,9 +1037,8 @@ class SpeculationParameters(ParameterGroup):
                 raise UsageError(f"--speculative-graph-budget: {error}") from error
 
     def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, Any]]:
-        if self.packed_verification and self.draft_tokens > 0 and self.graph_budget is None:
-            raise ValueError("packed speculative preparation metadata requires an explicit graph budget")
         assert context.root is not None
+        budget = self.effective_graph_budget(context.root.max_concurrency)
         entries: list[tuple[str, ParameterScope, Any]] = [
             ("speculation.has_draft", ParameterScope.DRAFT_WEIGHT, True),
             ("speculation.adaptive", ParameterScope.DEPLOYMENT, bool(self.adaptive)),
@@ -1002,8 +1053,8 @@ class SpeculationParameters(ParameterGroup):
         ]
         if self.draft_prefix_selection:
             entries.append(("speculation.draft_prefix_selection", ParameterScope.DEPLOYMENT, self.draft_prefix_selection))
-        if self.graph_budget is not None:
-            entries.append(("speculation.graph_budget", ParameterScope.DEPLOYMENT, int(self.graph_budget)))
+        if budget is not None:
+            entries.append(("speculation.graph_budget", ParameterScope.DEPLOYMENT, int(budget)))
         if self.method is not None:
             entries.append(("speculation.method", ParameterScope.DRAFT_WEIGHT, self.method))
         return entries
@@ -1014,16 +1065,17 @@ class SpeculationParameters(ParameterGroup):
         if self.method is not None:
             args.extend(["--speculative-method", self.method])
         args.extend(["--mtp-draft-tokens", str(self.draft_tokens)])
-        if self.mtp_only:
-            args.append("--mtp-only")
+        if self.draft_tokens > 0 and not self.mtp_only:
+            args.append("--include-no-mtp")
         if not self.adaptive:
             args.append("--no-mtp-adaptive-verification")
         if self.draft_tokens > 0:
             cap = self.effective_token_capacity(context.root.max_concurrency)
             if cap:
                 args.extend(["--speculative-token-capacity", str(cap)])
-            if self.packed_verification and self.graph_budget is not None:
-                args.extend(["--speculative-graph-budget", str(self.graph_budget)])
+            budget = self.effective_graph_budget(context.root.max_concurrency)
+            if self.packed_verification and budget is not None:
+                args.extend(["--speculative-graph-budget", str(budget)])
         return args
 
     def to_dict(self, context: ParameterContext | None = None) -> dict[str, Any]:
@@ -1275,10 +1327,10 @@ class MixedPrefillParameters(ParameterGroup):
             context.root.prefill_chunk,
             max((p + (b - 1) * w for _, b, w, p in mixed), default=0),
         )
-        return max(
-            headroom_bytes,
-            planning.HEADROOM_BYTES + max(0, tokens - planning.HEADROOM_CHUNK_TOKENS) * planning.HEADROOM_CHUNK_TOKEN_BYTES,
-        )
+        # Incoming headroom_bytes already includes the chunk surcharge for prefill_chunk;
+        # add only the additional tokens introduced by mixed prefill+decode shapes.
+        extra_tokens = max(0, tokens - max(context.root.prefill_chunk, planning.HEADROOM_CHUNK_TOKENS))
+        return headroom_bytes + extra_tokens * planning.HEADROOM_CHUNK_TOKEN_BYTES
 
     def validate_for_benchmark(self, settings: Any, context: ParameterContext) -> None:
         if self.enabled:
@@ -1302,6 +1354,10 @@ def _declared_context_limit(group: RecipeParameters, context: ParameterContext) 
     root = context.root if context.root is not None else group
     ctx = replace(context, root=root)
     return root.adjust_context(context.recipe.base_context(context.checkpoint), ctx)
+
+
+def _has_paged_prefill(_group: Any, context: ParameterContext) -> bool:
+    return context.recipe is None or context.recipe.page_tokens > 0
 
 
 @dataclass(frozen=True)
@@ -1335,6 +1391,7 @@ class RecipeParameters(ParameterGroup):
         min_value=64,
         max_fn=_declared_context_limit,
         multiple_of=64,
+        enabled_fn=_has_paged_prefill,
         manifest_key="prefill_chunk",
         scope=ParameterScope.DEPLOYMENT,
         repro_always=True,
@@ -1446,6 +1503,8 @@ class RecipeParameters(ParameterGroup):
         resolved = replace(self, **updates) if updates else self
         if no_mtp:
             resolved = resolved.without_speculation()
+        for _, subgroup in resolved._subgroups():
+            resolved = subgroup.adjust_resolved(resolved, sub_ctx)
         return resolved
 
     def without_speculation(self) -> RecipeParameters:
@@ -1481,20 +1540,26 @@ class RecipeParameters(ParameterGroup):
             subgroup.validate(ctx)
         if ctx.recipe is not None:
             limit = _declared_context_limit(self, ctx)
-            if type(limit) is not int or not 64 <= limit < 2**31 or limit % 64:
-                raise UsageError(
-                    f"{ctx.alias} declared context ({limit!r}) must be a 64-aligned positive int32"
-                )
-            if limit % ctx.recipe.page_tokens:
-                raise UsageError(
-                    f"{ctx.alias} context ({limit:,}) must be a multiple of"
-                    f" the recipe page size ({ctx.recipe.page_tokens})"
-                )
-            if self.prefill_chunk % 64 or not 64 <= self.prefill_chunk <= limit:
-                raise UsageError(
-                    f"--prefill-chunk-size for {ctx.alias} must be a multiple of 64"
-                    f" from 64 through {limit:,}"
-                )
+            if ctx.recipe.page_tokens == 0:
+                if type(limit) is not int or not 1 <= limit < 2**31:
+                    raise UsageError(
+                        f"{ctx.alias} declared context ({limit!r}) must be a positive int32"
+                    )
+            else:
+                if type(limit) is not int or not 64 <= limit < 2**31 or limit % 64:
+                    raise UsageError(
+                        f"{ctx.alias} declared context ({limit!r}) must be a 64-aligned positive int32"
+                    )
+                if limit % ctx.recipe.page_tokens:
+                    raise UsageError(
+                        f"{ctx.alias} context ({limit:,}) must be a multiple of"
+                        f" the recipe page size ({ctx.recipe.page_tokens})"
+                    )
+                if self.prefill_chunk % 64 or not 64 <= self.prefill_chunk <= limit:
+                    raise UsageError(
+                        f"--prefill-chunk-size for {ctx.alias} must be a multiple of 64"
+                        f" from 64 through {limit:,}"
+                    )
         self.validate_fields(ctx)
 
     def manifest_parameters(self, context: ParameterContext) -> list[tuple[str, ParameterScope, Any]]:
@@ -1516,7 +1581,8 @@ class RecipeParameters(ParameterGroup):
                 args.extend(["--gpus", gpus])
 
         args.extend(["--max-concurrency", str(self.max_concurrency)])
-        args.extend(["--prefill-chunk-size", str(self.prefill_chunk)])
+        if _has_paged_prefill(self, ctx):
+            args.extend(["--prefill-chunk-size", str(self.prefill_chunk)])
 
         if self.speculation is None and ctx.defaults is not None and ctx.defaults.speculation is not None:
             args.append("--no-mtp")
@@ -1618,6 +1684,65 @@ class RecipeParameters(ParameterGroup):
             if dc_field.name not in ("vision", "speculation"):
                 options.extend(subgroup.capacity_relief_options(attempt, ctx))
         return options
+
+    def unified_export_plan(
+        self, context: ParameterContext, *, kernel_cache: Any, staging_dir: Any = None,
+    ) -> tuple[tuple[str, RecipeParameters, tuple[str, ...], tuple[str, ...]], ...] | None:
+        """Return ordered child deployment specs when one export combines multiple deployments."""
+        entries = self.unified_export_entries(context, kernel_cache=kernel_cache, staging_dir=staging_dir)
+        if entries is None:
+            return None
+        return tuple(
+            (entry.label, entry.parameters, entry.strip_flags, entry.extra_args)
+            for entry in entries
+        )
+
+    def unified_export_entries(
+        self, context: ParameterContext, *, kernel_cache: Any, staging_dir: Any = None,
+    ) -> tuple[Any, ...] | None:
+        """Return ordered child deployment entries, including optionality on capacity errors."""
+        ctx = replace(context, root=self)
+        for dc_field, subgroup in self._subgroups():
+            variants = subgroup.unified_export_variants(
+                ctx, kernel_cache=kernel_cache, staging_dir=staging_dir,
+            )
+            if variants is not None:
+                resolved = []
+                for variant in variants:
+                    if isinstance(variant, UnifiedExportVariant):
+                        label = variant.label
+                        child_group = variant.group
+                        strip_flags = tuple(variant.strip_flags)
+                        extra_args = tuple(variant.extra_args)
+                        optional = bool(variant.optional_on_capacity_error)
+                    else:
+                        label, child_group, strip_flags, extra_args = variant
+                        optional = False
+                    child_params = child_group.adjust_resolved(
+                        replace(self, **{dc_field.name: child_group}), ctx,
+                    )
+                    resolved.append(
+                        UnifiedExportPlanEntry(
+                            label=label,
+                            parameters=child_params,
+                            strip_flags=tuple(strip_flags),
+                            extra_args=tuple(extra_args),
+                            optional_on_capacity_error=optional,
+                        )
+                    )
+                return tuple(resolved)
+        return None
+
+
+@dataclass(frozen=True)
+class UnifiedExportPlanEntry:
+    """Resolved child deployment specification for unified export."""
+
+    label: str
+    parameters: RecipeParameters
+    strip_flags: tuple[str, ...] = ()
+    extra_args: tuple[str, ...] = ()
+    optional_on_capacity_error: bool = False
 
 
 def known_core_abi_flags() -> frozenset[str]:

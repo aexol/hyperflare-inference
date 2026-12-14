@@ -509,6 +509,33 @@ def test_trim_releases_unshared_candidate_before_selected_allocation(monkeypatch
     assert arena.nbytes == 512
 
 
+def test_trim_reallocate_replaces_same_size_default_pool_storage(monkeypatch):
+    arena = ScratchArena("cpu")
+    arena.reserve(512)
+    original = weakref.ref(arena.tensor)
+    allocate = torch.empty
+
+    def inspect(size, **kwargs):
+        if size == 512:
+            assert original() is None
+            assert arena.nbytes == 0
+        return allocate(size, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", inspect)
+    arena.trim(512, reallocate=True)
+    assert arena.nbytes == 512 and original() is None
+
+    arena.freeze()
+    with pytest.raises(RuntimeError, match="frozen"):
+        arena.trim(512, reallocate=True)
+
+    pooled = ScratchArena("cpu", allocation_pool=object())
+    pooled.tensor = allocate(512, dtype=torch.uint8, device="cpu")
+    selected = pooled.tensor
+    pooled.trim(512, reallocate=True)
+    assert pooled.tensor is selected
+
+
 def test_trim_allocation_failure_leaves_empty_unfrozen_storage(monkeypatch):
     arena = ScratchArena("cpu")
     arena.reserve(1024)
@@ -543,3 +570,178 @@ def test_priming_owners_retain_arena_instead_of_transient_views():
     assert prime_owners(scratch, scratch, binding) == (scratch, binding)
     assert prime_owners(None, scratch, binding) == (scratch, binding)
     assert prime_owners(None) == ()
+
+
+def test_arena_reserve_sms_floor_and_bidirectional_parallel_enforcement():
+    arena = ScratchArena("cpu", min_reserve_sms=2)
+    assert arena.reserve_sms_floor == 2
+    assert arena.resolve_reserve_sms(0) == 2
+    assert arena.resolve_reserve_sms(6) == 6
+
+    plan_a, plan_b, plan_c = SimpleNamespace(name="a"), SimpleNamespace(name="b"), SimpleNamespace(name="c")
+    # Parallel overlap before cooperative registration raises the floor and rejects undersized plans.
+    arena.register_parallel(plan_a, plan_b, reserve_sms=4)
+    assert arena.reserve_sms_floor == 4
+    assert arena.resolve_reserve_sms(0) == 4
+    with pytest.raises(ValueError, match="requires reserve_sms >= 4"):
+        arena.register_cooperative_plan(plan_a, reserve_sms=2)
+    arena.register_cooperative_plan(plan_a, reserve_sms=4)
+
+    # Multiple cooperative ops sharing a plan keep the weakest-link headroom.
+    plan_d = SimpleNamespace(name="d")
+    arena.register_cooperative_plan(plan_d, reserve_sms=8)
+    arena.register_cooperative_plan(plan_d, reserve_sms=4)
+    with pytest.raises(ValueError, match="requires at least 6 reserved SMs"):
+        arena.register_parallel(plan_d, plan_b, reserve_sms=6)
+
+    # Cooperative registration before parallel overlap fails closed when a later overlap needs more SMs.
+    arena.register_cooperative_plan(plan_c, reserve_sms=4)
+    arena.register_parallel(plan_c, plan_b, reserve_sms=0)
+    arena.register_parallel(plan_c, plan_b, reserve_sms=4)
+    with pytest.raises(ValueError, match="requires at least 8 reserved SMs"):
+        arena.register_parallel(plan_c, plan_b, reserve_sms=8)
+
+    # Raising the arena-wide floor also rejects existing undersized cooperative plans.
+    with pytest.raises(ValueError, match="below required floor 6"):
+        arena.require_reserve_sms(6)
+    arena.require_reserve_sms(4)
+    assert arena.reserve_sms_floor == 4
+
+    arena.freeze()
+    with pytest.raises(RuntimeError, match="frozen"):
+        arena.require_reserve_sms(4)
+    with pytest.raises(RuntimeError, match="frozen"):
+        arena.register_cooperative_plan(SimpleNamespace(), reserve_sms=4)
+    arena.finalize()
+    arena.release_preparation()
+    assert not arena._cooperative_plans and not arena._parallel_reserve_sms
+    assert arena.reserve_sms_floor == 0
+
+
+def test_arena_reserve_sms_validation_and_serial_mode():
+    serial = ScratchArena("cpu", overlap=False, min_reserve_sms=4)
+    assert serial.reserve_sms_floor == 0
+    assert serial.resolve_reserve_sms(0) == 0
+    assert serial.resolve_reserve_sms(3) == 3
+    serial.register_cooperative_plan(SimpleNamespace(), reserve_sms=0)
+    with pytest.raises(RuntimeError, match="stream overlap is disabled"):
+        serial.require_reserve_sms(2)
+
+    arena = ScratchArena("cpu")
+    for bad in (-1, True, False, 1.5, "4"):
+        with pytest.raises(ValueError, match="nonnegative integer"):
+            ScratchArena("cpu", min_reserve_sms=bad)
+        with pytest.raises(ValueError, match="nonnegative integer"):
+            arena.require_reserve_sms(bad)
+        with pytest.raises(ValueError, match="nonnegative integer"):
+            arena.resolve_reserve_sms(bad)
+        with pytest.raises(ValueError, match="nonnegative integer"):
+            arena.register_cooperative_plan(SimpleNamespace(), reserve_sms=bad)
+        with pytest.raises(ValueError, match="nonnegative integer"):
+            arena.register_parallel(SimpleNamespace(), SimpleNamespace(), reserve_sms=bad)
+
+
+def test_reserve_scratch_handles_undeclared_parallel_plan():
+    from b12x.preparation.types import MemoryRequirements
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    arena = ScratchArena("cpu")
+    contract = SimpleNamespace(
+        component_id="demo.tuned",
+        query_schema_version=1,
+        config_schema_version=1,
+        semantic_version=1,
+        candidate_contract_version=1,
+        source_fingerprint="fp",
+        encode_query=lambda query: {"q": query},
+    )
+    tuned_plan = SimpleNamespace(
+        contract=contract,
+        query="q",
+        invocation=(),
+        override=None,
+        _device="cpu",
+        memory_requirements=lambda: MemoryRequirements(scratch=(spec(512),)),
+    )
+    undeclared_plan = SimpleNamespace(
+        memory_requirements=lambda: SimpleNamespace(scratch_nbytes=256),
+    )
+    arena.register_parallel(undeclared_plan, tuned_plan)
+    req = SimpleNamespace(plan=tuned_plan, dependencies=())
+
+    session = RecordedPreparationSession.__new__(RecordedPreparationSession)
+    session._scratch_arena = arena
+    session.autotune = False
+    session.candidate_memory_envelope = lambda group: MemoryRequirements(scratch=(spec(512),))
+
+    report = session._reserve_scratch((req,))
+    assert report["parallel_candidate_scratch_bytes"] == 768
+    assert report["candidate_reserved_bytes"] == 768
+
+
+def test_reserve_scratch_retry_keeps_undeclared_parallel_plan(monkeypatch):
+    from b12x.preparation.types import MemoryRequirements
+    from ignition.preparation import tuning as tuning_mod
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    arena = ScratchArena("cpu")
+    contract = SimpleNamespace(
+        component_id="demo.tuned",
+        query_schema_version=1,
+        config_schema_version=1,
+        semantic_version=1,
+        candidate_contract_version=1,
+        source_fingerprint="fp",
+        encode_query=lambda query: {"q": query},
+    )
+    tuned_plan = SimpleNamespace(
+        contract=contract,
+        query="q",
+        invocation=(),
+        override=None,
+        _device="cpu",
+        memory_requirements=lambda: MemoryRequirements(scratch=(spec(512),)),
+    )
+    undeclared_plan = SimpleNamespace(
+        memory_requirements=lambda: SimpleNamespace(scratch_nbytes=256),
+    )
+    arena.register_parallel(undeclared_plan, tuned_plan)
+    req = SimpleNamespace(plan=tuned_plan, dependencies=())
+
+    session = RecordedPreparationSession.__new__(RecordedPreparationSession)
+    session._scratch_arena = arena
+    session._coordinator = None
+    session._replica_coordinator = None
+    session.tuning_replica = None
+    session.device = SimpleNamespace(ordinal=0)
+    session.headroom_bytes = 0
+    session.autotune = True
+
+    configured_limits = []
+    envelope_calls = 0
+
+    def configure_scratch_limit(limit):
+        configured_limits.append(limit)
+
+    def candidate_memory_envelope(group):
+        nonlocal envelope_calls
+        envelope_calls += 1
+        # First pass exceeds the 640 B budget (512 + 256 = 768 > 640); after the
+        # limit is configured and envelopes are cleared, the tuned plan shrinks to
+        # 256 B so 256 + 256 = 512 <= 640 succeeds on retry.
+        return MemoryRequirements(scratch=(spec(512 if not configured_limits else 256),))
+
+    session.configure_scratch_limit = configure_scratch_limit
+    session.candidate_memory_envelope = candidate_memory_envelope
+    monkeypatch.setattr(tuning_mod, "candidate_scratch_limit", lambda *args, **kwargs: 640)
+
+    report = session._reserve_scratch((req,))
+    assert configured_limits == [640]
+    assert envelope_calls == 2
+    assert report["parallel_candidate_scratch_bytes"] == 512
+    assert report["candidate_reserved_bytes"] == 512
+
+    # When the undeclared plan keeps the combined retry above the budget, fail explicitly.
+    monkeypatch.setattr(tuning_mod, "candidate_scratch_limit", lambda *args, **kwargs: 384)
+    with pytest.raises(MemoryError, match="concurrent kernel scratch requires 512 bytes"):
+        session._reserve_scratch((req,))

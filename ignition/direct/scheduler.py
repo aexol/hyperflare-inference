@@ -41,28 +41,13 @@ import numpy as np
 
 from ignition.components.capacity import completion_token_capacity
 from ignition.preparation import runtime_core_pb2 as wire
+from ignition.preparation.contract import wire_fp32
 
 from .policy import Accounting, Policy
 
 INACTIVE, RUNNING, FINISHED, ERROR = 0, 1, 2, 3
 _MAINTENANCE = ("init", "restore", "snapshot")
 _TEXT_FORWARD_KINDS = ("prefill", "terminal_prefill", "scored_prefill", "resume", "decode", "speculative", "mixed")
-_FP32_MAX = float(np.finfo(np.float32).max)
-
-
-def _wire_fp32(value):
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError
-    try:
-        wide = float(value)
-    except (OverflowError, TypeError, ValueError) as error:
-        raise ValueError from error
-    if not math.isfinite(wide) or abs(wide) > _FP32_MAX:
-        raise ValueError
-    narrowed = float(np.float32(wide))
-    if not math.isfinite(narrowed) or (wide != 0.0 and narrowed == 0.0):
-        raise ValueError
-    return 0.0 if narrowed == 0.0 else narrowed
 
 
 def _row_contiguous(tensor):
@@ -134,7 +119,7 @@ class Layout:
             raise ValueError("direct execution requires distinct named core parameters")
         for parameter in parameters:
             try:
-                default = _wire_fp32(parameter.get("default_value"))
+                default = wire_fp32(parameter.get("default_value"))
             except ValueError:
                 raise ValueError("core parameter defaults must be finite FP32 values") from None
             range_ = parameter.get("range")
@@ -144,7 +129,7 @@ class Layout:
                 raise ValueError("core parameter ranges must be finite and contain their default")
             else:
                 try:
-                    minimum, maximum = _wire_fp32(range_["min"]), _wire_fp32(range_["max"])
+                    minimum, maximum = wire_fp32(range_["min"]), wire_fp32(range_["max"])
                 except ValueError:
                     raise ValueError("core parameter ranges must be finite and contain their default") from None
                 if minimum > maximum or not minimum <= default <= maximum:
@@ -197,6 +182,8 @@ class Layout:
                 key = (signature.kind, signature.batch_capacity, signature.token_capacity)
                 if signature.kind == "speculative":
                     key += (signature.packed_token_capacity, signature.draft_tokens)
+                elif signature.kind in ("prefill", "terminal_prefill") and signature.batch_capacity >= 2:
+                    key += (signature.packed_token_capacity,)
                 graphs[key] = name
         return cls(capacity=buffers["row_slot_ids"].numel(), max_active=model.max_active,
                    context=config["max_sequence_tokens"], page_tokens=config["model_contract"]["cache"]["page_tokens"],
@@ -237,7 +224,7 @@ class Layout:
             name = parameter["name"]
             if name in requested:
                 try:
-                    narrowed = _wire_fp32(requested[name])
+                    narrowed = wire_fp32(requested[name])
                 except ValueError as exc:
                     raise AdmissionError(f"core_parameters.{name} must be a finite FP32 number") from exc
             else:
@@ -286,7 +273,7 @@ class Layout:
     def capacities(self, kind, *, width=None):
         """Prepared capacities of one graph kind: token capacities for prefill, batch capacities otherwise."""
         if kind in ("prefill", "terminal_prefill"):
-            return sorted({key[2] for key in self.graphs if key[0] == kind})
+            return sorted({key[2] for key in self.graphs if len(key) == 3 and key[0] == kind and key[1] == 1})
         return sorted({key[1] for key in self.graphs
                        if len(key) == 3 and key[0] == kind and (width is None or key[2] == width)})
 
@@ -445,6 +432,18 @@ class Request:
     @property
     def core_parameters(self):
         return self._core_parameters
+
+    def __deepcopy__(self, memo):
+        from copy import deepcopy
+
+        copied = object.__new__(type(self))
+        memo[id(self)] = copied
+        for key, value in self.__dict__.items():
+            if isinstance(value, MappingProxyType):
+                setattr(copied, key, MappingProxyType(deepcopy(dict(value), memo)))
+            else:
+                setattr(copied, key, deepcopy(value, memo))
+        return copied
 
     @property
     def pending_token(self):
@@ -878,8 +877,8 @@ class Scheduler:
         if physical > step.packed_tokens:
             raise CompletionError("packed completion exceeds its physical row capacity")
 
-    def _cache_key(self, request, tokens=None):
-        tokens = tuple(request.prompt if tokens is None else tokens)
+    def _cache_key(self, request):
+        tokens = tuple(request.prompt)
         if not self.layout.core_parameters:
             return tokens
         return self.layout.core_parameter_identity(request.core_parameters), tokens

@@ -63,16 +63,18 @@ fn scheduler_with_concurrency(snapshots: u32, mtp: bool, page_tokens: usize, act
                 max_images: 4,
                 patches_per_feature: 4,
                 patch_capacities: vec![256, 1024, 4096, 16384],
+                patch_features: 0,
             },
             draft_pages_per_request: 1,
             completion_inputs: vec![],
             speculative_allocations: vec![],
             state_rows_per_request: None,
+            core_parameters: vec![],
         },
     )
     .unwrap();
-    s.measured_graph_durations(&super::tests::duration_graphs(4))
-        .unwrap();
+    s.prefill_graphs(&[128, 256, 512]).unwrap();
+    super::tests::permissive_checkpoint_costs(&mut s, 4, None);
     if mtp {
         s.enable_speculation(&[1, 2, 4, 8]).unwrap();
     }
@@ -85,9 +87,9 @@ fn spec(system: Option<usize>, prompt: usize, output: u32) -> RequestSpec {
         conditioning: vec![],
         max_new_tokens: output,
         grammar_constrained: false,
-        host_stops: false,
         prompt_logprobs: false,
         growable_output: false,
+        preserve_message_anchor: false,
     }
 }
 fn run_step(s: &mut RequestScheduler) -> ScheduledPlan {
@@ -178,6 +180,7 @@ fn measured_work_can_fund_more_than_eight_checkpoint_cuts() {
     let mut s = RequestScheduler::new([9; 32], SchedulerLimits {
         max_active: 32, request_slots: 32, ..template.limits
     }, template.capabilities.clone()).unwrap();
+    s.prefill_graphs(&[128, 256, 512]).unwrap();
     linear_checkpoint_costs(&mut s, 0.05);
     let mut request = spec(None, 2048, 3);
     request.message_boundaries = (128..2048).step_by(128).collect();
@@ -296,16 +299,19 @@ fn completion_refreshes_only_terminal_and_canonical_parent_for_duplicate_publica
             .use_epoch
             <= demand_epoch
     );
+    // `parent` is a role-preserving interior Endpoint (child is terminal Endpoint), so
+    // cost-zero compaction retires `parent` first without losing `ancestor` (Anchor) or
+    // any KV pages in `terminal`'s chain.
     let evicted = s.evict(EvictionTarget {
         pages: 0,
         snapshots: 1,
     });
-    assert_eq!(evicted.retired[0].checkpoint, ancestor);
-    assert_eq!(evicted.retired[0].heir, Some(parent));
+    assert_eq!(evicted.retired[0].checkpoint, parent);
+    assert_eq!(evicted.retired[0].heir, Some(terminal));
     assert_eq!(s.cache.page_chain(terminal).unwrap(), pages);
     assert_eq!(
-        s.cache.lookup(&history(140)).unwrap().checkpoint,
-        Some(parent)
+        s.cache.lookup(&history(70)).unwrap().checkpoint,
+        Some(ancestor)
     );
 }
 
@@ -426,6 +432,8 @@ fn exact_system_prompt_terminal_endpoints_and_partial_restore_pages() {
         for system in [1, 2, 3, 10, 15, 63, 64, 65, 66, 67, 127, 255, 256, 257, 511] {
             for mtp in [false, true] {
                 let mut s = scheduler_with_concurrency(8, mtp, page_tokens, 2);
+                s.prefill_graphs(super::tests::STANDARD_PREFILL_CAPACITIES)
+                    .unwrap();
                 let prompt = system + 67;
                 let h = s.admit(spec(Some(system), prompt, 3)).unwrap();
                 stop_at_capture(&mut s, h, system as u64);
@@ -556,6 +564,8 @@ fn boundary_snapshots_are_optional_and_cancel_behind_fence() {
 #[test]
 fn duplicate_boundary_publication_does_not_remap_live_partial_pages() {
     let mut s = scheduler_with_concurrency(6, false, 64, 2);
+    s.prefill_graphs(super::tests::STANDARD_PREFILL_CAPACITIES)
+        .unwrap();
     let a = s.admit(spec(Some(10), 70, 2)).unwrap();
     let b = s.admit(spec(Some(10), 70, 2)).unwrap();
     stop_at_capture(&mut s, a, 10);
@@ -823,8 +833,10 @@ fn branch_saturation_reclaims_old_endpoints_without_stalling() {
         finish(&mut s, handle);
     }
     assert!(s.free_page_count() > 128);
+    // Cost-zero interior compactions along the active branch reclaim snapshots without
+    // displacing `idle`'s 1024-token root checkpoint, while keeping the latest branch tip.
     let handle = s.admit(idle).unwrap();
-    assert_eq!(s.request(handle).unwrap().reused_prompt_tokens(), 0);
+    assert_eq!(s.request(handle).unwrap().reused_prompt_tokens(), 1024);
     s.cancel(handle).unwrap();
     let mut recent = spec(None, 1024 + 179 * 8, 2);
     recent.prompt[1..].fill(1001);

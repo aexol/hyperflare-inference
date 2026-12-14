@@ -201,7 +201,7 @@ def run(args):
 
         with phase(progress, "Download checkpoint"):
             fetch(model, hub_cache, progress_bars=False)
-            model.verify(hub_cache)
+            model.verify(hub_cache, complete=True)
     environment.apply(configuration, plan.gpus, plan.recipe.b12x_environment)
     result = _measure(
         model, plan, configuration, settings, progress,
@@ -278,7 +278,8 @@ def _measure(model, plan, configuration, settings, progress, *, compile_forwards
         if result["status"] == "running":
             completed = [case for case in result["cases"] if case["samples"]]
             counts = ", ".join(
-                (f"chunk={case['chunk_tokens']}" if settings.prefill else f"W={case['width']}")
+                (f"chunk={case['chunk_tokens']}" if settings.prefill
+                 else f"B={case['batch']} W={case['width']} P={case['packed_tokens']}")
                 + f" context={case['context_tokens']}: {len(case['samples'])}/{len(settings.seeds)} seeds"
                 for case in completed)
             print(f"Measured {counts}", file=sys.stderr, flush=True)

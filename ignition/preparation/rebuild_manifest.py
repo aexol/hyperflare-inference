@@ -15,11 +15,12 @@ object paths or pointer values. Tensors under types without a declared
 classification are reported as unavailable instead of being treated as weights.
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, fields, is_dataclass
 from types import MappingProxyType
 import math
 import re
+import weakref
 
 from . import runtime_core_pb2 as proto
 
@@ -69,6 +70,208 @@ def declare_module_buffers(type_key, fields):
     if not isinstance(type_key, str) or not type_key:
         raise ValueError('declared module types need a module-qualified name')
     MODULE_BUFFER_FIELDS[type_key] = frozenset(fields)
+
+
+@dataclass(frozen=True)
+class PartitionPart:
+    """One byte-geometry slice belonging to an LCM shard inside a tensor view."""
+
+    shard_index: int
+    byte_offset: int
+    outer_rows: int
+    outer_stride_bytes: int
+    atom_row_bytes: int
+    inner_count: int = 1
+    inner_stride_bytes: int = 0
+
+    def __post_init__(self):
+        if type(self.shard_index) is not int or self.shard_index < 0:
+            raise ValueError('partition part shard_index must be a nonnegative integer')
+        if type(self.byte_offset) is not int or self.byte_offset < 0:
+            raise ValueError('partition part byte_offset must be a nonnegative integer')
+        if type(self.outer_rows) is not int or self.outer_rows <= 0:
+            raise ValueError('partition part outer_rows must be a positive integer')
+        if type(self.atom_row_bytes) is not int or self.atom_row_bytes <= 0:
+            raise ValueError('partition part atom_row_bytes must be a positive integer')
+        if type(self.inner_count) is not int or self.inner_count <= 0:
+            raise ValueError('partition part inner_count must be a positive integer')
+        if type(self.inner_stride_bytes) is not int or self.inner_stride_bytes < 0:
+            raise ValueError('partition part inner_stride_bytes must be a nonnegative integer')
+        if self.inner_count == 1:
+            if self.inner_stride_bytes != 0:
+                raise ValueError('partition part inner_stride_bytes must be 0 when inner_count is 1')
+            inner_span = self.atom_row_bytes
+        else:
+            if self.inner_stride_bytes < self.atom_row_bytes:
+                raise ValueError('partition part inner_stride_bytes must be >= atom_row_bytes')
+            inner_span = (self.inner_count - 1) * self.inner_stride_bytes + self.atom_row_bytes
+        if type(self.outer_stride_bytes) is not int or self.outer_stride_bytes < inner_span:
+            raise ValueError('partition part outer_stride_bytes must cover its inner span')
+
+    def to_dict(self) -> dict:
+        return {
+            'shard_index': self.shard_index,
+            'byte_offset': self.byte_offset,
+            'outer_rows': self.outer_rows,
+            'outer_stride_bytes': self.outer_stride_bytes,
+            'atom_row_bytes': self.atom_row_bytes,
+            'inner_count': self.inner_count,
+            'inner_stride_bytes': self.inner_stride_bytes,
+        }
+
+
+@dataclass(frozen=True)
+class Replicated:
+    """Tensor bytes are expected to match across all deployments and ranks."""
+
+    def to_dict(self) -> dict:
+        return {'kind': 'replicated'}
+
+
+@dataclass(frozen=True)
+class Opaque:
+    """Tensor bytes are deployment- or rank-specific with no cross-TP slicing."""
+
+    def to_dict(self) -> dict:
+        return {'kind': 'opaque'}
+
+
+@dataclass(frozen=True)
+class Partitioned:
+    """Tensor bytes assemble from LCM shard atoms described by byte geometry."""
+
+    lcm_shards: int
+    parts: tuple[PartitionPart, ...]
+
+    def __post_init__(self):
+        if type(self.lcm_shards) is not int or self.lcm_shards <= 0:
+            raise ValueError('partitioned spec lcm_shards must be a positive integer')
+        parts = tuple(self.parts)
+        if not parts or any(not isinstance(part, PartitionPart) for part in parts):
+            raise ValueError('partitioned spec requires at least one PartitionPart')
+        for part in parts:
+            if part.shard_index >= self.lcm_shards:
+                raise ValueError(
+                    f'partition part shard_index {part.shard_index} exceeds lcm_shards {self.lcm_shards}'
+                )
+        object.__setattr__(self, 'parts', parts)
+
+    def to_dict(self) -> dict:
+        return {
+            'kind': 'partitioned',
+            'lcm_shards': self.lcm_shards,
+            'parts': [part.to_dict() for part in self.parts],
+        }
+
+
+_PARTITIONS: dict[int, dict] = {}
+
+
+def _drop_partition(key: int) -> None:
+    _PARTITIONS.pop(key, None)
+
+
+def annotate_partition(tensor, spec: Replicated | Partitioned | Opaque):
+    """Attach a generic LCM partition descriptor to a live tensor without retaining it."""
+    if not isinstance(spec, (Replicated, Partitioned, Opaque)):
+        raise TypeError('partition spec must be Replicated, Partitioned, or Opaque')
+    key = id(tensor)
+    fingerprint = (
+        tensor.data_ptr(),
+        tensor.numel(),
+        tensor.element_size(),
+        tuple(tensor.shape),
+        tuple(tensor.stride()),
+    )
+    _PARTITIONS[key] = {
+        'reference': weakref.ref(tensor, lambda _ref, k=key: _drop_partition(k)),
+        'fingerprint': fingerprint,
+        'spec': spec,
+    }
+    return tensor
+
+
+def lookup_partition(tensor) -> Replicated | Partitioned | Opaque | None:
+    """Return the partition descriptor attached to `tensor`, or None when unannotated."""
+    entry = _PARTITIONS.get(id(tensor))
+    if entry is None:
+        return None
+    owner = entry['reference']()
+    if owner is not tensor:
+        _drop_partition(id(tensor))
+        return None
+    fingerprint = (
+        tensor.data_ptr(),
+        tensor.numel(),
+        tensor.element_size(),
+        tuple(tensor.shape),
+        tuple(tensor.stride()),
+    )
+    if entry['fingerprint'] != fingerprint:
+        raise ValueError(
+            "tensor storage or layout changed after annotate_partition: "
+            f"expected fingerprint {entry['fingerprint']} for {entry['spec']!r}, "
+            f"got {fingerprint}"
+        )
+    return entry['spec']
+
+
+def partition_dim0(tensor, lcm_shards: int, shard_indices: Sequence[int]) -> Partitioned:
+    """Build a contiguous dim-0 partition descriptor across `shard_indices`."""
+    indices = tuple(int(index) for index in shard_indices)
+    if not indices:
+        raise ValueError('partition_dim0 requires at least one shard index')
+    if tensor.ndim < 1 or not tensor.is_contiguous():
+        raise ValueError('partition_dim0 requires a contiguous tensor with at least one axis')
+    total_bytes = tensor.numel() * tensor.element_size()
+    if tensor.shape[0] % len(indices) != 0 or total_bytes % len(indices) != 0:
+        raise ValueError(
+            f'dim-0 extent {tensor.shape[0]} is not divisible by {len(indices)} shard indices'
+        )
+    part_bytes = total_bytes // len(indices)
+    return Partitioned(
+        lcm_shards=lcm_shards,
+        parts=tuple(
+            PartitionPart(
+                shard_index=shard,
+                byte_offset=pos * part_bytes,
+                outer_rows=1,
+                outer_stride_bytes=part_bytes,
+                atom_row_bytes=part_bytes,
+            )
+            for pos, shard in enumerate(indices)
+        ),
+    )
+
+
+def partition_dim1(tensor, lcm_shards: int, shard_indices: Sequence[int]) -> Partitioned:
+    """Build a contiguous dim-1 column-sharded partition descriptor across `shard_indices`."""
+    indices = tuple(int(index) for index in shard_indices)
+    if not indices:
+        raise ValueError('partition_dim1 requires at least one shard index')
+    if tensor.ndim < 2 or not tensor.is_contiguous():
+        raise ValueError('partition_dim1 requires a contiguous tensor with at least two axes')
+    if tensor.shape[1] % len(indices) != 0:
+        raise ValueError(
+            f'dim-1 extent {tensor.shape[1]} is not divisible by {len(indices)} shard indices'
+        )
+    outer_rows = int(tensor.shape[0])
+    # Contiguity does not constrain the leading stride of a single row.
+    row_bytes = math.prod(tensor.shape[1:]) * tensor.element_size()
+    atom_row_bytes = row_bytes // len(indices)
+    return Partitioned(
+        lcm_shards=lcm_shards,
+        parts=tuple(
+            PartitionPart(
+                shard_index=shard,
+                byte_offset=pos * atom_row_bytes,
+                outer_rows=outer_rows,
+                outer_stride_bytes=row_bytes,
+                atom_row_bytes=atom_row_bytes,
+            )
+            for pos, shard in enumerate(indices)
+        ),
+    )
 
 
 @dataclass(frozen=True)
@@ -228,11 +431,12 @@ def _members(value):
     return [(f'.{field.name}', getattr(value, field.name)) for field in fields(value)]
 
 
-def reproduction_arguments(model, plan, *, compiled_forwards=None, multi_host=None):
-    """Build canonical `ignition export` arguments reproducing `plan` without host-local paths."""
+def reproduction_arguments(model, plan, *, compiled_forwards=None, multi_host=None, prog=None):
+    """Build canonical `<prog> export` arguments reproducing `plan` without host-local paths."""
     from dataclasses import replace
     from pathlib import Path
     from ignition.parameters import ParameterContext
+    from ignition.registry import current_prog
 
     if model.directory is not None:
         target = Path(model.directory).name
@@ -258,7 +462,8 @@ def reproduction_arguments(model, plan, *, compiled_forwards=None, multi_host=No
         gpus=plan.gpus,
         world_size=plan.world_size,
     )
-    return ['ignition', 'export', target, *params.reproduction_args(context)]
+    program = current_prog() if prog is None else prog
+    return [program, 'export', target, *params.reproduction_args(context)]
 
 
 SCOPE_DEPLOYMENT = 'PREPARATION_PARAMETER_SCOPE_DEPLOYMENT'
@@ -283,7 +488,7 @@ def _preparation_value(value):
     raise TypeError(f'unsupported preparation parameter value type: {type(value).__name__}')
 
 
-def from_plan(model, plan, *, compiled_forwards=None, multi_host=None):
+def from_plan(model, plan, *, compiled_forwards=None, multi_host=None, prog=None):
     """Build a `PreparationManifest` exclusively from `plan.parameters` and checkpoint provenance."""
     from dataclasses import replace
     from ignition.parameters import ParameterContext, ParameterScope
@@ -329,7 +534,8 @@ def from_plan(model, plan, *, compiled_forwards=None, multi_host=None):
         'checkpoint_revision': plan.checkpoint.revision if model.directory is None else '',
         'local_checkpoint': model.directory is not None,
         'reproduction_args': reproduction_arguments(
-            model, plan, compiled_forwards=params.compiled_forwards, multi_host=params.multi_host
+            model, plan, compiled_forwards=params.compiled_forwards, multi_host=params.multi_host,
+            prog=prog,
         ),
         'parameters': parameters,
     }
@@ -342,6 +548,7 @@ def weight_views(roots):
     each field name; cycles in container ownership do not recurse indefinitely.
     """
     import torch
+    from .source_identity import is_prepared_object_module
 
     def walk(value, name, owner, ancestors):
         if isinstance(value, torch.Tensor):
@@ -362,7 +569,7 @@ def weight_views(roots):
         elif is_dataclass(value) and not isinstance(value, type):
             owner = f'{type(value).__module__}.{type(value).__qualname__}'
             children = ((f'.{field.name}', getattr(value, field.name)) for field in fields(value))
-        elif type(value).__module__.startswith(('b12x.', 'ignition.')) and hasattr(value, '__dict__'):
+        elif is_prepared_object_module(type(value).__module__) and hasattr(value, '__dict__'):
             owner = f'{type(value).__module__}.{type(value).__qualname__}'
             children = ((f'.{key}', child) for key, child in vars(value).items())
         else:
@@ -400,6 +607,9 @@ def weight_payload_declaration(declaration):
             if recorded.get('packing_parameters') is not None:
                 entry['packing_parameters'] = recorded['packing_parameters']
             entry['statistics_domain'] = recorded['statistics_domain']
+        partition = lookup_partition(tensor)
+        if partition is not None:
+            entry['partition'] = partition.to_dict()
         views.append(entry)
     by_name = {entry['name']: entry for entry in views}
     for alias, canonical in declaration.aliases:

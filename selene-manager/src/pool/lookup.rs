@@ -214,9 +214,17 @@ impl Core {
                 ) else {
                     continue;
                 };
+                let source_sid = match source {
+                    SourceId::Manager => None,
+                    SourceId::Instance(id) => self
+                        .instances
+                        .get(&id)
+                        .and_then(|inst| inst.current),
+                };
+                let packed_caps = super::core::packed_caps(&self.sessions, sid, source_sid);
                 if walk.nodes.iter().any(|n| {
                     !flare_selene::shared::packed::permits_holding(
-                        session.codec.as_ref(),
+                        packed_caps,
                         n.packed,
                         &n.required_profiles,
                     )

@@ -160,3 +160,169 @@ def test_mixed_tuning_batches_shard_common_components_and_run_remainders_over_gl
     assert [p.exitcode for p in procs] == [0, 0]
     results = dict(queue.get(timeout=5) for _ in range(2))
     assert results == {0: "ok", 1: "ok"}
+
+
+def test_sharded_multihost_tune_shares_cache_and_reconciles_divergent_selections(monkeypatch):
+    from contextlib import nullcontext
+    import torch.distributed as dist
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    req = request("decode1.layer0.moe.experts", 32)
+    object.__setattr__(
+        req.plan,
+        "_prepared",
+        SimpleNamespace(closed=False, selection=SimpleNamespace(source="autotuned", config=1)),
+    )
+    events = []
+    shard_calls = []
+
+    class _FakeCoordinator:
+        ranks = (0, 1)
+        local_ranks = 1
+        spans_hosts = True
+        group = object()
+
+        def same_on_every_rank(self, value):
+            return True
+
+        def share_selections(self, cache):
+            events.append(("share_selections", cache))
+
+        def prepare(self, session, job, *, progress=None, autotune=None, selected_configs=None):
+            events.append(("prepare", bool(selected_configs), shard_calls[-1] if shard_calls else None))
+            if selected_configs:
+                for plan, config in selected_configs.items():
+                    object.__setattr__(
+                        plan,
+                        "_prepared",
+                        SimpleNamespace(closed=False, selection=SimpleNamespace(source="autotuned", config=config)),
+                    )
+            return SimpleNamespace(
+                coverage={}, cache_hits=0, benchmarked_candidates=0, restored_candidates=0,
+                rejected_candidates=0, elapsed_seconds=0.0, parent_cute_compilations=0,
+                parent_triton_compilations=0, close=lambda: None,
+            )
+
+        def reconcile_selections(self, requests):
+            events.append(("reconcile_selections", len(requests)))
+            return {req.plan: 2}, True
+
+        def agree_selections(self, selections):
+            events.append(("agree_selections", [item["config"] for item in selections]))
+
+    monkeypatch.setattr(dist, "get_rank", lambda: 1)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda ordinal: SimpleNamespace(name="GB10", is_integrated=False, major=12, minor=1),
+    )
+    monkeypatch.setattr(torch.cuda, "device", lambda ordinal: nullcontext())
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.accelerator.memory, "empty_host_cache", lambda: None)
+    monkeypatch.setattr("ignition.preparation.tuning.release_unused", lambda: None)
+    monkeypatch.setattr("ignition.preparation.tuning.tuning_limits", lambda *a, **kw: (1, 1 << 20))
+
+    session = object.__new__(RecordedPreparationSession)
+    session._require_collecting = lambda: None
+    session._recorded_requests = {req.name: req}
+    session.is_cancelled = lambda: False
+    session.tuning_replica = None
+    session._replica_coordinator = None
+    session.autotune = True
+    session._coordinator = _FakeCoordinator()
+    session.device = DEVICE
+    session.selection_cache = lambda: "rank-cache"
+    session.configure_tuning_shard = lambda rank, ranks: shard_calls.append((rank, tuple(ranks)))
+    session._reserve_scratch = lambda reqs: {}
+    session.requested_compile_workers = None
+    session.compile_workers = 1
+    session.configure_compile_workers = lambda count: None
+    session.headroom_bytes = 0
+    session.race_budget = None
+    session.lock_gpu_clocks = False
+    session._scratch_arena = None
+    session._finalizers = []
+    session.synchronize = lambda: None
+    session._workload_schema = 1
+    session.namespace = SimpleNamespace(to_dict=lambda: {})
+    session.autotune_effort = "default"
+    session.native_dense_activations = False
+    session._benchmark_resources = {}
+    session._benchmark_restorers = {}
+    session._restore_benchmark_resources = lambda: None
+    session._search_limits = {}
+
+    session.tune()
+
+    assert ("share_selections", "rank-cache") in events
+    assert ("reconcile_selections", 1) in events
+    assert ("prepare", True, (0, (0,))) in events
+    assert ("agree_selections", [{"width": 2}]) in events
+    assert shard_calls == [(1, (0, 1)), (0, (0,)), (1, (0, 1))]
+
+
+def _gloo_reconcile_divergent_worker(rank, store_path, queue):
+    from datetime import timedelta
+    import torch.distributed as dist
+
+    dist.init_process_group("gloo", init_method=f"file://{store_path}", rank=rank, world_size=2,
+                            timeout=timedelta(seconds=30))
+    try:
+        coordinator = CollectivePreparation(dist.group.WORLD)
+        # Same request name, divergent portable declaration across ranks (size=32 vs size=48)
+        # and different selected configs (1 on rank 0, 2 on rank 1).
+        divergent = request("decode1.layer10.moe.experts", 32 if rank == 0 else 48)
+        object.__setattr__(
+            divergent.plan,
+            "_prepared",
+            SimpleNamespace(closed=False, selection=SimpleNamespace(source="autotuned", config=1 if rank == 0 else 2)),
+        )
+        # Different request name across ranks, matching portable declaration (size=64).
+        aliased = request(f"rank{rank}.shared_decl", 64)
+        object.__setattr__(
+            aliased.plan,
+            "_prepared",
+            SimpleNamespace(closed=False, selection=SimpleNamespace(source="autotuned", config=1 if rank == 0 else 2)),
+        )
+        configs, changed = coordinator.reconcile_selections((divergent, aliased))
+        assert changed is True
+        if rank == 0:
+            assert configs == {}
+        else:
+            assert configs == {divergent.plan: 1, aliased.plan: 1}
+            for plan, cfg in configs.items():
+                object.__setattr__(
+                    plan,
+                    "_prepared",
+                    SimpleNamespace(closed=False, selection=SimpleNamespace(source="autotuned", config=cfg)),
+                )
+        # Once ranks agree on configs (even with divergent declarations), reconcile_selections is a no-op.
+        configs_after, changed_after = coordinator.reconcile_selections((divergent, aliased))
+        assert changed_after is False
+        assert configs_after == {}
+        # After adopting rank zero's config, agree_selections passes for the divergent request name.
+        coordinator.agree_selections([
+            {"name": divergent.name, "component": divergent.plan.component_id,
+             "config": divergent.plan.contract.config_payload(divergent.plan.selection.config).to_dict()}
+        ])
+        queue.put((rank, "ok"))
+    except BaseException as exc:
+        queue.put((rank, repr(exc)))
+        raise
+    finally:
+        dist.destroy_process_group()
+
+
+def test_reconcile_selections_matches_divergent_declarations_by_request_name(tmp_path):
+    ctx = torch.multiprocessing.get_context("spawn")
+    queue = ctx.Queue()
+    store = tmp_path / "gloo_reconcile_store"
+    procs = [ctx.Process(target=_gloo_reconcile_divergent_worker, args=(rank, str(store), queue))
+             for rank in range(2)]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(timeout=30)
+    assert [p.exitcode for p in procs] == [0, 0]
+    results = dict(queue.get(timeout=5) for _ in range(2))
+    assert results == {0: "ok", 1: "ok"}

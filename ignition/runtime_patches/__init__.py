@@ -116,8 +116,10 @@ def apply() -> None:
             try:
                 for owner, name, replacement in replacements:
                     setattr(owner, name, replacement)
+                workers.register_hooks()
                 torch.compiler.config.cache_key_tag = cache_tag
             except Exception:
+                workers.unregister_hooks()
                 for owner, name, original in originals:
                     if original is _MISSING:
                         if name in vars(owner):

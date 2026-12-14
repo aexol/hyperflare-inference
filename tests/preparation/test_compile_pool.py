@@ -424,6 +424,61 @@ def test_compiler_reuses_its_budgeted_worker_pool(monkeypatch, tmp_path, integra
     assert executor.closed and compile_pool._OPTIONS["compile_threads"] == 16
 
 
+def test_compile_pool_propagates_bound_source_roots_to_workers(monkeypatch, tmp_path):
+    from concurrent.futures import Future
+    from torch._inductor.compile_worker import subproc_pool
+    from ignition.preparation import aot, compile_pool, forward_metadata, host_memory
+    from ignition.preparation.source_identity import current_source_roots, source_roots
+
+    pkg_dir = tmp_path / "bound_recipe_pkg"
+    pkg_dir.mkdir()
+    captured = []
+
+    class Executor:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def submit(self, function, *arguments):
+            captured.append((function, arguments))
+            future = Future()
+            future.set_result(None)
+            return future
+
+        def shutdown(self):
+            pass
+
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (48 << 30, 96 << 30))
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=False))
+    monkeypatch.setattr(host_memory, "available_bytes", lambda: 64 << 30)
+    monkeypatch.setattr(subproc_pool, "SubprocPool", Executor)
+    monkeypatch.setattr(compile_pool, "ProcessPoolExecutor", Executor)
+
+    with source_roots((("bound_recipe_pkg", pkg_dir),)):
+        with compile_pool.CompilePool("cuda:0", workers=1) as pool:
+            pool.submit(SimpleNamespace(), tmp_path / "out.bin")
+    assert len(captured) == 1
+    fn, args = captured[0]
+    assert fn is compile_pool._compile_forward
+    assert args[6] == (("bound_recipe_pkg", str(pkg_dir)),)
+
+    observed_roots = []
+    monkeypatch.setattr(compile_pool.runtime_patches, "apply", lambda: None)
+    monkeypatch.setattr(torch, "set_num_threads", lambda n: None)
+    monkeypatch.setattr(torch, "set_grad_enabled", lambda flag: None)
+    monkeypatch.setattr(torch.cuda, "set_device", lambda dev: None)
+    monkeypatch.setattr(forward_metadata, "loads", lambda payload: "forward")
+
+    def fake_aot_forward(forward, *, options=None):
+        observed_roots.append(current_source_roots())
+        return "artifact"
+
+    monkeypatch.setattr(aot, "aot_forward", fake_aot_forward)
+    monkeypatch.setattr(aot, "_save_compiled_function", lambda artifact, path: None)
+    compile_pool._compile_forward(*args)
+    assert observed_roots == [(("bound_recipe_pkg", pkg_dir),)]
+    assert current_source_roots() == ()
+
+
 @pytest.mark.parametrize("integrated,workers", [(False, 2), (True, 1)])
 def test_compilation_preserves_configured_headroom(monkeypatch, integrated, workers):
     from ignition.preparation import compile_pool, host_memory
@@ -535,6 +590,153 @@ def test_admitted_pool_does_not_resample_resources(monkeypatch):
     assert pool.workers == 2 and pool.options["compile_threads"] == 1
 
 
+def _patch_compiler_memory(monkeypatch, *, integrated, available_gib, free_gib=None, total_gib=121,
+                           reclaim_host_gib=0, reclaim_free_gib=0, cpu_limit=16, os_name=None):
+    from ignition.preparation import compile_pool, host_memory
+
+    state = {
+        "available": int(available_gib * (1 << 30)),
+        "free": int((available_gib if free_gib is None else free_gib) * (1 << 30)),
+        "flushes": 0,
+        "host_samples": 0,
+    }
+
+    def empty_cache():
+        state["flushes"] += 1
+        state["available"] += int(reclaim_host_gib * (1 << 30))
+        state["free"] += int(reclaim_free_gib * (1 << 30))
+
+    def available_bytes():
+        state["host_samples"] += 1
+        return state["available"]
+
+    monkeypatch.setitem(compile_pool._OPTIONS, "compile_threads", cpu_limit)
+    monkeypatch.setattr(compile_pool, "cpu_workers", lambda requested=None: requested or cpu_limit)
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(is_integrated=integrated))
+    monkeypatch.setattr(torch.cuda, "empty_cache", empty_cache)
+    monkeypatch.setattr(host_memory, "available_bytes", available_bytes)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (state["free"], int(total_gib * (1 << 30))))
+    if os_name is not None:
+        monkeypatch.setattr(host_memory, "os", SimpleNamespace(name=os_name))
+    return compile_pool, state
+
+
+@pytest.mark.parametrize(
+    ("headroom_gib", "initial_gib", "reclaimed_gib", "expected_workers"),
+    [
+        # Integrated GPU where device free - headroom_bytes < device_bytes (2 GiB):
+        # empty_cache() runs and must also update host available_bytes() before clamping.
+        (7, 8, 5, 1),
+        # Integrated GPU where free - headroom_bytes >= device_bytes (4.5 >= 2 GiB), yet
+        # host available - _HEADROOM_BYTES (1.5 GiB) is below the 4 GiB minimum worker allowance.
+        (5, 9.5, 4, 1),
+        # Integrated GPU where reclaimed cached segments unlock a second forward compiler worker.
+        (8, 44, 34, 2),
+    ],
+)
+def test_shared_memory_compiler_resources_resamples_host_available_after_empty_cache(
+    monkeypatch, headroom_gib, initial_gib, reclaimed_gib, expected_workers
+):
+    compile_pool, state = _patch_compiler_memory(
+        monkeypatch, integrated=True, available_gib=initial_gib,
+        reclaim_host_gib=reclaimed_gib, reclaim_free_gib=reclaimed_gib, os_name="posix",
+    )
+    resources = compile_pool.compiler_resources("cuda:0", headroom_bytes=headroom_gib << 30)
+    assert state["flushes"] == 1
+    assert resources.available == int((initial_gib + reclaimed_gib) * (1 << 30))
+    assert compile_pool.allocate_workers([resources], [16], ["host"]) == [expected_workers]
+
+
+def test_windows_shared_memory_compiler_resources_resamples_host_available_after_empty_cache(monkeypatch):
+    compile_pool, state = _patch_compiler_memory(
+        monkeypatch, integrated=True, available_gib=10, free_gib=105, total_gib=110,
+        reclaim_host_gib=4, os_name="nt",
+    )
+    pool = compile_pool.CompilePool("cuda:0", headroom_bytes=8 << 30)
+    assert state["flushes"] == 1
+    assert pool.workers == 1
+
+
+@pytest.mark.parametrize(
+    ("free_gib", "reclaim_gib", "compile_workers", "expected_capacity"),
+    [
+        (2, 4, None, 6),
+        # Explicit compile_workers > 8 flushes even when free >= 8 GiB if below requested workers.
+        (9, 4, 12, 13),
+    ],
+)
+def test_discrete_compiler_resources_flushes_cache_to_recover_device_worker_capacity(
+    monkeypatch, free_gib, reclaim_gib, compile_workers, expected_capacity
+):
+    compile_pool, state = _patch_compiler_memory(
+        monkeypatch, integrated=False, available_gib=512, free_gib=free_gib, total_gib=96,
+        reclaim_free_gib=reclaim_gib,
+    )
+    resources = compile_pool.compiler_resources("cuda:0", compile_workers=compile_workers)
+    assert state["flushes"] == 1
+    assert state["host_samples"] == 1
+    assert resources.capacity == expected_capacity
+
+
+@pytest.mark.parametrize(
+    ("integrated", "available_gib", "free_gib", "total_gib"),
+    [
+        (False, 512, 16, 96),
+        (True, 300, 300, 512),
+    ],
+)
+def test_compiler_resources_skips_empty_cache_when_memory_already_covers_max_workers(
+    monkeypatch, integrated, available_gib, free_gib, total_gib
+):
+    compile_pool, state = _patch_compiler_memory(
+        monkeypatch, integrated=integrated, available_gib=available_gib, free_gib=free_gib,
+        total_gib=total_gib, os_name="posix",
+    )
+    resources = compile_pool.compiler_resources("cuda:0")
+    assert state["flushes"] == 0
+    assert resources.capacity == 8
+
+
+@pytest.mark.parametrize("fail_flush", [False, True])
+def test_prepare_ranks_flushes_cuda_cache_before_resource_barrier(monkeypatch, tmp_path, fail_flush):
+    import torch.distributed as dist
+    from ignition.preparation import aot, compile_pool
+
+    events = []
+    cache = aot.ForwardCache.__new__(aot.ForwardCache)
+    cache.root = tmp_path
+    cache.device = torch.device("cuda:0")
+    cache.headroom_bytes = 0
+    cache.options = {}
+    cache.compile_workers = None
+    cache.lock_gpu_clocks = False
+    coordinator = SimpleNamespace(group=object(), ranks=(0,), hosts=("host-a",), spans_hosts=False)
+
+    monkeypatch.setattr(dist, "get_rank", lambda group=None: 0)
+    monkeypatch.setattr(dist, "all_gather_object", lambda out, obj, group=None: out.__setitem__(0, obj))
+    monkeypatch.setattr(dist, "barrier", lambda group=None: events.append("barrier"))
+    monkeypatch.setattr(aot, "release_unused", lambda *args, **kwargs: events.append("release_unused"))
+
+    def empty_cache():
+        events.append("empty_cache")
+        if fail_flush:
+            raise RuntimeError("cache flush failed")
+
+    monkeypatch.setattr(torch.cuda, "empty_cache", empty_cache)
+
+    def fake_resources(*args, **kwargs):
+        events.append("compiler_resources")
+        return compile_pool.CompilerResources(1, 64 << 30, 1, 32 << 30, 8 << 30)
+
+    monkeypatch.setattr(compile_pool, "compiler_resources", fake_resources)
+    if fail_flush:
+        with pytest.raises(RuntimeError, match="cache flush failed"):
+            cache._prepare_ranks({}, {}, coordinator, progress=None, materialize=None, warmup=None, before_run=None)
+    else:
+        assert cache._prepare_ranks({}, {}, coordinator, progress=None, materialize=None, warmup=None, before_run=None) == {}
+    assert events[:4] == ["release_unused", "empty_cache", "barrier", "compiler_resources"]
+
+
 @pytest.mark.parametrize("recorded", [False, True])
 def test_compiler_does_not_serialize_preparation_session_resources(recorded):
     from contextvars import ContextVar
@@ -556,3 +758,101 @@ def test_compiler_does_not_serialize_preparation_session_resources(recorded):
         assert session.resource is token
     finally:
         context.reset(token)
+
+
+@pytest.mark.parametrize(
+    ("total_gib", "available_mib", "headroom_mib", "cpu_limit", "expected_workers", "expected_flushes"),
+    [
+        # 8 GiB unified SoC with ~520 MiB free (e.g. Gemma 4 E4B): admits 1 worker via min_worker_bytes.
+        (7.37, 520, 128, 6, 1, 1),
+        # Exact single-worker floor (128 MiB headroom + 256 MiB worker = 384 MiB).
+        (7.37, 384, 128, 6, 1, 1),
+        # 8 GiB unified SoC with ~1980 MiB free (e.g. Gemma 4 E2B): 1 worker below 2 GiB concurrency step.
+        (7.37, 1980, 128, 6, 1, 1),
+        # 8 GiB unified SoC with ~4300 MiB free: admits 2 workers (2 * 2 GiB + 128 MiB <= 4300 MiB).
+        (7.37, 4300, 128, 6, 2, 1),
+        # 16 GiB unified SoC (Orin NX) with 9 GiB free: admits 4 concurrent workers ((9 GiB - 128 MiB) // 2 GiB).
+        (16, 9 * 1024, 128, 6, 4, 1),
+        # 16 GiB unified SoC with enough free RAM to cover all 6 CPU workers skips empty_cache().
+        (16, 13 * 1024, 128, 6, 6, 0),
+    ],
+)
+def test_small_integrated_compile_pool_admits_bounded_workers(
+    monkeypatch, total_gib, available_mib, headroom_mib, cpu_limit, expected_workers, expected_flushes
+):
+    compile_pool, state = _patch_compiler_memory(
+        monkeypatch, integrated=True, available_gib=available_mib / 1024, total_gib=total_gib,
+        cpu_limit=cpu_limit, os_name="posix",
+    )
+    pool = compile_pool.CompilePool("cuda:0", headroom_bytes=headroom_mib << 20)
+    assert pool.workers == expected_workers
+    assert state["flushes"] == expected_flushes
+
+
+@pytest.mark.parametrize(
+    ("available_mib", "headroom_mib"),
+    [
+        # Below 128 MiB OS floor + 256 MiB single-worker floor.
+        (383, 128),
+        # Default headroom_bytes=0 still enforces the 128 MiB OS floor + 256 MiB worker floor.
+        (300, 0),
+        # Explicit reserve/headroom is honored verbatim and never clamped.
+        (1980, 2048),
+    ],
+)
+def test_small_integrated_compile_pool_rejects_exhausted_memory_and_honors_explicit_headroom(
+    monkeypatch, available_mib, headroom_mib
+):
+    compile_pool, _ = _patch_compiler_memory(
+        monkeypatch, integrated=True, available_gib=available_mib / 1024, total_gib=8,
+        cpu_limit=6, os_name="posix",
+    )
+    with pytest.raises(MemoryError, match="no capacity"):
+        compile_pool.CompilePool("cuda:0", headroom_bytes=headroom_mib << 20)
+
+
+def test_small_integrated_compile_pool_boundaries_resampling_and_multi_rank(monkeypatch):
+    # Empty-cache resampling recovers admission on <= 16 GiB Linux integrated SoCs.
+    compile_pool, state = _patch_compiler_memory(
+        monkeypatch, integrated=True, available_gib=300 / 1024, total_gib=8,
+        reclaim_host_gib=256 / 1024, reclaim_free_gib=256 / 1024, cpu_limit=6, os_name="posix",
+    )
+    pool = compile_pool.CompilePool("cuda:0", headroom_bytes=128 << 20)
+    assert state["flushes"] == 1
+    assert pool.workers == 1
+
+    # Multi-rank host sharing on small integrated SoCs caps total workers at the host budget.
+    compile_pool, _ = _patch_compiler_memory(
+        monkeypatch, integrated=True, available_gib=5, total_gib=16, cpu_limit=6, os_name="posix",
+    )
+    resources = [compile_pool.compiler_resources("cuda:0", headroom_bytes=128 << 20) for _ in range(2)]
+    assert compile_pool.allocate_workers(resources, [8, 8], ["host", "host"]) == [1, 1]
+
+    # Exact > 16 GiB integrated boundary keeps the full 8 GiB / 34 GiB / 4 GiB integrated budget.
+    compile_pool, _ = _patch_compiler_memory(
+        monkeypatch, integrated=True, available_gib=12, total_gib=16 + 1 / (1 << 30),
+        cpu_limit=8, os_name="posix",
+    )
+    res_large = compile_pool.compiler_resources("cuda:0")
+    assert (res_large.worker_bytes, res_large.headroom, res_large.min_worker_bytes) == (34 << 30, 8 << 30, 4 << 30)
+
+    # Windows WDDM iGPUs reporting <= 16 GiB GPU budget keep full host budgets.
+    compile_pool, _ = _patch_compiler_memory(
+        monkeypatch, integrated=True, available_gib=24, free_gib=16, total_gib=16,
+        cpu_limit=8, os_name="nt",
+    )
+    res_win = compile_pool.compiler_resources("cuda:0")
+    assert (res_win.worker_bytes, res_win.headroom, res_win.min_worker_bytes) == (34 << 30, 8 << 30, 4 << 30)
+
+    # 16 GiB discrete GPU stays on the discrete 1 GiB device / 8 GiB host / 2 GiB min budget.
+    compile_pool, _ = _patch_compiler_memory(
+        monkeypatch, integrated=False, available_gib=64, free_gib=4, total_gib=16, cpu_limit=16, os_name="posix",
+    )
+    res_disc = compile_pool.compiler_resources("cuda:0", headroom_bytes=1 << 30)
+    assert (res_disc.capacity, res_disc.worker_bytes, res_disc.headroom, res_disc.min_worker_bytes) == (
+        3, 32 << 30, 8 << 30, 2 << 30,
+    )
+    with pytest.raises(ValueError, match="min_worker_bytes"):
+        compile_pool.CompilerResources(1, 4 << 30, 1, 2 << 30, 128 << 20)
+    with pytest.raises(ValueError, match="positive"):
+        compile_pool.CompilerResources(1, 4 << 30, 1, 2 << 30, 128 << 20, 0)
