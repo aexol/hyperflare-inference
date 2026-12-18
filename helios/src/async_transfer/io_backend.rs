@@ -5,7 +5,8 @@
  */
 
 //! Direct-I/O storage backend for `AsyncTransfer`: Linux `io_uring` with registered files,
-//! and a cross-platform `pread` fallback for non-Linux hosts and unit tests.
+//! and a cross-platform `pread` backend for non-Linux hosts, for Linux hosts that refuse
+//! `io_uring`, and for unit tests.
 
 use std::{
     fs::File,
@@ -114,6 +115,14 @@ pub mod linux_uring {
     pub(super) const MAX_FIXED_BUF_TOTAL_BYTES: usize = 1 << 30;
     const IORING_ENTER_GETEVENTS: u32 = 1;
 
+    /// Create the `io_uring` instance a backend drives, at this module's submission queue depth.
+    ///
+    /// Ring creation is separate from backend construction so a caller can keep its file handles
+    /// when the host refuses `io_uring_setup`; see [`super::backend_from_ring_probe`].
+    pub(super) fn open_ring() -> io::Result<IoUring> {
+        IoUring::new(RING_ENTRIES)
+    }
+
     pub(super) fn select_fixed_buffer_regions(
         regions: &[(*mut u8, usize)],
         max_total_bytes: usize,
@@ -166,14 +175,31 @@ pub mod linux_uring {
             files: Vec<File>,
             fixed_buf_total_cap: Option<usize>,
         ) -> io::Result<Self> {
-            let ring = IoUring::new(RING_ENTRIES)?;
+            Ok(Self::with_ring_and_cap(
+                open_ring()?,
+                files,
+                fixed_buf_total_cap,
+            ))
+        }
+
+        /// Build a backend on an already-created ring, registering `files` for fixed-file
+        /// submission under the default 1 GiB cumulative fixed-buffer registration cap.
+        pub(super) fn with_ring(ring: IoUring, files: Vec<File>) -> Self {
+            Self::with_ring_and_cap(ring, files, Some(MAX_FIXED_BUF_TOTAL_BYTES))
+        }
+
+        fn with_ring_and_cap(
+            ring: IoUring,
+            files: Vec<File>,
+            fixed_buf_total_cap: Option<usize>,
+        ) -> Self {
             let raw_fds: Vec<i32> = files.iter().map(AsRawFd::as_raw_fd).collect();
             let registered_files = if raw_fds.is_empty() {
                 false
             } else {
                 ring.submitter().register_files(&raw_fds).is_ok()
             };
-            Ok(Self {
+            Self {
                 ring,
                 _files: files,
                 registered_files,
@@ -183,7 +209,7 @@ pub mod linux_uring {
                 expected: HashMap::new(),
                 queued_sqes: 0,
                 empty_polls: 0,
-            })
+            }
         }
 
         fn build_worker_ring() -> Option<IoUring> {
@@ -554,7 +580,8 @@ pub mod linux_uring {
     }
 }
 
-/// Synchronous `pread`-backed fallback for non-Linux targets and non-`O_DIRECT` unit tests.
+/// Synchronous positioned-I/O backend for non-Linux targets, non-`O_DIRECT` unit tests, and
+/// Linux hosts that refuse `io_uring_setup`.
 pub struct PreadBackend {
     files: Vec<File>,
     completed: Vec<IoCompletion>,
@@ -625,10 +652,15 @@ impl IoBackend for PreadBackend {
 }
 
 /// Construct the platform [`IoBackend`] from already-opened direct-I/O file handles.
+///
+/// Linux drives `io_uring`. Container seccomp profiles and other host policies refuse
+/// `io_uring_setup`, so the ring is created before the backend takes ownership of the files: a
+/// refusal selects the synchronous `pread` backend on those same files instead of failing the
+/// transfer channel.
 pub fn from_direct_files(files: Vec<File>) -> io::Result<Box<dyn IoBackend>> {
     #[cfg(target_os = "linux")]
     {
-        Ok(Box::new(linux_uring::IoUringBackend::new(files)?))
+        backend_from_ring_probe(files, linux_uring::open_ring)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -636,14 +668,52 @@ pub fn from_direct_files(files: Vec<File>) -> io::Result<Box<dyn IoBackend>> {
     }
 }
 
+/// Whether a ring-creation error reports that the host refuses `io_uring` rather than a
+/// misconfigured ring.
+///
+/// Seccomp filters deny `io_uring_setup` with `EPERM` or `EACCES`, kernels built without
+/// `io_uring` report `ENOSYS`, and some policies report `EOPNOTSUPP`. `heliopause/src/export/io.rs`
+/// recognizes the same errno set for the export-side fallback.
+#[cfg(target_os = "linux")]
+fn io_uring_denied(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(code)
+            if code == libc::EPERM
+                || code == libc::EACCES
+                || code == libc::ENOSYS
+                || code == libc::EOPNOTSUPP
+    )
+}
+
+/// Select the Linux backend from one ring-creation attempt over untouched file handles.
+///
+/// A ring that cannot be created for a refusal reason leaves `files` unregistered and unconsumed,
+/// so the positioned-I/O backend reads them directly. Any other creation failure is a real
+/// backend failure and propagates.
+#[cfg(target_os = "linux")]
+fn backend_from_ring_probe(
+    files: Vec<File>,
+    open_ring: impl FnOnce() -> io::Result<io_uring::IoUring>,
+) -> io::Result<Box<dyn IoBackend>> {
+    match open_ring() {
+        Ok(ring) => Ok(Box::new(linux_uring::IoUringBackend::with_ring(
+            ring, files,
+        ))),
+        Err(error) if io_uring_denied(&error) => Ok(Box::new(PreadBackend::new(files))),
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::{
-        IoBackend, IoCompletion,
+        IoBackend, IoCompletion, backend_from_ring_probe, io_uring_denied,
         linux_uring::{self, IoUringBackend},
     };
     use std::{
         fs::File,
+        io,
         os::fd::FromRawFd,
         time::{Duration, Instant},
     };
@@ -1076,5 +1146,82 @@ mod tests {
             }
         });
         handle.join().expect("worker thread join");
+    }
+
+    #[test]
+    fn io_uring_denied_matches_only_refusal_codes() {
+        for code in [libc::EPERM, libc::EACCES, libc::ENOSYS, libc::EOPNOTSUPP] {
+            assert!(
+                io_uring_denied(&io::Error::from_raw_os_error(code)),
+                "errno {code} must select the positioned-I/O backend"
+            );
+        }
+        for code in [libc::ENOMEM, libc::EMFILE] {
+            assert!(
+                !io_uring_denied(&io::Error::from_raw_os_error(code)),
+                "errno {code} must propagate as a backend failure"
+            );
+        }
+        assert!(!io_uring_denied(&io::Error::other("no errno")));
+    }
+
+    #[test]
+    fn io_uring_non_denial_error_propagates() {
+        let error = backend_from_ring_probe(Vec::new(), || {
+            Err(io::Error::from_raw_os_error(libc::ENOMEM))
+        })
+        .err()
+        .expect("ENOMEM from ring creation must not fall back to positioned I/O");
+        assert_eq!(error.raw_os_error(), Some(libc::ENOMEM));
+    }
+
+    #[test]
+    fn io_uring_denial_falls_back_to_pread_and_reads() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!(
+            "flare-uring-denial-pread-test-{}.bin",
+            std::process::id()
+        ));
+        let payload: Vec<u8> = (0..8192u32)
+            .map(|i| (i.wrapping_mul(43).wrapping_add(5) & 0xff) as u8)
+            .collect();
+        {
+            let mut f = File::create(&path).expect("create test file");
+            f.write_all(&payload).expect("write test payload");
+            f.sync_all().expect("sync test file");
+        }
+        let f = File::open(&path).expect("open test file");
+        let mut backend =
+            backend_from_ring_probe(vec![f], || Err(io::Error::from_raw_os_error(libc::EPERM)))
+                .unwrap_or_else(|error| panic!("EPERM from ring creation must fall back: {error}"));
+        let mut buf = vec![0u8; payload.len()];
+        unsafe {
+            backend
+                .submit_read(90, 0, 0, buf.as_mut_ptr(), 4096)
+                .expect("submit first read on positioned-I/O backend");
+            backend
+                .submit_read(91, 0, 4096, buf.as_mut_ptr().add(4096), 4096)
+                .expect("submit second read on positioned-I/O backend");
+        }
+        backend.flush().expect("flush positioned-I/O reads");
+        let mut done: Vec<IoCompletion> = Vec::new();
+        backend
+            .poll_completions(&mut done)
+            .expect("poll positioned-I/O completions");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            done,
+            vec![
+                IoCompletion {
+                    op_id: 90,
+                    ok: true
+                },
+                IoCompletion {
+                    op_id: 91,
+                    ok: true
+                }
+            ]
+        );
+        assert_eq!(buf, payload);
     }
 }
