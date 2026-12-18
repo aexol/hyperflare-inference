@@ -2067,6 +2067,9 @@ impl NativeResources {
                 let mut confirmed_max_cluster = 0u32;
                 let mut required_cluster_cache: HashMap<usize, Option<([u32; 3], u32)>> =
                     HashMap::new();
+                // Attribute ids this graph's driver refused to set while the captured payload
+                // carried no requirement, with how many nodes they occurred on.
+                let mut zero_valued_attributes: HashMap<i32, usize> = HashMap::new();
                 let mut records = files.records(core, &graph.resource)?;
                 for _ in 0..graph.node_count {
                     phase.check_cancelled()?;
@@ -2326,6 +2329,17 @@ impl NativeResources {
                                                 value.as_ptr().cast(),
                                             );
                                         }
+                                    }
+                                    // A driver build that does not know an attribute rejects the write
+                                    // even when the captured payload only restates the node's default
+                                    // ("no requirement"); that driver/toolkit skew is what fails a
+                                    // DeepSeek-V4.1 core on driver 580. An all-zero payload asks for
+                                    // nothing, so leaving the node as the driver built it is equivalent
+                                    // and keeps the load from failing on an attribute nobody requires.
+                                    if status != 0 && value.iter().all(|word| *word == 0) {
+                                        *zero_valued_attributes.entry(attribute.id).or_insert(0) +=
+                                            1;
+                                        continue;
                                     }
                                     check_partition_cluster_status(
                                         &driver,
@@ -2597,6 +2611,16 @@ impl NativeResources {
                     }
                     nodes.push(result);
                     phase.advance(1);
+                }
+                if !zero_valued_attributes.is_empty() {
+                    let mut skipped: Vec<_> = zero_valued_attributes.into_iter().collect();
+                    skipped.sort_unstable();
+                    for (id, count) in skipped {
+                        eprintln!(
+                            "skipping zero-valued kernel-node attribute id={id} on {count} node(s) in graph {}",
+                            graph.name
+                        );
+                    }
                 }
                 if let Some(partition) = partition_cluster {
                     validate_graph_confirmed_cluster_size(
