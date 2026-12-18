@@ -830,8 +830,21 @@ impl DirectRing {
         }
         let needed = (jobs.len().next_power_of_two() as u32).max(32);
         if self.ring.is_none() || self.entries < needed {
-            self.ring = Some(io_uring::IoUring::new(needed)?);
-            self.entries = needed;
+            match io_uring::IoUring::new(needed) {
+                Ok(ring) => {
+                    self.ring = Some(ring);
+                    self.entries = needed;
+                }
+                // Seccomp profiles and container policies refuse io_uring_setup; the same jobs
+                // are then transferred through positioned I/O on the same descriptors.
+                Err(error) if io_uring_denied(&error) => {
+                    for &job in jobs {
+                        transfer_single_direct(file, job, write)?;
+                    }
+                    return Ok(());
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
         let ring = self.ring.as_mut().unwrap();
         let result = transfer_batch_on_ring(ring, file, jobs, write);
@@ -1034,6 +1047,18 @@ fn transfer_batch_on_ring(
         return Err(error.into());
     }
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn io_uring_denied(error: &std::io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(code)
+            if code == libc::EPERM
+                || code == libc::EACCES
+                || code == libc::ENOSYS
+                || code == libc::EOPNOTSUPP
+    )
 }
 
 #[cfg(windows)]
