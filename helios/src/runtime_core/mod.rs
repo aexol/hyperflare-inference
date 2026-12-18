@@ -2100,6 +2100,9 @@ impl NativeResources {
                 let mut confirmed_max_cluster = 0u32;
                 let mut required_cluster_cache: HashMap<usize, Option<([u32; 3], u32)>> =
                     HashMap::new();
+                // Attribute ids this graph's driver refused to set while the captured payload
+                // carried no requirement, with how many nodes they occurred on.
+                let mut zero_valued_attributes: HashMap<i32, usize> = HashMap::new();
                 let mut records = files.records(core, &graph.resource)?;
                 for node_index in 0..graph.node_count {
                     phase.check_cancelled()?;
@@ -2269,6 +2272,12 @@ impl NativeResources {
                                         }
                                     },
                                     |attr, status| {
+                                        if skips_zero_valued_attribute(status, attr.meta) {
+                                            *zero_valued_attributes
+                                                .entry(attr.id)
+                                                .or_insert(0) += 1;
+                                            return Ok(());
+                                        }
                                         check_kernel_node_attribute_status_with(
                                             diag_node,
                                             attr.id,
@@ -2337,12 +2346,19 @@ impl NativeResources {
                                         )
                                     },
                                     |attribute, status| {
+                                        let meta = RecordedAttributeMeta::from_recorded(attribute);
+                                        if skips_zero_valued_attribute(status, meta) {
+                                            *zero_valued_attributes
+                                                .entry(attribute.id)
+                                                .or_insert(0) += 1;
+                                            return Ok(());
+                                        }
                                         check_kernel_node_attribute_status_with(
                                             diag_node,
                                             attribute.id,
                                             status,
                                             partition_cluster,
-                                            || RecordedAttributeMeta::from_recorded(attribute),
+                                            || meta,
                                             || driver.api_version(),
                                             |op, code| driver.check(op, code),
                                         )
@@ -2610,6 +2626,16 @@ impl NativeResources {
                     }
                     nodes.push(result);
                     phase.advance(1);
+                }
+                if !zero_valued_attributes.is_empty() {
+                    let mut skipped: Vec<_> = zero_valued_attributes.into_iter().collect();
+                    skipped.sort_unstable();
+                    for (id, count) in skipped {
+                        eprintln!(
+                            "skipping zero-valued kernel-node attribute id={id} on {count} node(s) in graph {}",
+                            graph.name
+                        );
+                    }
                 }
                 if let Some(partition) = partition_cluster {
                     validate_graph_confirmed_cluster_size(
@@ -3803,6 +3829,14 @@ struct KernelNodeDiagnosticContext<'a> {
     graph_index: usize,
     graph_name: &'a str,
     node_index: usize,
+}
+
+// A driver build that does not know an attribute rejects the write even when the
+// recorded payload only restates the node's default ("no requirement"): an all-zero
+// payload with no relocation asks for nothing, so the node the driver built stays as
+// it is and the load continues instead of failing on an attribute nobody requires.
+fn skips_zero_valued_attribute(status: i32, meta: RecordedAttributeMeta) -> bool {
+    status != 0 && meta.all_zero && meta.relocation_count == 0
 }
 
 fn check_kernel_node_attribute_status_with(
