@@ -209,9 +209,10 @@ Verify Hub serving with
 `flare run aexol/Hy4.1-flash-NVFP4-FLARE-TP2` and check the readiness probe
 `GET /v1/models` plus a streamed `POST /v1/chat/completions` response.
 Through the platform proxy, run the same benchmark harness for both served
-configurations, for example:
+configurations. This is a platform owner-tool invocation rather than a local
+shell command:
 
-```sh
+```text
 owner_bench --model_slug hy4-1-flash-tp2-flare --suite all --max_tokens 256 --concurrency 1,8,32
 ```
 

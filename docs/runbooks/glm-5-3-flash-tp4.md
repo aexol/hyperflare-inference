@@ -95,8 +95,9 @@ image-login override. When the probe returns `EPERM`, `EACCES`, `ENOSYS`, or
    `uv sync` or reinstall of `flashinfer-python`; the native module's cache key
    hashes the C sources under `$XDG_CACHE_HOME/b12x/loader/<digest>/`, so a
    rebuilt module takes effect only in a fresh process.
-2. **Heliopause export writer.** `heliopause/src/export/io.rs` on this branch's
-   `main` classifies the same four errno values with `io_uring_denied` and
+2. **Heliopause export writer.** `heliopause/src/export/io.rs` on this
+   repository's `main` classifies the same four errno values with
+   `io_uring_denied` and
    transfers batch jobs with `pread`/`pwrite` on the same `O_DIRECT`
    descriptors, retrying `EINTR` and rejecting unaligned partial transfers. On
    the external `d2b5c5f3` engine checkout, apply the externally distributed
@@ -107,9 +108,9 @@ image-login override. When the probe returns `EPERM`, `EACCES`, `ENOSYS`, or
 Serving loads weights through `helios/src/async_transfer/io_backend.rs`, which
 falls back to a positioned-read backend on the same four refusal codes. The
 disk-backed Engram reader (`helios/src/engram/reader.rs`) and the Selene disk
-tier (`selene/src/disk.rs`) open their own rings without that fallback; this
-package declares `language_model_only=True` and uses neither. Behavior of those
-two disk paths on a seccomp-filtered host is not qualified.
+tier (`selene/src/disk.rs`) open their own rings without that fallback; the
+GLM-5.3-Flash core declares `language_model_only=True` and uses neither.
+Behavior of those two disk paths on a seccomp-filtered host is not qualified.
 
 ## Publisher identity
 
@@ -195,9 +196,10 @@ built by [.github/workflows/container-image.yml](../../.github/workflows/contain
 from the external fork branch `fix/kernel-attribute-noop-writes`; that image is
 an external dependency. Its loader reads kernel-node attributes with
 `cuGraphKernelNodeGetAttribute` and skips writes whose values already match or
-whose getter refuses, never skipping cooperative attribute id 2. The exporter
-writes attribute ids 1, 2, 4, 5, 8, 9, and 10 unconditionally plus id 11 when
-the export driver's probe succeeded. Driver 580.95.05 rejects those
+whose getter refuses, never skipping cooperative attribute id 2. The external
+`d2b5c5f3` exporter writes attribute ids 1, 2, 4, 5, 8, 9, and 10
+unconditionally (zero-filled when never captured) plus id 11 when the export
+driver's probe succeeded. Driver 580.95.05 rejects those
 unconditional writes during `Prepare execution`; drivers 580.196.07 and
 615.71.09 accept them. This repository's `main` carries only the narrow
 all-zero attribute-11 skip in `helios/src/runtime_core/mod.rs`, so pair

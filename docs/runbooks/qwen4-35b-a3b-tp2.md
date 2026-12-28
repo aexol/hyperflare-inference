@@ -204,11 +204,15 @@ patches make one image token. The per-image limit is 4,096 image tokens
 ```
 
 Check draft acceptance through the metrics endpoint rather than output text
-alone: `flare_speculative_drafts_total{width="2"}`,
-`flare_accepted_draft_tokens_total`, and `flare_draft_request_rounds_total`.
-The sampling range clamps temperature to a minimum of 0.7, so
-`temperature: 0` still samples; use `top_k: 1` for deterministic output
-comparisons.
+alone: `flare_accepted_draft_tokens_total`, `flare_draft_request_rounds_total`,
+and `flare_speculative_drafts_total`. The external `cb191a9` engine served by
+this procedure labels `flare_speculative_drafts_total` with `width="2"`; this
+repository's `main` serving binary (`helios/src/server/metrics.rs`) labels the
+same counter with `depth`, `source`, and `outcome`, for example
+`flare_speculative_drafts_total{depth="2",source="mtp",outcome="accepted"}`.
+This core declares a sampling range that clamps temperature to a minimum of
+0.7, so `temperature: 0` still samples; use `top_k: 1` for deterministic
+output comparisons.
 
 ## Qualification scope and external dependencies
 
