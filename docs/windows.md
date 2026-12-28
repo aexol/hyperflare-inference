@@ -11,8 +11,7 @@ containers on Windows is not qualified.
 The runtime loads the NVIDIA driver directly via `nvcuda.dll` with no Python,
 CUDA toolkit, WSL, or Wine dependency. Default local CLI builds require the
 host-architecture Microsoft Visual C++ Redistributable; release `flare.exe`
-binaries link the static C runtime (`+crt-static`), and the desktop client
-bundles its runtime files.
+binaries link the static C runtime (`+crt-static`).
 
 On WDDM adapters reporting one asynchronous copy engine (including discrete
 `SM80`, `SM86`, `SM89`, and `SM120` GPUs as well as integrated `SM121`
@@ -239,15 +238,6 @@ host-VMM interval.
   extending above `16 TiB` are exempt from the static `44`-bit ceiling; on
   Windows, the queried WDDM adapter VA width still applies to every retained
   fixed allocation.
-
-## Native desktop client
-
-The WinUI 3 / C++/WinRT desktop client (`flare-winui.exe` and single-file
-`flare-app.exe`) shares the Rust `flare` library and core cache with the CLI.
-See [the desktop client guide](../flare-winui/README.md) for builds, settings,
-CLI divergences, and qualification, and
-[binary releases](packaging-and-release.md#binary-releases) for Windows
-archives.
 
 ## Prepare Qwen on Windows
 

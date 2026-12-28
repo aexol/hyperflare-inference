@@ -9,7 +9,7 @@ fn main() {
         let mut build = cc::Build::new();
         build.cpp(true).std("c++17");
         if build.get_compiler().is_like_msvc() {
-            // Match WinUI and release CLI static MSVC CRT linkage.
+            // Match release CLI static MSVC CRT linkage.
             build.flag("/fp:strict").static_crt(true);
         } else {
             build

@@ -13,8 +13,8 @@ version tag is pushed:
 | --- | --- | --- |
 | `flare-linux-amd64.tgz` | `linux-amd64-cpu32` | `flare/flare` (CLI) |
 | `flare-linux-arm64.tgz` | `linux-arm64-cpu32` | `flare/flare` (CLI with RoCE transport) |
-| `flare-windows-amd64.zip` | `windows-amd64-cpu16` (desktop launch verified on `windows-2025`) | `flare/flare.exe` (CLI), `flare/flare-app.exe` ([desktop client](../flare-winui/README.md)) |
-| `flare-windows-arm64.zip` | `windows-11-arm` | `flare/flare.exe` (CLI), `flare/flare-app.exe` (desktop client) |
+| `flare-windows-amd64.zip` | `windows-amd64-cpu16` | `flare/flare.exe` (CLI) |
+| `flare-windows-arm64.zip` | `windows-11-arm` | `flare/flare.exe` (CLI) |
 
 Unversioned archive names keep `releases/latest/download/<asset>` stable across
 releases. Each release also attaches `SHA256SUMS` covering all four archives,
@@ -56,11 +56,10 @@ license notices intact:
   the immediately previous version on disk, and writes `install.json`. Supports
   `--version`, `--install-dir`, `--bin-dir`, `--no-auto-update`, and
   `--uninstall`.
-- **Windows (`install.ps1`):** Extracts `flare.exe`, `flare-app.exe`, and
-  notices into `%LOCALAPPDATA%\Programs\Flare\`, adds the directory to User
-  `PATH`, creates a Start Menu shortcut for `flare-app.exe`, and writes
-  `install.json`. Supports `-Version`, `-InstallDir`, `-NoAutoUpdate`,
-  `-NoShortcut`, `-NoPath`, and `-Uninstall`.
+- **Windows (`install.ps1`):** Extracts `flare.exe` and notices into
+  `%LOCALAPPDATA%\Programs\Flare\`, adds the directory to User `PATH`, and
+  writes `install.json`. Supports `-Version`, `-InstallDir`, `-NoAutoUpdate`,
+  `-NoPath`, and `-Uninstall`.
 
 Only installations carrying `install.json` (`"schema_version": 1`, `"method": "installer"`) participate
 in standalone self-updates (`flare update`) and opportunistic background
@@ -71,10 +70,9 @@ non-installer-owned destinations, and `install.sh` requires `flock` and refuses
 to overwrite an existing `bin/flare` entry that is not a symlink resolving
 inside the install directory.
 
-On installer-managed hosts, normal CLI invocations (and `flare-app.exe`
-launches on Windows, excluding `flare agent`, `flare selene`, `flare update`,
-and `--offline`)
-opportunistically spawn a detached background check at most once every 6 hours
+On installer-managed hosts, normal CLI invocations (excluding `flare agent`,
+`flare selene`, `flare update`, and `--offline`) opportunistically spawn a
+detached background check at most once every 6 hours
 (with a 1-hour error backoff), strictly moving forward across stable
 `vMAJOR.MINOR.PATCH` releases verified against `SHA256SUMS`, ELF/PE headers,
 and `--version`. Active `flare run` processes are never interrupted; the next
@@ -94,12 +92,10 @@ linking CUDA libraries, and embeds no publisher verification profiles
   single-host needs no RDMA packages, while RoCE needs `libibverbs1` and
   `ibverbs-providers`.
 - **Windows (`amd64`, `arm64`).** Unsigned executables linked with
-  `+crt-static`. `flare.exe` needs no Visual C++ Redistributable; `flare-app.exe`
-  requires Windows 11 and bundles its Windows App SDK and Visual C++ runtime.
+  `+crt-static`. `flare.exe` needs no Visual C++ Redistributable.
 
-Committed checkouts keep version `0.0.0` in `flare-cli/Cargo.toml`,
-`flare-winui/bridge/Cargo.toml`, `flare-winui/launcher/Cargo.toml`, and their
-lockfiles; never commit version bumps. Push a `vMAJOR.MINOR.PATCH` tag on an
+Committed checkouts keep version `0.0.0` in `flare-cli/Cargo.toml` and its
+lockfile; never commit version bumps. Push a `vMAJOR.MINOR.PATCH` tag on an
 ancestor of the default branch: each job verifies the `0.0.0` baseline, applies
 the tag version via `scripts/set_release_version.py`, compiles with Rust 1.94.1
 and `--locked`, and fails publication if any target fails. `workflow_dispatch`
@@ -115,21 +111,16 @@ and `libstdc++.so` `DT_NEEDED`, notices, CLI help in clean
 `ubuntu:22.04`/`24.04` containers without RDMA packages, and end-to-end
 `packaging/install.sh` install/uninstall against a local HTTP release server;
 Windows jobs verify isolated `flare.exe` (`dumpbin /dependents` without dynamic
-VC++ CRT, CLI help, non-zero `agent` exit), end-to-end `packaging/install.ps1`
-install/uninstall against a local HTTP release server, and isolated
-`flare-app.exe` launch staying alive for 15 seconds (x86_64 desktop launch runs
-in a separate `windows-2025` job because NVIDIA self-hosted Windows runners lack
-an interactive desktop session).
+VC++ CRT, CLI help, non-zero `agent` exit) and end-to-end `packaging/install.ps1`
+install/uninstall against a local HTTP release server.
 
 Release runners have no NVIDIA GPU and run no crate test suites (`Rust CPU
 tests` in `.github/workflows/rust-cpu.yml` runs crate tests on Linux x86_64,
 Linux ARM64, and Windows x86_64, plus Linux RDMA feature compilation checks and
 Helios RoCE unit tests; GPU tests run in `.github/workflows/gpu-tests.yml` on
-SM120 Linux runners). All four binary release targets and desktop-launch
-verification steps pass in `.github/workflows/release.yml`; GPU serving
-qualification lives in [Windows serving](windows.md),
-[the desktop client](../flare-winui/README.md), and
-[model preparation and serving](model-preparation.md).
+SM120 Linux runners). All four binary release targets pass in
+`.github/workflows/release.yml`; GPU serving qualification lives in
+[Windows serving](windows.md) and [model preparation and serving](model-preparation.md).
 
 ## Serving container
 

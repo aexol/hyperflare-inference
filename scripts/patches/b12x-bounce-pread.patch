@@ -1,0 +1,117 @@
+diff --git a/flashinfer/experimental/b12x/loader/_bounce.c b/flashinfer/experimental/b12x/loader/_bounce.c
+index 4220bbc9b..88d7970ad 100644
+--- a/flashinfer/experimental/b12x/loader/_bounce.c
++++ b/flashinfer/experimental/b12x/loader/_bounce.c
+@@ -146,20 +146,26 @@ static bounce_ring_t* bounce_create(int device, unsigned depth, failure_t* failu
+      it faults in can come from CMA, and a page it holds cannot migrate, so a later
+      io_uring registration fails with EFAULT. */
+   error = io_uring_queue_init(BOUNCE_SLOTS, &ring->ring, 0);
+-  if (error < 0) {
++  if (error < 0 && error != -EPERM && error != -EACCES && error != -ENOSYS &&
++      error != -EOPNOTSUPP) {
+     error = -error;
+     goto failed;
+   }
+-  ring->ring_ready = true;
++  /* A host that refuses io_uring_setup keeps the same slots and reads them one at a time in
++     bounce_execute, so each slot receives the same bytes the ring path reads and is released
++     only after its copy synchronizes. */
++  ring->ring_ready = error == 0;
+   struct iovec buffers[BOUNCE_SLOTS];
+   for (unsigned i = 0; i < BOUNCE_SLOTS; i++) {
+     buffers[i] = (struct iovec){ring->buffers + (size_t)i * BOUNCE_SLOT_BYTES, BOUNCE_SLOT_BYTES};
+     ring->free_slots[ring->free_count++] = i;
+   }
+-  error = io_uring_register_buffers(&ring->ring, buffers, BOUNCE_SLOTS);
+-  if (error < 0) {
+-    error = -error;
+-    goto failed;
++  if (ring->ring_ready) {
++    error = io_uring_register_buffers(&ring->ring, buffers, BOUNCE_SLOTS);
++    if (error < 0) {
++      error = -error;
++      goto failed;
++    }
+   }
+   if (!cuda_ok(cudaSetDevice(device), "select ring device", failure) ||
+       !cuda_ok(cudaHostRegister(ring->buffers, BOUNCE_BYTES, cudaHostRegisterDefault),
+@@ -194,8 +200,9 @@ static bool bounce_execute(bounce_ring_t* ring, read_job_t* jobs, size_t count,
+   return false;
+ #else
+   if (ring->poisoned) {
+-    snprintf(failure->message, sizeof(failure->message),
+-             "io_uring bounce executor is unusable after a submission/completion failure");
++    snprintf(failure->message, sizeof(failure->message), "%s executor is unusable after %s",
++             ring->ring_ready ? "io_uring bounce" : "bounce",
++             ring->ring_ready ? "a submission/completion failure" : "an earlier failure");
+     return false;
+   }
+   for (size_t i = 0; i < count; i++) {
+@@ -254,17 +261,44 @@ static bool bounce_execute(bounce_ring_t* ring, read_job_t* jobs, size_t count,
+         slot->job.rows = BOUNCE_SLOT_BYTES / (2 * slot->job.bytes);
+       slot->required = slot->delta + (slot->job.rows - 1) * job->source_stride + slot->job.bytes;
+       unsigned length = (slot->required + IO_ALIGNMENT - 1) & ~(size_t)(IO_ALIGNMENT - 1);
+-      struct io_uring_sqe* sqe = io_uring_get_sqe(&ring->ring);
+-      if (!sqe) {
+-        snprintf(failure->message, sizeof(failure->message),
+-                 "io_uring bounce SQ capacity exhausted");
+-        ring->poisoned = true;
+-        break;
++      if (!ring->ring_ready) {
++        /* One read at a time; the copy worker still owns every CUDA copy and slot release. */
++        ssize_t read_bytes;
++        do {
++          read_bytes = pread(job->fd, ring->buffers + (size_t)index * BOUNCE_SLOT_BYTES, length,
++                             aligned);
++        } while (read_bytes < 0 && errno == EINTR);
++        int read_error = read_bytes < 0 ? errno : 0;
++        ring->reads++;
++        if (read_bytes > 0) ring->physical_bytes += (uint64_t)read_bytes;
++        if (!ring->max_inflight) ring->max_inflight = 1;
++        bool success = read_bytes >= 0 && (size_t)read_bytes >= slot->required;
++        if (!success && !failure->message[0])
++          snprintf(failure->message, sizeof(failure->message), "%s: %s",
++                   ring->ring_ready ? "io_uring bounce read" : "bounce read",
++                   read_bytes < 0 ? strerror(read_error) : "short O_DIRECT read");
++        pthread_mutex_lock(&ring->mutex);
++        if (success) {
++          ring->ready_slots[ring->tail++ % BOUNCE_SLOTS] = index;
++          ring->ready_count++;
++          ring->copying++;
++          pthread_cond_signal(&ring->ready);
++        } else
++          ring->free_slots[ring->free_count++] = index;
++        pthread_mutex_unlock(&ring->mutex);
++      } else {
++        struct io_uring_sqe* sqe = io_uring_get_sqe(&ring->ring);
++        if (!sqe) {
++          snprintf(failure->message, sizeof(failure->message),
++                   "io_uring bounce SQ capacity exhausted");
++          ring->poisoned = true;
++          break;
++        }
++        io_uring_prep_read_fixed(sqe, job->fd, ring->buffers + (size_t)index * BOUNCE_SLOT_BYTES,
++                                 length, aligned, index);
++        io_uring_sqe_set_data64(sqe, index);
++        pending++;
+       }
+-      io_uring_prep_read_fixed(sqe, job->fd, ring->buffers + (size_t)index * BOUNCE_SLOT_BYTES,
+-                               length, aligned, index);
+-      io_uring_sqe_set_data64(sqe, index);
+-      pending++;
+       within += slot->job.bytes;
+       if (within == job->bytes) {
+         row += slot->job.rows;
+@@ -337,8 +371,10 @@ static bool bounce_execute(bounce_ring_t* ring, read_job_t* jobs, size_t count,
+     ring->poisoned = true;
+   if (ring->poisoned) {
+     /* Drain submitted reads above; never submit SQEs left by a failed submit. */
+-    io_uring_queue_exit(&ring->ring);
+-    ring->ring_ready = false;
++    if (ring->ring_ready) {
++      io_uring_queue_exit(&ring->ring);
++      ring->ring_ready = false;
++    }
+   }
+   return !failure->message[0];
+ #endif

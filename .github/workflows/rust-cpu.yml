@@ -41,7 +41,7 @@ jobs:
             exit 0
           fi
           changed="$(git diff --name-only "$before" "${{ github.sha }}")"
-          if printf '%s\n' "$changed" | grep -Eq '^(eos|selene|selene-manager|helios|flare|flare-code|flare-cli|flare-winui|tests/frontend|packaging/debian/flare\.1|packaging/install\.ps1|scripts/set_release_version\.py|\.github/workflows/rust-cpu\.yml)(/|$)'; then
+          if printf '%s\n' "$changed" | grep -Eq '^(eos|selene|selene-manager|helios|flare|flare-cli|tests/frontend|packaging/debian/flare\.1|packaging/install\.ps1|scripts/set_release_version\.py|\.github/workflows/rust-cpu\.yml)(/|$)'; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
@@ -222,29 +222,10 @@ jobs:
         env:
           FLARE_TEST_TEMPLATE_DIR: ${{ runner.temp }}/flare-test-templates
         run: cargo test --locked --release --manifest-path flare/Cargo.toml --target-dir flare-cli/target
-      - name: Test Windows desktop bridge
-        env:
-          FLARE_TEST_TEMPLATE_DIR: ${{ runner.temp }}/flare-test-templates
-        run: cargo test --locked --release --manifest-path flare-winui/bridge/Cargo.toml --target-dir flare-cli/target
-      - name: Test Windows desktop launcher
-        if: runner.os == 'Windows'
-        run: |
-          cargo test --locked --manifest-path flare-winui/launcher/Cargo.toml --lib --target-dir flare-cli/target
-          cargo check --locked --manifest-path flare-winui/launcher/Cargo.toml --bins --target-dir flare-cli/target
       - name: Test native CLI
         env:
           FLARE_TEST_TEMPLATE_DIR: ${{ runner.temp }}/flare-test-templates
         run: cargo test --locked --release --manifest-path flare-cli/Cargo.toml
-      - name: Test built-in coding agent on Linux
-        if: runner.os == 'Linux'
-        run: |
-          if [ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] && [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)" != "0" ]; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
-          if [ -r /proc/sys/kernel/unprivileged_userns_clone ] && [ "$(cat /proc/sys/kernel/unprivileged_userns_clone)" != "1" ]; then
-            sudo sysctl -w kernel.unprivileged_userns_clone=1
-          fi
-          cargo test --locked --release --manifest-path flare-code/Cargo.toml --target-dir flare-cli/target
       - name: Exercise native Windows executable
         if: runner.os == 'Windows'
         shell: pwsh
@@ -329,7 +310,6 @@ jobs:
                               "-InstallDir", str(install_dir),
                               "-ReleaseBaseUrl", base_url,
                               "-NoPath",
-                              "-NoShortcut",
                           ],
                           check=True,
                       )

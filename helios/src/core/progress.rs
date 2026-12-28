@@ -97,7 +97,7 @@ impl AcquisitionPhase {
 }
 
 impl AcquisitionSnapshot {
-    /// Returns zero; retained for `flare-winui` bridge ABI compatibility.
+    /// Returns zero; acquisition byte progress is not tracked.
     pub fn materialized_bytes(&self) -> u64 {
         0
     }

@@ -4,8 +4,8 @@ Helios (`flare-helios`) is Flare's Rust runtime library. It supplies the native
 frontend, prefix cache, live-request scheduler, CUDA core loader, and graph
 executor through direct CUDA driver calls (`libcuda.so.1` on Linux,
 `nvcuda.dll` on Windows). The `flare/` application library links Helios for
-`flare-cli/` and `flare-winui/`; neither depends on Python or preparation
-tools. `ignition` imports the `flare_heliopause` CPython extension
+`flare-cli/`; neither depends on Python or preparation tools. `ignition` imports
+the `flare_heliopause` CPython extension
 (`heliopause/`, which depends on Helios) to prepare and export cores. See
 [runtime cores](../docs/runtime-core-design.md) for the export/load contract.
 

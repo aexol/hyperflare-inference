@@ -482,10 +482,10 @@ template defaults replaces the encoder's own default.
 
 A derived vocabulary is advisory: it is reported to clients, and a request whose
 level the encoder accepts is not rejected for falling outside it. A client that
-pre-validates against the reported list, as `flare code` does with
-`--reasoning-effort`, therefore rejects a level the probe leaves unreported even
-where the template renders it. Deployments of one core must declare equal
-frontend contracts because every rank renders prompts with the same syntax.
+pre-validates against the reported list rejects a level the probe leaves
+unreported even where the template renders it. Deployments of one core must
+declare equal frontend contracts because every rank renders prompts with the
+same syntax.
 
 Initial reasoning derives from an open assistant envelope excluding completed
 messages (after an embedded tool response, only text past the last message end

@@ -85,33 +85,6 @@ build-time link dependency on `libibverbs`). Platform C/C++ runtime libraries
 remain system dependencies for the CLI. The CLI release archive packager copies
 no shared libraries or CUDA SDK components.
 
-The Windows desktop instead bundles app-local Windows App SDK and Visual C++
-runtime files. Its dependency versions are pinned in
-`flare-winui/packages.config`, `flare-winui/bridge/Cargo.lock`, and
-`flare-winui/launcher/Cargo.lock`. The CLI notice inventory above does not
-cover the desktop.
-
-The Windows release archive carries both `flare.exe` and `flare-app.exe` along
-with their notices. `packaging/archive.py --binary ... --desktop-binary ...
---winui-packages ...` collects the Rust dependency notices of `flare-cli`,
-`flare-winui/bridge`, and `flare-winui/launcher` for the archive's target into
-`third_party/rust/`, and the license and notice files of every NuGet package
-pinned in `flare-winui/packages.config` into `third_party/nuget/`. Packaging
-fails when a pinned crate or NuGet package has no license text. The pinned
-WebView2 package supplies build metadata only; its notices are included although
-none of its files are bundled.
-
-The Visual C++ runtime DLLs are copied from the newest app-local runtime
-directory, such as `Microsoft.VC143.CRT`, of the Visual Studio installation that
-built the desktop, under its `VC\Redist` folder. Microsoft's
-[Visual Studio 2022 redistribution list](https://learn.microsoft.com/en-us/visualstudio/releases/2022/redistribution)
-permits distributing unmodified files from that folder with a program, subject
-to the Visual Studio license terms. Visual Studio supplies no license file
-beside them, and the archive contains none for them.
-
-The single-file `flare-app.exe` embeds the bundled runtime but no notices.
-Distribute it inside the release archive.
-
 | System component | Terms and use |
 | --- | --- |
 | NVIDIA CUDA driver | Separately installed NVIDIA driver terms; loaded at runtime. No CUDA SDK or driver library is bundled. |
@@ -160,20 +133,5 @@ Use the matching target, executable path, and `.zip` output on Windows. The
 packager includes LICENSE, NOTICE, this document, adapted-code licenses, native
 dependency notices, and toolchain notices. It copies no Python packages,
 Heliopause extension, model weights, or prepared model assets.
-
-Package the Windows release archive after building the desktop with
-`scripts/build_winui.ps1 -SingleFile` and building `flare.exe`, from the shell
-that `scripts/dev_windows.ps1` configures, so that `cargo` and `rustc` are the
-toolchain that built them. `--winui-packages` names the directory into which
-the build restored the pinned NuGet packages:
-
-```powershell
-rustup component add rust-docs
-python packaging/archive.py `
-  --binary "$env:LOCALAPPDATA\FlareDev\winui-target\aarch64-pc-windows-msvc\release\flare.exe" `
-  --desktop-binary .local-dev/winui/ARM64/SingleFile/flare-app.exe `
-  --target aarch64-pc-windows-msvc --winui-packages .local-dev/native-packages `
-  --output flare-windows-arm64.zip
-```
 
 [Binary releases](docs/packaging-and-release.md#binary-releases) lists the archives a release publishes.

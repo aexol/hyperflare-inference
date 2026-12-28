@@ -154,9 +154,11 @@ persistent workers run only through exported cores served by `flare run`.
 allocations and authenticated `RankBody.external_extents` tables (field 18 of
 `RankBody`) to connect captured graphs to a stateless, domain-agnostic host
 transfer worker. The worker copies aligned read-only extents from core storage
-(`O_DIRECT` + `io_uring` on Linux, `pread` elsewhere) through an optional
-runtime-sized pinned `HOST_POOL` and dedicated non-blocking CUDA Copy Engine
-streams into and out of `DEVICE_POOL`.
+(`O_DIRECT` with `io_uring` on Linux, positioned reads on a dedicated thread on
+non-Linux hosts and on Linux hosts that refuse `io_uring_setup`) through an
+optional runtime-sized pinned
+`HOST_POOL` and dedicated non-blocking CUDA Copy Engine streams into and out of
+`DEVICE_POOL`.
 
 Each channel declares a rank-unique nonempty `name`, a fixed-VA
 `Capacity::DEVICE_POOL` `device_pool`, a power-of-two `alignment >= 4096`, an
@@ -211,9 +213,14 @@ channel.
 
 Each channel allows up to 16 in-flight storage reads and 16 in-flight H2D
 transfers, with at most 4 background operations of each kind, plus 2 in-flight
-D2H transfers. Linux uses a 128-entry `io_uring` submission ring per channel.
-The worker reserves 18 CUDA events so that every in-flight transfer can use
-its own event even when a batch falls back to individual copies.
+D2H transfers. Linux uses a 128-entry `io_uring` submission ring per channel,
+and selects a positioned-I/O backend for the channel's files when the host
+refuses `io_uring_setup` (container seccomp policy, or a kernel without
+`io_uring`). The positioned-I/O backend executes aligned reads on one dedicated
+thread: `submit_read` queues a read without blocking the channel worker, and
+shutdown drain cancels queued reads and waits for the running read within the
+same bounded timeout. The worker reserves 18 CUDA events so that every in-flight transfer
+can use its own event even when a batch falls back to individual copies.
 
 On Windows, `AsyncTransfer` H2D batching is disabled and the worker always
 submits individual `cuMemcpyHtoDAsync_v2` copies. On non-Windows hosts, while
@@ -247,11 +254,13 @@ so startup tuning kernels observe populated `device_pool_bytes` and
 graphs containing Copy Engine `Memory::Peer` copy nodes are rejected at load
 time because in-graph demand waits cannot serialize behind `CopyEngineGate`
 without deadlocking the Copy Engine. Teardown drains serving streams, cancels
-queued background work, drains in-flight storage I/O (bounded by a kernel
-timespec on `io_uring`) and all Copy Engine streams within a bounded timeout,
-invalidates mapped-host telemetry before unmapping, and transitions unconfirmed
-drains to `FailedDrain` while retaining pinned host memory, storage handles, and
-CUDA handles until process exit.
+queued background work, drains in-flight storage I/O — bounded by a kernel
+timespec on `io_uring` and by a timeout wait on the positioned-I/O backend,
+which cancels queued reads and reports an unconfirmed drain when a read already
+in the kernel outlives the timeout — and all Copy Engine streams within a
+bounded timeout, invalidates mapped-host telemetry before unmapping, and
+transitions unconfirmed drains to `FailedDrain` while retaining pinned host
+memory, storage handles, and CUDA handles until process exit.
 
 Helios implements no model-specific routing, eviction, prefetch policy, or cache
 directory layout inside `AsyncTransfer`; captured graphs own all slot mapping

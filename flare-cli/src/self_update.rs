@@ -1093,11 +1093,6 @@ pub fn extract_zip_to_dir(
     }
     let cli_bytes = read_file_prefix(&cli_path, 4096)?;
     validate_pe_header(&cli_bytes, expected_arch)?;
-    let app_path = dest_dir.join("flare-app.exe");
-    if app_path.is_file() {
-        let app_bytes = read_file_prefix(&app_path, 4096)?;
-        validate_pe_header(&app_bytes, expected_arch)?;
-    }
     Ok(())
 }
 
@@ -1465,7 +1460,6 @@ where
 
     let mut backup_names: Vec<std::ffi::OsString> = vec![
         "flare.exe".into(),
-        "flare-app.exe".into(),
         "licenses".into(),
         "third_party".into(),
     ];
@@ -2208,17 +2202,14 @@ mod tests {
     fn zip_extraction_verifies_deflate_crc_and_pe_header() {
         let dir = tempfile::tempdir().unwrap();
         let cli = fake_pe("x86_64", b"cli-payload");
-        let app = fake_pe("x86_64", b"app-payload");
         let zip = build_zip(&[
             ("flare/flare.exe", &cli, true),
-            ("flare/flare-app.exe", &app, true),
             ("flare/LICENSE", b"Apache-2.0\n", false),
             ("flare/licenses/PyTorch.txt", b"BSD\n", true),
         ]);
         let dest = dir.path().join("out");
         extract_zip_to_dir(&zip, &dest, "x86_64").unwrap();
         assert_eq!(fs::read(dest.join("flare.exe")).unwrap(), cli);
-        assert_eq!(fs::read(dest.join("flare-app.exe")).unwrap(), app);
         assert_eq!(fs::read(dest.join("LICENSE")).unwrap(), b"Apache-2.0\n");
         assert_eq!(fs::read(dest.join("licenses/PyTorch.txt")).unwrap(), b"BSD\n");
 
@@ -2564,19 +2555,13 @@ mod tests {
         fs::create_dir_all(install_root.join("licenses")).unwrap();
         fs::create_dir_all(staged.join("licenses")).unwrap();
         fs::write(install_root.join("flare.exe"), b"old-cli").unwrap();
-        fs::write(install_root.join("flare-app.exe"), b"old-app").unwrap();
         fs::write(install_root.join("licenses/stale.txt"), b"stale").unwrap();
         fs::write(staged.join("flare.exe"), b"new-cli").unwrap();
-        fs::write(staged.join("flare-app.exe"), b"new-app").unwrap();
         fs::write(staged.join("licenses/PyTorch.txt"), b"bsd").unwrap();
 
         apply_extracted_windows(&install_root, &staged, "0.7.11").unwrap();
 
         assert_eq!(fs::read(install_root.join("flare.exe")).unwrap(), b"new-cli");
-        assert_eq!(
-            fs::read(install_root.join("flare-app.exe")).unwrap(),
-            b"new-app"
-        );
         assert!(!install_root.join("licenses/stale.txt").exists());
         assert_eq!(
             fs::read(install_root.join("licenses/PyTorch.txt")).unwrap(),
@@ -2693,20 +2678,18 @@ mod tests {
             fs::create_dir_all(root.join("licenses")).unwrap();
             fs::create_dir_all(staged.join("licenses")).unwrap();
             fs::write(root.join("flare.exe"), b"old-cli").unwrap();
-            fs::write(root.join("flare-app.exe"), b"old-app").unwrap();
             fs::write(root.join("licenses/old.txt"), b"old-lic").unwrap();
             fs::write(root.join("keep.txt"), b"unrelated").unwrap();
             fs::write(staged.join("flare.exe"), b"new-cli").unwrap();
-            fs::write(staged.join("flare-app.exe"), b"new-app").unwrap();
             fs::write(staged.join("licenses/new.txt"), b"new-lic").unwrap();
             (root, staged)
         };
 
-        // Failure while backing up the second executable restores the first executable and notices.
+        // Failure while backing up the second staged entry restores the first executable and notices.
         let dir1 = tempfile::tempdir().unwrap();
         let (root1, staged1) = setup(dir1.path());
         let err1 = apply_extracted_windows_with_hook(&root1, &staged1, "0.7.11", |step| {
-            if step == "backup:1:flare-app.exe" {
+            if step == "backup:1:licenses" {
                 return Err("injected second backup failure".into());
             }
             Ok(())
@@ -2715,7 +2698,6 @@ mod tests {
         .to_string();
         assert!(err1.contains("second backup failure"), "got: {err1}");
         assert_eq!(fs::read(root1.join("flare.exe")).unwrap(), b"old-cli");
-        assert_eq!(fs::read(root1.join("flare-app.exe")).unwrap(), b"old-app");
         assert_eq!(fs::read(root1.join("licenses/old.txt")).unwrap(), b"old-lic");
         assert_eq!(fs::read(root1.join("keep.txt")).unwrap(), b"unrelated");
 
@@ -2736,7 +2718,6 @@ mod tests {
         .to_string();
         assert!(err2.contains("second place failure"), "got: {err2}");
         assert_eq!(fs::read(root2.join("flare.exe")).unwrap(), b"old-cli");
-        assert_eq!(fs::read(root2.join("flare-app.exe")).unwrap(), b"old-app");
         assert_eq!(fs::read(root2.join("licenses/old.txt")).unwrap(), b"old-lic");
         assert!(!root2.join("licenses/new.txt").exists());
         assert_eq!(fs::read(root2.join("keep.txt")).unwrap(), b"unrelated");
@@ -3394,16 +3375,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("Flare");
         let staged = dir.path().join("staged");
-        fs::create_dir_all(&root).unwrap();
-        fs::create_dir_all(&staged).unwrap();
+        fs::create_dir_all(root.join("licenses")).unwrap();
+        fs::create_dir_all(staged.join("licenses")).unwrap();
         fs::write(root.join("flare.exe"), b"old-cli").unwrap();
-        fs::write(root.join("flare-app.exe"), b"old-app").unwrap();
         fs::write(staged.join("flare.exe"), b"new-cli").unwrap();
-        fs::write(staged.join("flare-app.exe"), b"new-app").unwrap();
 
         let root_in_hook = root.clone();
         let err = apply_extracted_windows_with_hook(&root, &staged, "0.7.11", move |step| {
-            if step == "backup:1:flare-app.exe" {
+            if step == "backup:1:licenses" {
                 // Remove the already-created backup to exercise missing-backup rollback reporting.
                 for entry in fs::read_dir(&root_in_hook).unwrap().flatten() {
                     if entry.file_name().to_string_lossy().ends_with(".old.exe") {

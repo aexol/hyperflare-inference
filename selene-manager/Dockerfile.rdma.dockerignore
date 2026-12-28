@@ -12,8 +12,6 @@
 !helios/**
 !flare/
 !flare/**
-!flare-code/
-!flare-code/**
 !flare-cli/
 !flare-cli/**
 **/target

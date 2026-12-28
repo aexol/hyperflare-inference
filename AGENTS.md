@@ -7,7 +7,6 @@ Flare is a local inference server for NVIDIA SM103/SM120/SM121 GPUs (named Hyper
 - `helios/`: native Rust serving runtime replaying prepared CUDA graphs with no Python or preparation dependency.
 - `flare/` & `flare-cli/`: application library and `flare` CLI (including Orbit controller/agent in `flare-cli/src/orbit/`).
 - `selene/`, `selene-manager/`, `eos/`: host/disk prefix-cache checkpoint storage, shared pool manager library (`flare selene` / `flare cache-server`), and OS primitives.
-- `flare-winui/`: Windows desktop client on `flare/`.
 - `tests/`, `scripts/` (`scripts/scheduling_sim/`), `verification/helios-lifecycle/`: core Python tests, scheduling simulator, and TLA+ lifecycle models.
 - Each Rust crate owns its own `Cargo.lock`; there is no Cargo workspace.
 
@@ -69,7 +68,7 @@ Read the guidance for every affected task before implementing or running work:
 | Change prefix-cache offload, host tiers, Selene, or manager | [Prefix-cache offload](docs/prefix-cache-offload.md), [Selene manager](selene-manager/README.md), [protocol](selene-manager/PROTOCOL.md) |
 | Change Orbit, host agents, or multi-host prep/serving/RoCE | [Orbit](docs/orbit.md) and [multi-host serving](docs/multi-host.md) |
 | Change Helios lifecycle, cancellation, or rank coordination | [Verification](docs/verification.md), [lifecycle verification](verification/helios-lifecycle/README.md), [helios-lifecycle skill](.agents/skills/helios-lifecycle/SKILL.md) |
-| Build or change Windows serving or desktop client | [Windows serving](docs/windows.md) and [WinUI client](flare-winui/README.md) |
+| Build or change Windows serving | [Windows serving](docs/windows.md) |
 | Build containers, Debian packages, or release archives | [Packaging and releases](docs/packaging-and-release.md) and [third-party notices](THIRD_PARTY_NOTICES.md) |
 
 Sampling or frontend changes must also satisfy [sampling and frontend metadata](docs/model-development.md#sampling-and-frontend-metadata) and [prompt renderers and checkpoint boundaries](docs/model-development.md#prompt-renderers-and-checkpoint-boundaries).
@@ -98,7 +97,6 @@ cargo test --locked --release --manifest-path selene/Cargo.toml --features test-
 cargo test --locked --release --manifest-path selene-manager/Cargo.toml --features test-support --target-dir flare-cli/target
 cargo test --locked --release --manifest-path helios/Cargo.toml --features runtime-core,server --target-dir flare-cli/target
 cargo test --locked --release --manifest-path flare/Cargo.toml --target-dir flare-cli/target
-cargo test --locked --release --manifest-path flare-winui/bridge/Cargo.toml --target-dir flare-cli/target
 cargo test --locked --release --manifest-path flare-cli/Cargo.toml
 ```
 

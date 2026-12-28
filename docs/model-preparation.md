@@ -81,7 +81,7 @@ The three DeepSeek Rust crates share a pinned revision of
 V4.1 reasoning effort) in `helios/Cargo.toml`. When updating them, integrate
 upstream changes on that branch, update all three pins together, refresh all
 five lockfiles (`helios/Cargo.lock`, `flare/Cargo.lock`, `flare-cli/Cargo.lock`,
-`heliopause/Cargo.lock`, `flare-winui/bridge/Cargo.lock`), rebuild Flare and
+`heliopause/Cargo.lock`, `selene/Cargo.lock`), rebuild Flare and
 Heliopause, run Helios frontend/protocol tests, and compare rendered prompts
 and token IDs against upstream.
 

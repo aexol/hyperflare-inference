@@ -11,12 +11,10 @@ stamp profiles into a distribution build
 Publisher profiles verify signatures without establishing identity. Flare
 verifies identity via `publisher.json` at the root of the core's official source
 repository, and execution requires first-use namespace acceptance. Private keys
-never belong in source control, cores, or profiles. CLI and Windows desktop
-clients can review and import a public profile at a core's acquisition commit
-after verifying signed metadata, requiring the exact namespace and persisting
-the profile without accepting execution
-([CLI acquisition](cli-design.md#downloading-published-cores),
-[desktop acquisition](../flare-winui/README.md#use)).
+never belong in source control, cores, or profiles. The CLI can review and
+import a public profile at a core's acquisition commit after verifying signed
+metadata, requiring the exact namespace and persisting the profile without
+accepting execution ([CLI acquisition](cli-design.md#downloading-published-cores)).
 
 ## Publish the verification key
 

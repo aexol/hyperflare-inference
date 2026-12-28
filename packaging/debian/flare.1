@@ -62,14 +62,6 @@ Update a standalone Flare installation created by \fBinstall.sh\fR or
 Releases verified with \fBSHA256SUMS\fR. Package-managed installations such as
 the Debian package are rejected; upgrade those through \fBapt\fR.
 .TP
-.B code
-Launch the built-in Linux coding agent interactive TUI (or run a single
-non-interactive turn via
-.BR "flare code exec" )
-against a local or mDNS-discovered Flare server supporting
-\fIflare.continuations.v1\fR. Requires Linux with unprivileged user namespaces
-and overlayfs.
-.TP
 .B selene
 Run the Linux Selene prefix-cache pool server for cross-instance KV cache
 sharing over local shared memory and optional TCP/TLS/RDMA channels. Alias:

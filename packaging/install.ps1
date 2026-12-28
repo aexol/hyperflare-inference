@@ -2,15 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Standalone installer for NVIDIA Hyperflare (Flare) on Windows 11 (amd64, arm64).
-# Installs verified release binaries (flare.exe and flare-app.exe) with license
-# notices and install.json metadata for standalone background updates.
+# Installs the verified flare.exe release binary with license notices and
+# install.json metadata for standalone background updates.
 
 [CmdletBinding()]
 param(
     [string]$Version = '',
     [string]$InstallDir = '',
     [switch]$NoAutoUpdate,
-    [switch]$NoShortcut,
     [switch]$NoPath,
     [switch]$Uninstall,
     [string]$ReleaseBaseUrl = 'https://github.com/NVIDIA/hyperflare-inference/releases'
@@ -26,12 +25,6 @@ if ([string]::IsNullOrWhiteSpace($InstallDir)) {
     $InstallDir = Join-Path $env:LOCALAPPDATA 'Programs\Flare'
 }
 $InstallDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir)
-$ShortcutPath = if (-not [string]::IsNullOrWhiteSpace($env:APPDATA)) {
-    Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Flare.lnk'
-} else {
-    ''
-}
-
 function Broadcast-EnvironmentChange {
     try {
         if (-not ('FlareInstaller.NativeMethods' -as [type])) {
@@ -200,26 +193,6 @@ if ($Uninstall) {
             $existingMeta = Read-InstallMetadata -Directory $InstallDir
             if ($null -eq $existingMeta) {
                 throw "Refusing to remove ${InstallDir}: missing installer install.json (method=installer)."
-            }
-        }
-        if (-not [string]::IsNullOrEmpty($ShortcutPath) -and (Test-Path -LiteralPath $ShortcutPath)) {
-            $removeShortcut = $false
-            try {
-                $shell = New-Object -ComObject WScript.Shell
-                $shortcut = $shell.CreateShortcut($ShortcutPath)
-                $targetPath = [string]$shortcut.TargetPath
-                $dirPrefix = $InstallDir.TrimEnd('\') + '\'
-                if (-not [string]::IsNullOrWhiteSpace($targetPath) -and
-                    [System.IO.Path]::GetFullPath($targetPath).StartsWith($dirPrefix, [StringComparison]::OrdinalIgnoreCase)) {
-                    $removeShortcut = $true
-                }
-            } catch {
-            }
-            if ($removeShortcut) {
-                Remove-Item -LiteralPath $ShortcutPath -Force
-                Write-Host "Removed $ShortcutPath"
-            } else {
-                Write-Host "Skipped $ShortcutPath (target is outside $InstallDir)"
             }
         }
         if ($null -ne $existingMeta -and $existingMeta.added_to_path -eq $true) {
@@ -443,7 +416,7 @@ try {
         $nonce = [Guid]::NewGuid().ToString('N').Substring(0, 8)
         $stagedItems = @(Get-ChildItem -LiteralPath $stagedDir -Force)
         $backupTargets = New-Object System.Collections.Generic.List[string]
-        foreach ($name in @('flare.exe', 'flare-app.exe', 'licenses', 'third_party')) {
+        foreach ($name in @('flare.exe', 'licenses', 'third_party')) {
             if (-not $backupTargets.Contains($name)) {
                 $backupTargets.Add($name)
             }
@@ -552,20 +525,6 @@ try {
         }
     } finally {
         $updateLock.Dispose()
-    }
-
-    $desktopExe = Join-Path $InstallDir 'flare-app.exe'
-    if (-not $NoShortcut -and -not [string]::IsNullOrEmpty($ShortcutPath) -and (Test-Path -LiteralPath $desktopExe -PathType Leaf)) {
-        try {
-            $shell = New-Object -ComObject WScript.Shell
-            $shortcut = $shell.CreateShortcut($ShortcutPath)
-            $shortcut.TargetPath = $desktopExe
-            $shortcut.WorkingDirectory = $InstallDir
-            $shortcut.Description = 'NVIDIA Hyperflare'
-            $shortcut.Save()
-        } catch {
-            Write-Warning "Could not create Start Menu shortcut: $($_.Exception.Message)"
-        }
     }
 
     Write-Host "Installed Flare $resolvedVersion to $InstallDir"

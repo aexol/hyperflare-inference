@@ -83,29 +83,6 @@ See `flare-cli/src/cli.rs` for the full `flare` subcommand and flag grammar:
   Installer-managed hosts also run opportunistic background updates (controlled
   by `[updates] auto`) and report a completed swap on next startup as an
   `[    OK    ] Updated Flare.  <from> -> <to>` row.
-- Coding agent (Linux only; non-Linux platforms reject it): `code` (interactive
-  TUI) and `code exec` (single non-interactive turn). Requires unprivileged
-  user namespaces and `overlayfs`. Accepts `--url`, `--api-key`,
-  `--allow-unsafe`, `--no-agents-md`, `--repo`, `--resume`,
-  `--reasoning-effort` (a level the connected server reports; the server default
-  applies when omitted), and on `exec` `--json`, `--output-schema`,
-  `--output-lark`. The composer wraps input at the terminal width and grows up to
-  six text rows, scrolling once the caret passes that height, so long input is
-  never clipped at the right edge. `--resume` and the session picker display the
-  stored transcript and take input immediately, resolving the session's server
-  continuation in the background; the footer shows `Resuming…` until it does and
-  a prompt submitted before then is sent as soon as it resolves. The TUI footer
-  names the effort each turn is served, shows the whole model id while the row
-  has room for it, and elides the id only when the row is full; the `/effort`
-  command lists the reported levels or selects another for the rest of the
-  session, which is not written to `config.toml`. Discovers
-  Flare servers via `_ai-gateway._tcp.local.` mDNS unless `--url` is passed
-  (never probing a fixed localhost port), inherits `[server]` authentication
-  defaults (`api_key`, `api_key_file`) from `~/.config/flare/config.toml` or
-  `--config` through the shared Flare configuration loader, stores interactive
-  TUI preferences in
-  `~/.config/flare-code/config.toml`, and persists per-repository session
-  transcripts in `~/.local/share/flare-code/sessions/`.
 - Use `trust revoke` to manage publisher trust. The `models` commands are
   `search` (alias `discover`), `list`, `inspect`, `download` (alias for
   `flare download`), `downloads`, `select`, `remove`, and `gc`.

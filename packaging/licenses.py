@@ -10,7 +10,6 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
-from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parents[1]
 TARGETS = (
@@ -20,8 +19,6 @@ TARGETS = (
     "aarch64-pc-windows-msvc",
 )
 CLI_MANIFESTS = ("flare-cli/Cargo.toml",)
-WINUI_TARGETS = ("x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc")
-WINUI_MANIFESTS = ("flare-winui/bridge/Cargo.toml", "flare-winui/launcher/Cargo.toml")
 
 
 def dependency_roles(metadata):
@@ -157,31 +154,6 @@ def toolchain_notices(destination):
     (destination / "version.txt").write_text(
         subprocess.check_output(["rustc", "--version", "--verbose"], text=True), encoding="utf-8",
     )
-
-
-def nuget_notices(destination, restored):
-    """Copy license texts from the restored NuGet packages pinned for the WinUI desktop."""
-    pinned = ElementTree.parse(ROOT / "flare-winui/packages.config").getroot().findall("package")
-    destination.mkdir(parents=True)
-    lines = ["# Windows desktop NuGet package licenses", "",
-             "License and notice files from the packages pinned in `flare-winui/packages.config`.",
-             "Every pinned package is listed, including packages used only to build the desktop.", "",
-             "| Package | License texts |", "| --- | --- |"]
-    for package in sorted(pinned, key=lambda p: p.get("id").lower()):
-        name = f'{package.get("id")}.{package.get("version")}'
-        root = restored / name
-        files = license_files(root) if root.is_dir() else []
-        if not files:
-            raise ValueError(f"missing license text for NuGet package {name} under {restored}")
-        copied = []
-        for source in files:
-            output = destination / name / source.relative_to(root)
-            output.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source, output)
-            copied.append(output.relative_to(destination).as_posix())
-        links = ", ".join(f"[{Path(p).name}]({p})" for p in copied)
-        lines.append(f'| {package.get("id")} {package.get("version")} | {links} |')
-    (destination / "README.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def main():

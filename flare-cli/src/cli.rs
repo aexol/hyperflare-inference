@@ -93,13 +93,6 @@ pub enum Command {
     Parallax(ParallaxArgs),
     /// Update a standalone Flare installation created by install.sh or install.ps1.
     Update(UpdateArgs),
-    /// Run the interactive coding agent against a Flare server.
-    #[command(disable_help_flag = true, disable_version_flag = true)]
-    Code {
-        /// Arguments passed directly to the built-in `flare-code` CLI.
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true, value_name = "ARG")]
-        args: Vec<std::ffi::OsString>,
-    },
     /// Run the Selene prefix-cache pool server for cross-instance KV sharing (Linux).
     #[command(
         visible_alias = "cache-server",
@@ -4611,55 +4604,6 @@ mod cache_cli_tests {
                 .windows(2)
                 .any(|w| w == ["--embedding-table-storage", "auto"])
         );
-    }
-
-    #[test]
-    fn code_subcommand_forwards_flags_and_help_without_colliding_with_agent() {
-        let parsed = Cli::try_parse_from([
-            "flare",
-            "code",
-            "exec",
-            "--json",
-            "--output-schema",
-            "schema.json",
-            "--help",
-            "fix the bug",
-        ])
-        .unwrap();
-        let Command::Code { args } = parsed.command else {
-            panic!("expected Code command");
-        };
-        let strings: Vec<&str> = args.iter().map(|arg| arg.to_str().unwrap()).collect();
-        assert_eq!(
-            strings,
-            vec![
-                "exec",
-                "--json",
-                "--output-schema",
-                "schema.json",
-                "--help",
-                "fix the bug",
-            ]
-        );
-
-        let with_config = Cli::try_parse_from([
-            "flare",
-            "--config",
-            "/tmp/custom.toml",
-            "code",
-            "--url",
-            "http://127.0.0.1:8000",
-        ])
-        .unwrap();
-        assert_eq!(
-            with_config.config,
-            Some(PathBuf::from("/tmp/custom.toml"))
-        );
-        let Command::Code { args } = with_config.command else {
-            panic!("expected Code command");
-        };
-        let strings: Vec<&str> = args.iter().map(|arg| arg.to_str().unwrap()).collect();
-        assert_eq!(strings, vec!["--url", "http://127.0.0.1:8000"]);
     }
 
     #[test]

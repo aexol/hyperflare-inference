@@ -491,8 +491,8 @@ can manage a paused or sleeping server (`helios/src/server.rs`,
 Serving processes advertise one `_ai-gateway._tcp.local.` instance
 ([`draft-su-ai-gateway-discovery-00`](https://datatracker.ietf.org/doc/html/draft-su-ai-gateway-discovery-00/),
 not IANA-registered): single-process `flare run` and multi-host rank 0 by
-default, desktop client only when `[server] advertise = true`; peer ranks and
-`ignition debug-serve` never advertise. Clients read `/v1/models` for model IDs.
+default; peer ranks and `ignition debug-serve` never advertise. Clients read
+`/v1/models` for model IDs.
 
 | Bind address | Advertised addresses |
 | --- | --- |
@@ -1298,8 +1298,7 @@ authentication middleware (`Authorization: Bearer KEY` and/or `x-api-key: KEY`,
 returning gRPC `UNAUTHENTICATED` on invalid or missing credentials) and
 advertising `"continuations-grpc"` in mDNS discovery.
 See [transactional-continuations.md](transactional-continuations.md) for the
-service contract, zero-decode `Append` anchoring, and `flare-code` client
-behavior.
+service contract and zero-decode `Append` anchoring.
 
 ## Disaggregated prefill handoff (HTTP/2 gRPC)
 

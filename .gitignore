@@ -5,9 +5,6 @@ __pycache__/
 /uv.lock
 /.local-dev/
 /flare-cli/target/
-/flare-code/target/
-/flare-winui/bridge/target/
-/flare-winui/launcher/target/
 *.egg-info/
 /build/
 /dist/

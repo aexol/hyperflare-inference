@@ -5,11 +5,16 @@
  */
 
 //! Direct-I/O storage backend for `AsyncTransfer`: Linux `io_uring` with registered files,
-//! and a cross-platform `pread` fallback for non-Linux hosts and unit tests.
+//! and a positioned-I/O backend for non-Linux hosts, for Linux hosts that refuse
+//! `io_uring`, and for unit tests. Positioned reads execute on a dedicated thread so
+//! `submit_read` stays non-blocking and shutdown drain stays bounded when a read blocks
+//! in the kernel.
 
 use std::{
+    collections::VecDeque,
     fs::File,
     io,
+    sync::{Arc, Condvar, Mutex},
     time::{Duration, Instant},
 };
 
@@ -114,6 +119,14 @@ pub mod linux_uring {
     pub(super) const MAX_FIXED_BUF_TOTAL_BYTES: usize = 1 << 30;
     const IORING_ENTER_GETEVENTS: u32 = 1;
 
+    /// Create the `io_uring` instance a backend drives, at this module's submission queue depth.
+    ///
+    /// Ring creation is separate from backend construction so a caller can keep its file handles
+    /// when the host refuses `io_uring_setup`; see [`super::backend_from_ring_probe`].
+    pub(super) fn open_ring() -> io::Result<IoUring> {
+        IoUring::new(RING_ENTRIES)
+    }
+
     pub(super) fn select_fixed_buffer_regions(
         regions: &[(*mut u8, usize)],
         max_total_bytes: usize,
@@ -166,14 +179,31 @@ pub mod linux_uring {
             files: Vec<File>,
             fixed_buf_total_cap: Option<usize>,
         ) -> io::Result<Self> {
-            let ring = IoUring::new(RING_ENTRIES)?;
+            Ok(Self::with_ring_and_cap(
+                open_ring()?,
+                files,
+                fixed_buf_total_cap,
+            ))
+        }
+
+        /// Build a backend on an already-created ring, registering `files` for fixed-file
+        /// submission under the default 1 GiB cumulative fixed-buffer registration cap.
+        pub(super) fn with_ring(ring: IoUring, files: Vec<File>) -> Self {
+            Self::with_ring_and_cap(ring, files, Some(MAX_FIXED_BUF_TOTAL_BYTES))
+        }
+
+        fn with_ring_and_cap(
+            ring: IoUring,
+            files: Vec<File>,
+            fixed_buf_total_cap: Option<usize>,
+        ) -> Self {
             let raw_fds: Vec<i32> = files.iter().map(AsRawFd::as_raw_fd).collect();
             let registered_files = if raw_fds.is_empty() {
                 false
             } else {
                 ring.submitter().register_files(&raw_fds).is_ok()
             };
-            Ok(Self {
+            Self {
                 ring,
                 _files: files,
                 registered_files,
@@ -183,7 +213,7 @@ pub mod linux_uring {
                 expected: HashMap::new(),
                 queued_sqes: 0,
                 empty_polls: 0,
-            })
+            }
         }
 
         fn build_worker_ring() -> Option<IoUring> {
@@ -554,17 +584,206 @@ pub mod linux_uring {
     }
 }
 
-/// Synchronous `pread`-backed fallback for non-Linux targets and non-`O_DIRECT` unit tests.
+/// Positioned-read stand-in used by unit tests to block positioned reads and exercise
+/// bounded drain and cancellation. Production backends leave this `None`.
+type PreadReadHook = Arc<dyn Fn(&File, *mut u8, usize, u64) -> io::Result<usize> + Send + Sync>;
+
+/// One aligned positioned read queued for the backend's positioned-I/O thread.
+struct PreadRequest {
+    op_id: OpId,
+    file_index: u32,
+    file_offset: u64,
+    dst: *mut u8,
+    nbytes: u64,
+}
+
+// SAFETY: A request is consumed only by the backend's positioned-I/O thread before its
+// completion is published. The `IoBackend::submit_read` contract keeps `dst` live and
+// unaliased until the matching completion is harvested or `IoBackend::cancel_and_drain`
+// returns `true`.
+unsafe impl Send for PreadRequest {}
+
+/// Positioned reads execute on a dedicated thread so `submit_read` never blocks the channel
+/// worker: a positioned read already issued to the kernel cannot be cancelled, so drain
+/// cancels queued reads and waits for the running read within its timeout instead of
+/// performing the read inline.
+struct PreadState {
+    queued: VecDeque<PreadRequest>,
+    completed: Vec<IoCompletion>,
+    running: bool,
+    stopping: bool,
+    files: Arc<Vec<File>>,
+    read_hook: Option<PreadReadHook>,
+}
+
+struct PreadShared {
+    state: Mutex<PreadState>,
+    wakeup: Condvar,
+}
+
+fn lock_pread_state(state: &Mutex<PreadState>) -> std::sync::MutexGuard<'_, PreadState> {
+    state.lock().unwrap_or_else(|poison| poison.into_inner())
+}
+
+/// Reads `len` bytes at `file_offset` into `dst` through `read_one`, one positioned read per
+/// iteration, returning whether every byte was read.
+///
+/// # Safety
+/// `dst..dst + len` must remain live, writable, and unaliased for the duration of the reads.
+unsafe fn pread_read_all(
+    file: &File,
+    dst: *mut u8,
+    file_offset: u64,
+    len: usize,
+    read_one: &dyn Fn(*mut u8, usize, u64) -> io::Result<usize>,
+) -> bool {
+    let mut done = 0usize;
+    while done < len {
+        // SAFETY: Covered by the safety rule of this function.
+        match read_one(unsafe { dst.add(done) }, len - done, file_offset + done as u64) {
+            Ok(0) => return false,
+            Ok(n) => done += n,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+fn run_pread_request(
+    request: &PreadRequest,
+    files: &Arc<Vec<File>>,
+    read_hook: &Option<PreadReadHook>,
+) -> IoCompletion {
+    let op_id = request.op_id;
+    let Some(file) = files.get(request.file_index as usize) else {
+        return IoCompletion { op_id, ok: false };
+    };
+    let Ok(len) = usize::try_from(request.nbytes) else {
+        return IoCompletion { op_id, ok: false };
+    };
+    let ok = unsafe {
+        pread_read_all(file, request.dst, request.file_offset, len, &|address, bytes, offset| {
+            match read_hook {
+                Some(hook) => hook(file, address, bytes, offset),
+                None => crate::os::read_at_raw(file, address, bytes, offset),
+            }
+        })
+    };
+    IoCompletion { op_id, ok }
+}
+
+/// Runs queued positioned reads one at a time until the backend stops. The thread holds the
+/// shared state and file handles through its `Arc`, so handles stay open for any read it is
+/// inside when the backend is dropped.
+fn spawn_pread_thread(shared: Arc<PreadShared>) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("flare-posio-io".into())
+        .spawn(move || {
+            let (files, read_hook) = {
+                let state = lock_pread_state(&shared.state);
+                (Arc::clone(&state.files), state.read_hook.clone())
+            };
+            loop {
+                let request = {
+                    let mut state = lock_pread_state(&shared.state);
+                    while state.queued.is_empty() && !state.stopping {
+                        state = shared
+                            .wakeup
+                            .wait(state)
+                            .unwrap_or_else(|poison| poison.into_inner());
+                    }
+                    if state.stopping {
+                        break;
+                    }
+                    state.running = true;
+                    state.queued.pop_front().expect("request queued under the lock")
+                };
+                let completion = run_pread_request(&request, &files, &read_hook);
+                let mut state = lock_pread_state(&shared.state);
+                state.running = false;
+                state.completed.push(completion);
+                shared.wakeup.notify_all();
+            }
+        })
+        .map(|_| ())
+}
+
+/// Positioned-I/O backend for non-Linux targets, non-`O_DIRECT` unit tests, and Linux hosts
+/// that refuse `io_uring_setup`. Reads execute on one dedicated positioned-I/O thread, so
+/// `submit_read` queues a read without blocking the channel worker and `cancel_and_drain`
+/// stays bounded: it cancels queued reads, waits for the in-progress read within `timeout`,
+/// and reports failure when that read outlives the timeout.
 pub struct PreadBackend {
     files: Vec<File>,
-    completed: Vec<IoCompletion>,
+    shared: Option<Arc<PreadShared>>,
 }
 
 impl PreadBackend {
     pub fn new(files: Vec<File>) -> Self {
         Self {
             files,
-            completed: Vec::new(),
+            shared: None,
+        }
+    }
+
+    /// Construct a backend whose positioned reads pass through `read_hook`. Test-only: the
+    /// hook lets a test block positioned reads to exercise bounded drain and cancellation.
+    #[cfg(test)]
+    fn new_with_read_hook(files: Vec<File>, read_hook: PreadReadHook) -> Self {
+        Self {
+            files: Vec::new(),
+            shared: Some(Arc::new(PreadShared {
+                state: Mutex::new(PreadState {
+                    queued: VecDeque::new(),
+                    completed: Vec::new(),
+                    running: false,
+                    stopping: false,
+                    files: Arc::new(files),
+                    read_hook: Some(read_hook),
+                }),
+                wakeup: Condvar::new(),
+            })),
+        }
+    }
+
+    /// Returns the shared backend state, creating it and spawning the positioned-I/O thread on
+    /// the first submit. When the thread cannot be spawned, the backend fails closed: the stop
+    /// flag makes every later submit an error so the worker completes those reads as failed.
+    fn shared_state(&mut self) -> io::Result<&Arc<PreadShared>> {
+        if self.shared.is_none() {
+            let shared = Arc::new(PreadShared {
+                state: Mutex::new(PreadState {
+                    queued: VecDeque::new(),
+                    completed: Vec::new(),
+                    running: false,
+                    stopping: false,
+                    files: Arc::new(std::mem::take(&mut self.files)),
+                    read_hook: None,
+                }),
+                wakeup: Condvar::new(),
+            });
+            if spawn_pread_thread(Arc::clone(&shared)).is_err() {
+                let mut state = lock_pread_state(&shared.state);
+                state.stopping = true;
+            }
+            self.shared = Some(shared);
+        }
+        Ok(self.shared.as_ref().expect("shared state installed above"))
+    }
+}
+
+impl Drop for PreadBackend {
+    fn drop(&mut self) {
+        // The positioned-I/O thread is never joined: a positioned read cannot be interrupted,
+        // and a blocked read must not stall backend teardown. The thread keeps the shared
+        // state and file handles alive through its `Arc`, finishes its in-progress request,
+        // publishes the completion, and exits after observing the stop flag.
+        if let Some(shared) = self.shared.as_ref() {
+            let mut state = lock_pread_state(&shared.state);
+            state.stopping = true;
+            state.queued.clear();
+            drop(state);
+            shared.wakeup.notify_all();
         }
     }
 }
@@ -578,30 +797,25 @@ impl IoBackend for PreadBackend {
         dst: *mut u8,
         nbytes: u64,
     ) -> io::Result<()> {
-        let file = self
-            .files
-            .get(file_index as usize)
-            .ok_or(io::ErrorKind::InvalidInput)?;
-        let len = usize::try_from(nbytes).map_err(|_| io::ErrorKind::InvalidInput)?;
-        let mut done = 0usize;
-        let mut ok = true;
-        while done < len {
-            // SAFETY: Caller guarantees `dst..dst+len` is writable for the read duration.
-            match unsafe {
-                crate::os::read_at_raw(file, dst.add(done), len - done, file_offset + done as u64)
-            } {
-                Ok(0) => {
-                    ok = false;
-                    break;
-                }
-                Ok(n) => done += n,
-                Err(_) => {
-                    ok = false;
-                    break;
-                }
-            }
+        let shared = self.shared_state()?;
+        let mut state = lock_pread_state(&shared.state);
+        if (file_index as usize) >= state.files.len() {
+            return Err(io::ErrorKind::InvalidInput.into());
         }
-        self.completed.push(IoCompletion { op_id, ok });
+        if usize::try_from(nbytes).is_err() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        if state.stopping {
+            return Err(io::Error::other("positioned-I/O backend is stopping"));
+        }
+        state.queued.push_back(PreadRequest {
+            op_id,
+            file_index,
+            file_offset,
+            dst,
+            nbytes,
+        });
+        shared.wakeup.notify_one();
         Ok(())
     }
 
@@ -610,25 +824,69 @@ impl IoBackend for PreadBackend {
     }
 
     fn poll_completions(&mut self, out: &mut Vec<IoCompletion>) -> io::Result<()> {
-        out.append(&mut self.completed);
+        if let Some(shared) = self.shared.as_ref() {
+            let mut state = lock_pread_state(&shared.state);
+            out.append(&mut state.completed);
+        }
         Ok(())
     }
 
     fn in_flight(&self) -> usize {
-        self.completed.len()
+        match self.shared.as_ref() {
+            Some(shared) => {
+                let state = lock_pread_state(&shared.state);
+                state.queued.len() + usize::from(state.running)
+            }
+            None => 0,
+        }
     }
 
-    fn cancel_and_drain(&mut self, _timeout: Duration, out: &mut Vec<IoCompletion>) -> bool {
-        out.append(&mut self.completed);
-        true
+    fn cancel_and_drain(&mut self, timeout: Duration, out: &mut Vec<IoCompletion>) -> bool {
+        let Some(shared) = self.shared.as_ref() else {
+            return true;
+        };
+        let mut state = lock_pread_state(&shared.state);
+        // A positioned read already issued to the kernel cannot be cancelled, so drain
+        // cancels queued reads and waits for the running read within `timeout`.
+        while let Some(request) = state.queued.pop_front() {
+            state.completed.push(IoCompletion {
+                op_id: request.op_id,
+                ok: false,
+            });
+        }
+        out.append(&mut state.completed);
+        let deadline = Instant::now() + timeout;
+        loop {
+            if !state.running && state.queued.is_empty() {
+                return true;
+            }
+            let remaining = match deadline.checked_duration_since(Instant::now()) {
+                Some(remaining) if !remaining.is_zero() => remaining,
+                _ => {
+                    out.append(&mut state.completed);
+                    return false;
+                }
+            };
+            state = shared
+                .wakeup
+                .wait_timeout(state, remaining)
+                .unwrap_or_else(|poison| poison.into_inner())
+                .0;
+            out.append(&mut state.completed);
+        }
     }
 }
 
 /// Construct the platform [`IoBackend`] from already-opened direct-I/O file handles.
+///
+/// Linux drives `io_uring`. Container seccomp profiles and other host policies refuse
+/// `io_uring_setup`, so the ring is created before the backend takes ownership of the files: a
+/// refusal selects the positioned-I/O backend on those same files instead of failing the
+/// transfer channel.
 pub fn from_direct_files(files: Vec<File>) -> io::Result<Box<dyn IoBackend>> {
     #[cfg(target_os = "linux")]
     {
-        Ok(Box::new(linux_uring::IoUringBackend::new(files)?))
+        backend_from_ring_probe(files, linux_uring::open_ring)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -636,15 +894,54 @@ pub fn from_direct_files(files: Vec<File>) -> io::Result<Box<dyn IoBackend>> {
     }
 }
 
+/// Whether a ring-creation error reports that the host refuses `io_uring` rather than a
+/// misconfigured ring.
+///
+/// Seccomp filters deny `io_uring_setup` with `EPERM` or `EACCES`, kernels built without
+/// `io_uring` report `ENOSYS`, and some policies report `EOPNOTSUPP`. `heliopause/src/export/io.rs`
+/// recognizes the same errno set for the export-side fallback.
+#[cfg(target_os = "linux")]
+fn io_uring_denied(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error(),
+        Some(code)
+            if code == libc::EPERM
+                || code == libc::EACCES
+                || code == libc::ENOSYS
+                || code == libc::EOPNOTSUPP
+    )
+}
+
+/// Select the Linux backend from one ring-creation attempt over untouched file handles.
+///
+/// A ring that cannot be created for a refusal reason leaves `files` unregistered and unconsumed,
+/// so the positioned-I/O backend reads them directly. Any other creation failure is a real
+/// backend failure and propagates.
+#[cfg(target_os = "linux")]
+fn backend_from_ring_probe(
+    files: Vec<File>,
+    open_ring: impl FnOnce() -> io::Result<io_uring::IoUring>,
+) -> io::Result<Box<dyn IoBackend>> {
+    match open_ring() {
+        Ok(ring) => Ok(Box::new(linux_uring::IoUringBackend::with_ring(
+            ring, files,
+        ))),
+        Err(error) if io_uring_denied(&error) => Ok(Box::new(PreadBackend::new(files))),
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::{
-        IoBackend, IoCompletion,
+        IoBackend, IoCompletion, PreadBackend, backend_from_ring_probe, io_uring_denied,
         linux_uring::{self, IoUringBackend},
     };
     use std::{
         fs::File,
+        io,
         os::fd::FromRawFd,
+        sync::{Arc, Condvar, Mutex},
         time::{Duration, Instant},
     };
 
@@ -1076,5 +1373,257 @@ mod tests {
             }
         });
         handle.join().expect("worker thread join");
+    }
+
+    #[test]
+    fn io_uring_denied_matches_only_refusal_codes() {
+        for code in [libc::EPERM, libc::EACCES, libc::ENOSYS, libc::EOPNOTSUPP] {
+            assert!(
+                io_uring_denied(&io::Error::from_raw_os_error(code)),
+                "errno {code} must select the positioned-I/O backend"
+            );
+        }
+        for code in [libc::ENOMEM, libc::EMFILE] {
+            assert!(
+                !io_uring_denied(&io::Error::from_raw_os_error(code)),
+                "errno {code} must propagate as a backend failure"
+            );
+        }
+        assert!(!io_uring_denied(&io::Error::other("no errno")));
+    }
+
+    #[test]
+    fn io_uring_non_denial_error_propagates() {
+        let error = backend_from_ring_probe(Vec::new(), || {
+            Err(io::Error::from_raw_os_error(libc::ENOMEM))
+        })
+        .err()
+        .expect("ENOMEM from ring creation must not fall back to positioned I/O");
+        assert_eq!(error.raw_os_error(), Some(libc::ENOMEM));
+    }
+
+    #[test]
+    fn io_uring_denial_falls_back_to_pread_and_reads() {
+        use std::io::Write;
+        let path = std::env::temp_dir().join(format!(
+            "flare-uring-denial-pread-test-{}.bin",
+            std::process::id()
+        ));
+        let payload: Vec<u8> = (0..8192u32)
+            .map(|i| (i.wrapping_mul(43).wrapping_add(5) & 0xff) as u8)
+            .collect();
+        {
+            let mut f = File::create(&path).expect("create test file");
+            f.write_all(&payload).expect("write test payload");
+            f.sync_all().expect("sync test file");
+        }
+        let f = File::open(&path).expect("open test file");
+        let mut backend =
+            backend_from_ring_probe(vec![f], || Err(io::Error::from_raw_os_error(libc::EPERM)))
+                .unwrap_or_else(|error| panic!("EPERM from ring creation must fall back: {error}"));
+        let mut buf = vec![0u8; payload.len()];
+        unsafe {
+            backend
+                .submit_read(90, 0, 0, buf.as_mut_ptr(), 4096)
+                .expect("submit first read on positioned-I/O backend");
+            backend
+                .submit_read(91, 0, 4096, buf.as_mut_ptr().add(4096), 4096)
+                .expect("submit second read on positioned-I/O backend");
+        }
+        backend.flush().expect("flush positioned-I/O reads");
+        let mut done: Vec<IoCompletion> = Vec::new();
+        // The positioned-I/O backend completes reads on its dedicated thread, so wait for
+        // both completions within a bounded window instead of assuming they are inline.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while done.len() < 2 && Instant::now() < deadline {
+            backend
+                .poll_completions(&mut done)
+                .expect("poll positioned-I/O completions");
+            if done.len() < 2 {
+                std::thread::yield_now();
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            done,
+            vec![
+                IoCompletion {
+                    op_id: 90,
+                    ok: true
+                },
+                IoCompletion {
+                    op_id: 91,
+                    ok: true
+                }
+            ]
+        );
+        assert_eq!(buf, payload);
+    }
+
+    /// Gate that blocks positioned reads until released, counting entries so a test can
+    /// observe the positioned-I/O thread inside the read.
+    struct PreadGate {
+        proceed: Mutex<bool>,
+        open: Condvar,
+        entered: std::sync::atomic::AtomicUsize,
+    }
+
+    impl PreadGate {
+        fn blocked_read(
+            &self,
+            file: &File,
+            dst: *mut u8,
+            bytes: usize,
+            offset: u64,
+        ) -> io::Result<usize> {
+            self.entered
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut proceed = self.proceed.lock().unwrap();
+            while !*proceed {
+                proceed = self.open.wait(proceed).unwrap();
+            }
+            drop(proceed);
+            unsafe { crate::os::read_at_raw(file, dst, bytes, offset) }
+        }
+
+        fn release(&self) {
+            let mut proceed = self.proceed.lock().unwrap();
+            *proceed = true;
+            drop(proceed);
+            self.open.notify_all();
+        }
+    }
+
+    fn write_pread_payload(path: &std::path::Path) -> Vec<u8> {
+        use std::io::Write;
+        let payload: Vec<u8> = (0..8192u32)
+            .map(|i| (i.wrapping_mul(37).wrapping_add(11) & 0xff) as u8)
+            .collect();
+        let mut file = File::create(path).expect("create positioned-I/O test file");
+        file.write_all(&payload).expect("write test payload");
+        file.sync_all().expect("sync test file");
+        payload
+    }
+
+    #[test]
+    fn pread_submit_queues_reads_and_completes_them() {
+        let path = std::env::temp_dir().join(format!(
+            "flare-pread-nonblocking-{}.bin",
+            std::process::id()
+        ));
+        let payload = write_pread_payload(&path);
+        let file = File::open(&path).expect("open test file");
+        let mut backend = PreadBackend::new(vec![file]);
+        // An idle backend drains immediately.
+        let mut out: Vec<IoCompletion> = Vec::new();
+        assert!(backend.cancel_and_drain(Duration::ZERO, &mut out));
+        let mut buf = vec![0u8; payload.len()];
+        unsafe {
+            backend
+                .submit_read(1, 0, 0, buf.as_mut_ptr(), 4096)
+                .expect("submit first positioned read");
+            backend
+                .submit_read(2, 0, 4096, buf.as_mut_ptr().add(4096), 4096)
+                .expect("submit second positioned read");
+        }
+        // The single positioned-I/O thread executes reads in FIFO order; wait for both
+        // completions within a bounded window.
+        let mut done: Vec<IoCompletion> = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while done.len() < 2 && Instant::now() < deadline {
+            backend
+                .poll_completions(&mut done)
+                .expect("poll positioned reads");
+            if done.len() < 2 {
+                std::thread::yield_now();
+            }
+        }
+        assert_eq!(
+            done,
+            vec![
+                IoCompletion { op_id: 1, ok: true },
+                IoCompletion { op_id: 2, ok: true },
+            ]
+        );
+        assert_eq!(buf, payload);
+        assert!(backend.cancel_and_drain(Duration::ZERO, &mut done));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn pread_cancel_and_drain_bounds_drain_on_blocked_read() {
+        let path = std::env::temp_dir().join(format!(
+            "flare-pread-blocked-drain-{}.bin",
+            std::process::id()
+        ));
+        let payload = write_pread_payload(&path);
+        let file = File::open(&path).expect("open test file");
+        let gate = Arc::new(PreadGate {
+            proceed: Mutex::new(false),
+            open: Condvar::new(),
+            entered: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let gate_for_hook = Arc::clone(&gate);
+        let mut backend = PreadBackend::new_with_read_hook(
+            vec![file],
+            Arc::new(move |file, dst, bytes, offset| {
+                gate_for_hook.blocked_read(file, dst, bytes, offset)
+            }),
+        );
+        let mut buf = vec![0u8; payload.len()];
+        unsafe {
+            backend
+                .submit_read(1, 0, 0, buf.as_mut_ptr(), 4096)
+                .expect("submit blocked positioned read");
+        }
+        // Wait until the positioned-I/O thread enters the blocked read.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while gate.entered.load(std::sync::atomic::Ordering::SeqCst) == 0
+            && Instant::now() < deadline
+        {
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            gate.entered.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "positioned-I/O thread must enter the blocked read"
+        );
+        // The second read stays queued behind the blocked read.
+        unsafe {
+            backend
+                .submit_read(2, 0, 4096, buf.as_mut_ptr().add(4096), 4096)
+                .expect("submit queued positioned read");
+        }
+        // Drain must stay bounded while a read blocks in the kernel: it cancels the queued
+        // read, reports failure for the running read that outlives the timeout, and returns
+        // within the timeout window.
+        let mut out: Vec<IoCompletion> = Vec::new();
+        let start = Instant::now();
+        assert!(!backend.cancel_and_drain(Duration::from_millis(200), &mut out));
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "blocked drain elapsed {:?} outside bounded timeout window",
+            start.elapsed()
+        );
+        assert_eq!(out, vec![IoCompletion { op_id: 2, ok: false }]);
+        // Releasing the gate lets the in-progress read finish; its completion is harvested
+        // and a subsequent drain succeeds.
+        gate.release();
+        let mut done = out;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done.iter().any(|completion| completion.op_id == 1) && Instant::now() < deadline {
+            backend
+                .poll_completions(&mut done)
+                .expect("poll positioned reads after release");
+            std::thread::yield_now();
+        }
+        assert!(done.contains(&IoCompletion { op_id: 1, ok: true }));
+        assert!(backend.cancel_and_drain(Duration::ZERO, &mut done));
+        assert_eq!(&buf[..4096], &payload[..4096]);
+        assert!(
+            buf[4096..].iter().all(|byte| *byte == 0),
+            "the cancelled queued read must not touch its destination"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

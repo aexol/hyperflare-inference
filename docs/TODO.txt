@@ -77,8 +77,8 @@
     restore. See prefix-cache-offload.md.
 
 [ ] Validate the mDNS advertisement of a serving endpoint through `flare run`
-    and the desktop application on Windows, where flare/src/mdns.rs is
-    type-checked only. See api.md#mdns-advertisement.
+    on Windows, where flare/src/mdns.rs is type-checked only. See
+    api.md#mdns-advertisement.
 
 [ ] Orbit Phase 2 hardware qualification: extend `FABRIC_CHECK` with direct
     RDMA one-shot queue-pair rail exercise on RoCE hardware
@@ -199,29 +199,6 @@
     `--[no-]mtp-adaptive-verification`, `--roce-ring`, `--roce-chain`,
     `--roce-proxy`, `--roce-hairpin`, `--roce-switch-only`).
 
-[ ] Forward `[server] scheduler_policy`, `[models.<name>] served_model_name`,
-    and `[models.<name>] embedding_table_storage` from `config.toml` through
-    the desktop `flare` controller (`flare/src/settings.rs`,
-    `flare/src/controller.rs`); `flare run` already applies all three keys and
-    desktop `Configuration` already parses and validates them.
-
-[ ] Decide whether flare-code bounds a trunk or forked worker loop that makes
-    progress without repeating itself: neither the trunk turn loop nor worker
-    fork loops have a round or time cap, so a turn ends only when the model
-    completes (or calls `finish`), the user cancels, LoopGuard exhausts
-    repetition recovery, context compaction runs, or a stream error closes it.
-    Close when an action-bounded progress guard (no round that changed the
-    workspace, produced a new pin, or advanced the conversation) is specified,
-    or the unbounded loops are accepted.
-
-[ ] Decide whether flare-code delivers `AGENTS.md` files located below the
-    repository root. Message 0 carries the repository root's file plus up to
-    eight ancestor directories (`flare-code/src/agents_md.rs`), so a
-    subdirectory file is unseen unless the model reads it, because the trunk
-    does not know which subdirectories a turn will touch. Close when nested
-    guidance reaches the workers that touch those subdirectories, or nested
-    loading is rejected in docs/transactional-continuations.md.
-
 [ ] Qualify multi-host `--rank` + `--prefix-cache-pool` with
     `--lossless-kv-compression cpu|gpu` (both pool-only and combined with local
     `--prefix-cache-disk`) on live multi-host GPUs; in-process CPU tests cover
@@ -263,13 +240,8 @@
     to qualify the full test suite on an ARM64 Windows host; Windows x86_64
     Helios passes in .github/workflows/rust-cpu.yml.
 
-[ ] Qualify the Windows desktop client beyond Windows 11 ARM64: x64 linking and
-    inference, flare-app.exe on a machine without the development environment,
-    transfer interruption, switching under load, accessibility, and recovery
-    from sleep or GPU reset. See flare-winui/README.md.
-
 [ ] Distinguish untracked Hugging Face downloads from measured zero counts in
-    CLI and WinUI discovery. Revisit ranking before the shared catalog's
+    CLI discovery. Revisit ranking before the shared catalog's
     50-result limit so missing statistics do not bury cores. Verify display
     and ordering with untracked, zero and positive counts.
 
@@ -278,21 +250,11 @@
     Use the primary model.safetensors file and verify that a core download
     counts once without counting each companion or checkpoint shard.
 
-[ ] Qualify WinUI Serving GPU selection on a host with two CUDA GPUs. Load a
-    single-GPU core on GPU 1, save a different selection while serving, reload,
-    and verify that execution and dashboard memory move to the selected GPU.
-    Repeat with reordered CUDA_VISIBLE_DEVICES and different GPU architectures
-    to check device numbering, download selection, and compatibility filtering.
-
 [ ] Update the hardcoded 31-element dense_gemm parameter-size list in
     helios/tests/runtime_core_fixture.py so it matches the parameter sizes
     emitted by b12x kernels, and re-enable
     tests/preparation/test_core_snapshot.py and
     tests/preparation/test_runtime_core.py in .github/workflows/gpu-tests.yml.
-
-[ ] Review THIRD_PARTY_NOTICES.md's statement of the terms under which the
-    Windows desktop archive redistributes the Windows App SDK and Visual C++
-    runtime files. Close when the project owner has approved the wording.
 
 [ ] Publish Debian packages with releases and update the APT repository from
     them. release.yml builds no .deb, and no tracked tool builds or signs an

@@ -10,8 +10,6 @@ import tomllib
 
 CRATES = (
     (Path("flare-cli"), "flare-cli"),
-    (Path("flare-winui/bridge"), "flare-winui-bridge"),
-    (Path("flare-winui/launcher"), "flare-launcher"),
 )
 STABLE_VERSION = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)")
 PACKAGE_SECTION = re.compile(r"(?ms)^\[package\]\n(.*?)(?=^\[|\Z)")

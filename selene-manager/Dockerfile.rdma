@@ -18,7 +18,6 @@ COPY selene/ selene/
 COPY selene-manager/ selene-manager/
 COPY helios/ helios/
 COPY flare/ flare/
-COPY flare-code/ flare-code/
 COPY flare-cli/ flare-cli/
 RUN cargo build --release --locked --manifest-path flare-cli/Cargo.toml --bin flare --features rdma \
     && install -Dm755 flare-cli/target/release/flare /out/flare \

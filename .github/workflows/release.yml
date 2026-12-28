@@ -275,18 +275,14 @@ jobs:
         include:
           - os: windows-amd64-cpu16
             arch: amd64
-            platform: x64
             machine: AMD64
             target: x86_64-pc-windows-msvc
             cargo-jobs: '16'
-            gui-session: false
           - os: windows-11-arm
             arch: arm64
-            platform: ARM64
             machine: ARM64
             target: aarch64-pc-windows-msvc
             cargo-jobs: ''
-            gui-session: true
     runs-on: ${{ matrix.os }}
     # The setup and build scripts choose the host architecture from the shell's
     # process environment. Windows PowerShell is native on both architectures.
@@ -364,30 +360,28 @@ jobs:
           . ./scripts/dev_windows.ps1
           python scripts/set_release_version.py "$env:VERSION"
           if ($LASTEXITCODE -ne 0) { throw 'Release version update failed.' }
-      - name: Build the desktop client
-        run: ./scripts/build_winui.ps1 -Platform ${{ matrix.platform }} -SingleFile
       - name: Build the CLI
         run: |
           . ./scripts/dev_windows.ps1
-          $env:CARGO_TARGET_DIR = Join-Path $localDev 'winui-target'
+          $env:CARGO_TARGET_DIR = Join-Path $localDev 'cli-target'
           cargo --config "target.${{ matrix.target }}.rustflags=['-C','target-feature=+crt-static']" `
             build --locked --release --manifest-path flare-cli/Cargo.toml --bin flare --target ${{ matrix.target }}
           if ($LASTEXITCODE -ne 0) { throw "CLI build failed with exit code $LASTEXITCODE." }
-      - name: Package the CLI, desktop client, and license notices
+      - name: Package the CLI and license notices
         run: |
           . ./scripts/dev_windows.ps1
-          $cli = Join-Path $localDev 'winui-target\${{ matrix.target }}\release\flare.exe'
+          $cli = Join-Path $localDev 'cli-target\${{ matrix.target }}\release\flare.exe'
           rustup component add rust-docs
           if ($LASTEXITCODE -ne 0) { throw 'Rust documentation component installation failed.' }
-          python packaging/archive.py --binary $cli --desktop-binary .local-dev/winui/${{ matrix.platform }}/SingleFile/flare-app.exe --target ${{ matrix.target }} --winui-packages .local-dev/native-packages --output $env:ARCHIVE
+          python packaging/archive.py --binary $cli --target ${{ matrix.target }} --output $env:ARCHIVE
           if ($LASTEXITCODE -ne 0) { throw 'Archive packaging failed.' }
-      - name: Verify the packaged CLI and desktop client
+      - name: Verify the packaged CLI
         run: |
           . ./scripts/dev_windows.ps1
           $extract = Join-Path $env:RUNNER_TEMP 'flare-archive'
           Expand-Archive -LiteralPath $env:ARCHIVE -DestinationPath $extract
-          foreach ($file in @('flare.exe', 'flare-app.exe', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md', 'licenses\PyTorch.txt',
-                  'third_party\rust\README.md', 'third_party\rust-standard-library\version.txt', 'third_party\nuget\README.md')) {
+          foreach ($file in @('flare.exe', 'LICENSE', 'NOTICE', 'THIRD_PARTY_NOTICES.md', 'licenses\PyTorch.txt',
+                  'third_party\rust\README.md', 'third_party\rust-standard-library\version.txt')) {
               $path = Join-Path $extract "flare\$file"
               if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or (Get-Item -LiteralPath $path).Length -eq 0) {
                   throw "$env:ARCHIVE lacks flare\$file."
@@ -413,33 +407,6 @@ jobs:
           if ($LASTEXITCODE -eq 0) { throw 'flare.exe accepted unsupported multi-host serving.' }
           # Reset the native exit code so GitHub Actions' PowerShell step epilogue does not fail on the expected rejection.
           $global:LASTEXITCODE = 0
-          if ('${{ matrix.gui-session }}' -eq 'true') {
-              # Launch the desktop client from a directory that holds only flare-app.exe.
-              $launch = Join-Path $env:RUNNER_TEMP 'flare-launch'
-              New-Item -ItemType Directory -Path $launch | Out-Null
-              Copy-Item -LiteralPath (Join-Path $extract 'flare\flare-app.exe') -Destination $launch
-              $launcher = Start-Process -FilePath (Join-Path $launch 'flare-app.exe') -WorkingDirectory $launch -PassThru
-              # Windows PowerShell reports no exit code unless the handle is opened before the process exits.
-              $null = $launcher.Handle
-              if (-not $launcher.WaitForExit(120000)) {
-                  $launcher.Kill()
-                  throw 'The launcher did not exit within 120 seconds.'
-              }
-              if ($launcher.ExitCode -ne 0) { throw "The launcher exited with code $($launcher.ExitCode)." }
-              $runtime = Join-Path $env:LOCALAPPDATA 'Flare\Desktop\${{ matrix.platform }}'
-              $desktop = $null
-              $deadline = (Get-Date).AddSeconds(60)
-              while (-not $desktop -and (Get-Date) -lt $deadline) {
-                  Start-Sleep -Seconds 1
-                  $desktop = Get-Process -Name flare-winui -ErrorAction SilentlyContinue | Where-Object {
-                      $_.Path -and $_.Path.StartsWith($runtime, [StringComparison]::OrdinalIgnoreCase) -and $_.MainWindowHandle -ne 0
-                  } | Select-Object -First 1
-              }
-              if (-not $desktop) { throw "flare-winui.exe did not open a window from $runtime within 60 seconds." }
-              Start-Sleep -Seconds 15
-              if ($desktop.HasExited) { throw 'flare-winui.exe exited within 15 seconds of opening its window.' }
-              Stop-Process -Id $desktop.Id -Force
-          }
       - name: Verify install.ps1 against the packaged Windows archive
         run: |
           @'
@@ -499,7 +466,6 @@ jobs:
                               "-InstallDir", str(install_dir),
                               "-ReleaseBaseUrl", base_url,
                               "-NoPath",
-                              "-NoShortcut",
                           ],
                           check=True,
                       )
@@ -509,7 +475,6 @@ jobs:
                       assert meta["installed_version"] == version, meta
                       reported = subprocess.check_output([str(install_dir / "flare.exe"), "--version"], text=True).strip()
                       assert reported == f"flare {version}", reported
-                      assert (install_dir / "flare-app.exe").is_file()
                       assert (install_dir / "LICENSE").is_file()
                       subprocess.run(
                           [
@@ -533,51 +498,9 @@ jobs:
           path: ${{ env.ARCHIVE }}
           if-no-files-found: error
 
-  # NVIDIA self-hosted Windows runners run without an interactive desktop session,
-  # so verify the packaged x64 desktop launch on a clean GitHub-hosted windows-2025 runner.
-  verify-windows-amd64-desktop:
-    needs: windows
-    runs-on: windows-2025
-    timeout-minutes: 15
-    defaults:
-      run:
-        shell: powershell
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          name: flare-windows-amd64
-          path: archive
-      - name: Verify packaged desktop client launch
-        run: |
-          $extract = Join-Path $env:RUNNER_TEMP 'flare-archive'
-          Expand-Archive -LiteralPath 'archive\flare-windows-amd64.zip' -DestinationPath $extract
-          $launch = Join-Path $env:RUNNER_TEMP 'flare-launch'
-          New-Item -ItemType Directory -Path $launch | Out-Null
-          Copy-Item -LiteralPath (Join-Path $extract 'flare\flare-app.exe') -Destination $launch
-          $launcher = Start-Process -FilePath (Join-Path $launch 'flare-app.exe') -WorkingDirectory $launch -PassThru
-          $null = $launcher.Handle
-          if (-not $launcher.WaitForExit(120000)) {
-              $launcher.Kill()
-              throw 'The launcher did not exit within 120 seconds.'
-          }
-          if ($launcher.ExitCode -ne 0) { throw "The launcher exited with code $($launcher.ExitCode)." }
-          $runtime = Join-Path $env:LOCALAPPDATA 'Flare\Desktop\x64'
-          $desktop = $null
-          $deadline = (Get-Date).AddSeconds(60)
-          while (-not $desktop -and (Get-Date) -lt $deadline) {
-              Start-Sleep -Seconds 1
-              $desktop = Get-Process -Name flare-winui -ErrorAction SilentlyContinue | Where-Object {
-                  $_.Path -and $_.Path.StartsWith($runtime, [StringComparison]::OrdinalIgnoreCase) -and $_.MainWindowHandle -ne 0
-              } | Select-Object -First 1
-          }
-          if (-not $desktop) { throw "flare-winui.exe did not open a window from $runtime within 60 seconds." }
-          Start-Sleep -Seconds 15
-          if ($desktop.HasExited) { throw 'flare-winui.exe exited within 15 seconds of opening its window.' }
-          Stop-Process -Id $desktop.Id -Force
-
   publish:
     if: github.event_name == 'push'
-    needs: [linux, windows, verify-windows-amd64-desktop]
+    needs: [linux, windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
