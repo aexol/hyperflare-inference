@@ -3,8 +3,8 @@
 
 """Package the native Flare CLI and its license notices as tgz or zip.
 
-Pass `--binary` to package the `flare` CLI (`flare` on Linux, `flare.exe` on
-Windows) with the target's Rust and toolchain license notices.
+Pass `--binary` to package the `flare` CLI with the target's Rust and
+toolchain license notices.
 """
 
 import argparse
@@ -39,8 +39,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="flare-release-") as directory:
         stage = Path(directory) / "flare"
         stage.mkdir()
-        cli_name = "flare.exe" if "windows" in args.target else "flare"
-        shutil.copy2(args.binary, stage / cli_name)
+        shutil.copy2(args.binary, stage / "flare")
         for name in ("LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md"):
             shutil.copyfile(ROOT / name, stage / name)
         shutil.copytree(ROOT / "helios/licenses", stage / "licenses")

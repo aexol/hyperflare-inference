@@ -6,10 +6,8 @@ A runtime core contains the prepared weights, kernels, CUDA graphs, and frontend
 assets. Serving needs Flare and a compatible NVIDIA driver; Python, Ignition,
 and the CUDA toolkit are not required.
 
-These examples use Linux. Single-machine serving is also available through the
-[Windows CLI and desktop app](docs/windows.md), distributed in
-[binary releases](docs/packaging-and-release.md#binary-releases). Orbit commands
-require a Linux build at the moment.
+These examples use Linux, the only supported target in this fork; Windows is
+not supported.
 
 For Docker, see [the serving container](docs/packaging-and-release.md#serving-container).
 
@@ -22,12 +20,7 @@ For Docker, see [the serving container](docs/packaging-and-release.md#serving-co
    curl -fsSL https://github.com/NVIDIA/hyperflare-inference/releases/latest/download/install.sh | sh
    ```
 
-   ```powershell
-   # Windows 11 (amd64 / arm64)
-   irm https://github.com/NVIDIA/hyperflare-inference/releases/latest/download/install.ps1 | iex
-   ```
-
-   The `releases/latest/download/install.{sh,ps1}` URLs become available with the
+   The `releases/latest/download/install.sh` URL becomes available with the
    first tagged release published after these scripts are merged.
 
    Standalone installations record `install.json` and update automatically in the

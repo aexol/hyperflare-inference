@@ -10,7 +10,6 @@ import pathlib
 import subprocess
 import sys
 import tarfile
-import zipfile
 
 import pytest
 
@@ -31,12 +30,12 @@ def _has_rust_docs() -> bool:
 
 
 def test_archive_rejects_invalid_flag_combinations(tmp_path: pathlib.Path):
-    cli_bin = tmp_path / "flare.exe"
+    cli_bin = tmp_path / "flare"
     cli_bin.write_bytes(b"cli")
 
     cases = [
-        (["--target", "x86_64-pc-windows-msvc", "--output", str(tmp_path / "a.zip")], "--binary is required"),
-        (["--binary", str(tmp_path / "missing.exe"), "--target", "x86_64-pc-windows-msvc", "--output", str(tmp_path / "b.zip")], "--binary must identify the executable"),
+        (["--target", "x86_64-unknown-linux-gnu", "--output", str(tmp_path / "a.tgz")], "--binary is required"),
+        (["--binary", str(tmp_path / "missing"), "--target", "x86_64-unknown-linux-gnu", "--output", str(tmp_path / "b.tgz")], "--binary must identify the executable"),
     ]
     for extra_args, expected_error in cases:
         result = subprocess.run(
@@ -50,16 +49,12 @@ def test_archive_rejects_invalid_flag_combinations(tmp_path: pathlib.Path):
         assert expected_error in result.stderr
 
 
-@pytest.mark.parametrize("target", ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"])
-def test_windows_release_archive_bundles_cli_with_notices(
-    tmp_path: pathlib.Path,
-    target: str,
-):
+def test_release_archive_bundles_cli_with_notices(tmp_path: pathlib.Path):
     if not _has_rust_docs():
         pytest.skip("rust-docs component is not installed")
-    cli_bin = tmp_path / "flare.exe"
+    cli_bin = tmp_path / "flare"
     cli_bin.write_bytes(b"cli-binary")
-    output = tmp_path / f"flare-{target}.zip"
+    output = tmp_path / "flare-linux.tgz"
 
     result = subprocess.run(
         [
@@ -68,7 +63,7 @@ def test_windows_release_archive_bundles_cli_with_notices(
             "--binary",
             str(cli_bin),
             "--target",
-            target,
+            "x86_64-unknown-linux-gnu",
             "--output",
             str(output),
         ],
@@ -78,10 +73,10 @@ def test_windows_release_archive_bundles_cli_with_notices(
         check=False,
     )
     assert result.returncode == 0, result.stderr
-    with zipfile.ZipFile(output) as archive:
-        names = set(archive.namelist())
+    with tarfile.open(output, "r:gz") as archive:
+        names = set(archive.getnames())
         for required in (
-            "flare/flare.exe",
+            "flare/flare",
             "flare/LICENSE",
             "flare/NOTICE",
             "flare/THIRD_PARTY_NOTICES.md",
@@ -91,19 +86,22 @@ def test_windows_release_archive_bundles_cli_with_notices(
             "flare/third_party/rust-standard-library/version.txt",
         ):
             assert required in names, f"missing {required}"
-        assert "flare/Flare.exe" not in names
-        assert archive.read("flare/flare.exe") == b"cli-binary"
-        rust_readme = archive.read("flare/third_party/rust/README.md").decode("utf-8")
+        member = archive.extractfile("flare/flare")
+        assert member is not None and member.read() == b"cli-binary"
+        readme = archive.extractfile("flare/third_party/rust/README.md")
+        rust_readme = readme.read().decode("utf-8") if readme is not None else ""
         for manifest in (
             "flare-cli/Cargo.toml",
         ):
             assert manifest in rust_readme
-        packages = json.loads(archive.read("flare/third_party/rust/packages.json").decode("utf-8"))
+        packages_member = archive.extractfile("flare/third_party/rust/packages.json")
+        assert packages_member is not None
+        packages = json.loads(packages_member.read().decode("utf-8"))
         package_names = {entry["name"] for entry in packages}
         assert "clap" in package_names
 
 
-def test_cli_only_archives_preserve_linux_and_windows_layouts(tmp_path: pathlib.Path):
+def test_cli_only_archive_preserves_linux_layout(tmp_path: pathlib.Path):
     if not _has_rust_docs():
         pytest.skip("rust-docs component is not installed")
     binary = tmp_path / "flare"
@@ -127,22 +125,3 @@ def test_cli_only_archives_preserve_linux_and_windows_layouts(tmp_path: pathlib.
     with tarfile.open(linux_out, "r:gz") as archive:
         names = set(archive.getnames())
         assert "flare/flare" in names
-
-    win_out = tmp_path / "flare-windows-cli.zip"
-    subprocess.run(
-        [
-            sys.executable,
-            str(ARCHIVE_SCRIPT),
-            "--binary",
-            str(binary),
-            "--target",
-            "x86_64-pc-windows-msvc",
-            "--output",
-            str(win_out),
-        ],
-        cwd=ROOT,
-        check=True,
-    )
-    with zipfile.ZipFile(win_out) as archive:
-        names = set(archive.namelist())
-        assert "flare/flare.exe" in names

@@ -13,13 +13,11 @@ version tag is pushed:
 | --- | --- | --- |
 | `flare-linux-amd64.tgz` | `linux-amd64-cpu32` | `flare/flare` (CLI) |
 | `flare-linux-arm64.tgz` | `linux-arm64-cpu32` | `flare/flare` (CLI with RoCE transport) |
-| `flare-windows-amd64.zip` | `windows-amd64-cpu16` | `flare/flare.exe` (CLI) |
-| `flare-windows-arm64.zip` | `windows-11-arm` | `flare/flare.exe` (CLI) |
 
 Unversioned archive names keep `releases/latest/download/<asset>` stable across
-releases. Each release also attaches `SHA256SUMS` covering all four archives,
-`install.sh` (Linux standalone installer), and `install.ps1` (Windows 11
-standalone installer). Each archive ships `LICENSE`, `NOTICE`,
+releases. Each release also attaches `SHA256SUMS` covering both archives and
+`install.sh` (Linux standalone installer); Windows is not a supported target
+in this fork. Each archive ships `LICENSE`, `NOTICE`,
 `THIRD_PARTY_NOTICES.md`, `licenses/`, and `third_party/`
 ([third-party notices](../THIRD_PARTY_NOTICES.md)).
 GitHub Releases exclude Debian packages (`#debian-package`), the serving
@@ -29,22 +27,17 @@ archives, Debian packages, and the serving container include `flare selene`
 
 ## Standalone installers and automatic updates
 
-`packaging/install.sh` (Linux `amd64`/`arm64`) and `packaging/install.ps1`
-(Windows 11 `amd64`/`arm64`) install from official GitHub Releases without
-elevated privileges:
+`packaging/install.sh` (Linux `amd64`/`arm64`) installs from official GitHub
+Releases without elevated privileges:
 
 ```sh
 curl -fsSL https://github.com/NVIDIA/hyperflare-inference/releases/latest/download/install.sh | sh
 ```
 
-```powershell
-irm https://github.com/NVIDIA/hyperflare-inference/releases/latest/download/install.ps1 | iex
-```
-
-The `releases/latest/download/install.{sh,ps1}` URLs become available with the
+The `releases/latest/download/install.sh` URL becomes available with the
 first tagged release published after these scripts are merged.
 
-Both scripts resolve the release tag via the `/releases/latest` HTTP redirect
+The installer resolves the release tag via the `/releases/latest` HTTP redirect
 (avoiding unauthenticated GitHub REST API rate limits), verify the platform
 archive against `SHA256SUMS` (failing closed on mismatch), probe
 `flare --version` against the resolved release version, and keep all bundled
@@ -56,10 +49,6 @@ license notices intact:
   the immediately previous version on disk, and writes `install.json`. Supports
   `--version`, `--install-dir`, `--bin-dir`, `--no-auto-update`, and
   `--uninstall`.
-- **Windows (`install.ps1`):** Extracts `flare.exe` and notices into
-  `%LOCALAPPDATA%\Programs\Flare\`, adds the directory to User `PATH`, and
-  writes `install.json`. Supports `-Version`, `-InstallDir`, `-NoAutoUpdate`,
-  `-NoPath`, and `-Uninstall`.
 
 Only installations carrying `install.json` (`"schema_version": 1`, `"method": "installer"`) participate
 in standalone self-updates (`flare update`) and opportunistic background
@@ -78,8 +67,7 @@ detached background check at most once every 6 hours
 and `--version`. Active `flare run` processes are never interrupted; the next
 invocation uses the updated binary and prints a one-shot
 `[    OK    ] Updated Flare.  <from> -> <to>` row in startup logs. Disable
-background auto-updates with `--no-auto-update` / `-NoAutoUpdate` at install
-time or `[updates] auto = false` in `~/.config/flare/config.toml`.
+background auto-updates with `--no-auto-update` at install time or `[updates] auto = false` in `~/.config/flare/config.toml`.
 
 Every executable loads the host NVIDIA driver at run time without bundling or
 linking CUDA libraries, and embeds no publisher verification profiles
@@ -91,8 +79,6 @@ linking CUDA libraries, and embeds no publisher verification profiles
   multi-host RoCE cores (`libibverbs.so` is absent from `DT_NEEDED`);
   single-host needs no RDMA packages, while RoCE needs `libibverbs1` and
   `ibverbs-providers`.
-- **Windows (`amd64`, `arm64`).** Unsigned executables linked with
-  `+crt-static`. `flare.exe` needs no Visual C++ Redistributable.
 
 Committed checkouts keep version `0.0.0` in `flare-cli/Cargo.toml` and its
 lockfile; never commit version bumps. Push a `vMAJOR.MINOR.PATCH` tag on an
@@ -100,8 +86,8 @@ ancestor of the default branch: each job verifies the `0.0.0` baseline, applies
 the tag version via `scripts/set_release_version.py`, compiles with Rust 1.94.1
 and `--locked`, and fails publication if any target fails. `workflow_dispatch`
 runs all builds and checks at `0.0.0` and uploads workflow artifacts without
-creating a release. Publication attaches all four archives, `SHA256SUMS`, `install.sh`, and
-`install.ps1` to a draft release before publishing (`gh release create --draft`
+creating a release. Publication attaches both Linux archives, `SHA256SUMS`,
+and `install.sh` to a draft release before publishing (`gh release create --draft`
 then `gh release edit --draft=false`) to support GitHub immutable releases and
 `gh release verify-asset`; delete a failed draft before rerunning.
 
@@ -109,18 +95,15 @@ See `.github/workflows/release.yml` and `packaging/archive.py` for build and
 verification steps: Linux jobs check `GLIBC <= 2.35`, absent `libibverbs.so`
 and `libstdc++.so` `DT_NEEDED`, notices, CLI help in clean
 `ubuntu:22.04`/`24.04` containers without RDMA packages, and end-to-end
-`packaging/install.sh` install/uninstall against a local HTTP release server;
-Windows jobs verify isolated `flare.exe` (`dumpbin /dependents` without dynamic
-VC++ CRT, CLI help, non-zero `agent` exit) and end-to-end `packaging/install.ps1`
-install/uninstall against a local HTTP release server.
+`packaging/install.sh` install/uninstall against a local HTTP release server.
 
 Release runners have no NVIDIA GPU and run no crate test suites (`Rust CPU
-tests` in `.github/workflows/rust-cpu.yml` runs crate tests on Linux x86_64,
-Linux ARM64, and Windows x86_64, plus Linux RDMA feature compilation checks and
+tests` in `.github/workflows/rust-cpu.yml` runs crate tests on Linux x86_64
+and Linux ARM64, plus Linux RDMA feature compilation checks and
 Helios RoCE unit tests; GPU tests run in `.github/workflows/gpu-tests.yml` on
-SM120 Linux runners). All four binary release targets pass in
+SM120 Linux runners). Both binary release targets pass in
 `.github/workflows/release.yml`; GPU serving qualification lives in
-[Windows serving](windows.md) and [model preparation and serving](model-preparation.md).
+[model preparation and serving](model-preparation.md).
 
 ## Serving container
 

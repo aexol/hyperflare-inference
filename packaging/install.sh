@@ -398,7 +398,7 @@ fi
 
 os=$(uname -s)
 if [ "$os" != "Linux" ]; then
-    die "unsupported OS '$os' (this installer supports Linux; on Windows 11 use install.ps1)"
+    die "unsupported OS '$os' (this installer supports Linux only)"
 fi
 
 machine=$(uname -m)

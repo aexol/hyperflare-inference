@@ -498,8 +498,7 @@ RAM to cgroup v2 ceilings (`memory.max`, `memory.current`, reclaimable
 `inactive_file`). On discrete Windows GPUs the process's WDDM non-local
 headroom also bounds the automatic pool. A host allocation or registration OOM
 reduces the optional pool in aligned steps down to disk-only operation. Linux
-halves each attempt. Windows uses the smaller decrements described in
-[Windows serving](windows.md#pinned-ram-for-asynchronous-transfers-on-discrete-gpus).
+halves each attempt. Windows uses the smaller WDDM decrements.
 Explicit `--pool-ram` values fail without step-down.
 
 While sizing automatic device pools, Helios reserves backing for up to 131,072
@@ -582,7 +581,7 @@ one host budget, bounded on Linux by `MemAvailable` and the CUDA device total.
 Automatic and greedy sizing retain the 64 MiB driver margin, the core reserve,
 and any unified-memory host reserves across three probed device memory classes
 (`discrete`, `unified_dedicated`, and `unified_shared`). On `unified_shared`
-hosts ([Windows RTX Spark](windows.md)), automatic sizing without
+hosts (Windows RTX Spark), automatic sizing without
 `--memory-limit` caps combined host and device usage at half of CUDA-visible
 memory across the host's integrated ranks, caps automatic concurrency at 4
 (versus 8 on `unified_dedicated` and `max_active` on `discrete`), and bounds

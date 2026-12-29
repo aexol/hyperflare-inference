@@ -41,7 +41,7 @@ jobs:
             exit 0
           fi
           changed="$(git diff --name-only "$before" "${{ github.sha }}")"
-          if printf '%s\n' "$changed" | grep -Eq '^(eos|selene|selene-manager|helios|flare|flare-cli|tests/frontend|packaging/debian/flare\.1|packaging/install\.ps1|scripts/set_release_version\.py|\.github/workflows/rust-cpu\.yml)(/|$)'; then
+          if printf '%s\n' "$changed" | grep -Eq '^(eos|selene|selene-manager|helios|flare|flare-cli|tests/frontend|packaging/debian/flare\.1|scripts/set_release_version\.py|\.github/workflows/rust-cpu\.yml)(/|$)'; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
@@ -62,9 +62,6 @@ jobs:
           - os: linux-arm64-cpu16
             target: aarch64-unknown-linux-gnu
             helios_features: runtime-core,server,roce
-          - os: windows-amd64-cpu16
-            target: x86_64-pc-windows-msvc
-            helios_features: runtime-core,server
     runs-on: ${{ matrix.os }}
     env:
       RUSTC_WRAPPER: sccache
@@ -94,28 +91,6 @@ jobs:
             rustup default "$RUST_TOOLCHAIN"
           fi
           rustc -vV
-      - name: Install Rust toolchain on Windows
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
-          if (Test-Path (Join-Path $cargoBin 'rustup.exe')) {
-            $cargoBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-            $env:PATH = "$cargoBin;$env:PATH"
-          }
-          if (-not (Get-Command rustup -ErrorAction SilentlyContinue)) {
-            Invoke-WebRequest -Uri https://win.rustup.rs/x86_64 -OutFile "$env:RUNNER_TEMP\rustup-init.exe"
-            & "$env:RUNNER_TEMP\rustup-init.exe" -y --profile minimal --default-toolchain $env:RUST_TOOLCHAIN
-            if ($LASTEXITCODE -ne 0) { throw "rustup-init failed" }
-            $cargoBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-            $env:PATH = "$cargoBin;$env:PATH"
-          } else {
-            rustup toolchain install $env:RUST_TOOLCHAIN --profile minimal
-            if ($LASTEXITCODE -ne 0) { throw "rustup toolchain install failed" }
-            rustup default $env:RUST_TOOLCHAIN
-            if ($LASTEXITCODE -ne 0) { throw "rustup default failed" }
-          }
-          rustc -vV
       - uses: actions/cache@v4
         with:
           path: |
@@ -132,13 +107,6 @@ jobs:
       - name: Reset sccache server on Linux
         if: runner.os == 'Linux'
         run: sccache --stop-server >/dev/null 2>&1 || true
-      - name: Reset sccache server on Windows
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Continue'
-          & sccache --stop-server 2>$null
-          $global:LASTEXITCODE = 0
       - name: Prepare external frontend test fixtures
         run: |
           python -m pip install huggingface-hub==1.33.0
@@ -148,48 +116,6 @@ jobs:
         run: |
           sudo apt-get -o Acquire::Languages=none update
           sudo apt-get install -y build-essential cmake ninja-build nasm pkg-config protobuf-compiler libssl-dev liburing-dev libibverbs-dev
-      - name: Install Windows build dependencies
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $tools = Join-Path $env:RUNNER_TEMP 'tools'
-          New-Item -ItemType Directory -Force -Path $tools | Out-Null
-          if (-not (Get-Command protoc -ErrorAction SilentlyContinue)) {
-            $zip = Join-Path $tools 'protoc.zip'
-            Invoke-WebRequest -Uri 'https://github.com/protocolbuffers/protobuf/releases/download/v36.2/protoc-36.2-win64.zip' -OutFile $zip
-            Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $tools 'protoc') -Force
-            (Join-Path $tools 'protoc\bin') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          }
-          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
-            $zip = Join-Path $tools 'nasm.zip'
-            Invoke-WebRequest -Uri 'https://www.nasm.us/pub/nasm/releasebuilds/2.16.03/win64/nasm-2.16.03-win64.zip' -OutFile $zip
-            Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $tools 'nasm') -Force
-            (Join-Path $tools 'nasm\nasm-2.16.03') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          }
-          if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
-            $zip = Join-Path $tools 'cmake.zip'
-            Invoke-WebRequest -Uri 'https://github.com/Kitware/CMake/releases/download/v4.4.4/cmake-4.4.4-windows-x86_64.zip' -OutFile $zip
-            Expand-Archive -LiteralPath $zip -DestinationPath (Join-Path $tools 'cmake') -Force
-            (Join-Path $tools 'cmake\cmake-4.4.4-windows-x86_64\bin') | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          }
-          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-          $vsInstall = if (Test-Path $vswhere) { & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath } else { $null }
-          if (-not $vsInstall) {
-            $installer = Join-Path $tools 'vs_buildtools.exe'
-            Invoke-WebRequest -Uri 'https://aka.ms/vs/17/release/vs_buildtools.exe' -OutFile $installer
-            $proc = Start-Process -FilePath $installer -ArgumentList @(
-              '--quiet', '--wait', '--norestart', '--nocache',
-              '--add', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64',
-              '--add', 'Microsoft.VisualStudio.Component.Windows11SDK.26100'
-            ) -Wait -PassThru
-            if ($proc.ExitCode -notin @(0, 3010)) { throw "Visual Studio Build Tools install failed with exit code $($proc.ExitCode)" }
-            $vsInstall = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-          }
-          if (-not $vsInstall) { throw 'Visual Studio C++ Build Tools installation not found' }
-          Write-Host "VS install: $vsInstall"
-      - name: Configure MSVC environment on Windows
-        if: runner.os == 'Windows'
-        uses: ilammy/msvc-dev-cmd@v1
       - name: Check version synchronization
         run: python scripts/set_release_version.py --check 0.0.0
       - name: Build native serving
@@ -202,9 +128,6 @@ jobs:
         run: |
           cargo test --locked --release --manifest-path selene/Cargo.toml --features test-support --target-dir flare-cli/target
           cargo test --locked --release --manifest-path selene-manager/Cargo.toml --features test-support --target-dir flare-cli/target
-      - name: Test host cache tiers on Windows
-        if: runner.os == 'Windows'
-        run: cargo test --locked --release --manifest-path selene/Cargo.toml --target-dir flare-cli/target -- --test-threads=1
       - name: Test native runtime on Linux
         if: runner.os == 'Linux'
         env:
@@ -213,11 +136,6 @@ jobs:
           ulimit -l
           sudo prlimit --pid $$ --memlock=67108864:67108864
           cargo test --locked --release --manifest-path helios/Cargo.toml --target-dir flare-cli/target --features ${{ matrix.helios_features }}
-      - name: Test native runtime on Windows
-        if: runner.os == 'Windows'
-        env:
-          FLARE_TEST_TEMPLATE_DIR: ${{ runner.temp }}/flare-test-templates
-        run: cargo test --locked --release --manifest-path helios/Cargo.toml --target-dir flare-cli/target --features ${{ matrix.helios_features }} -- --test-threads=4
       - name: Test shared application workflows
         env:
           FLARE_TEST_TEMPLATE_DIR: ${{ runner.temp }}/flare-test-templates
@@ -226,114 +144,6 @@ jobs:
         env:
           FLARE_TEST_TEMPLATE_DIR: ${{ runner.temp }}/flare-test-templates
         run: cargo test --locked --release --manifest-path flare-cli/Cargo.toml
-      - name: Exercise native Windows executable
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $exe = '.\flare-cli\target\release\flare.exe'
-          & $exe --help
-          if ($LASTEXITCODE -ne 0) { throw "$exe --help failed" }
-          & $exe --version
-          if ($LASTEXITCODE -ne 0) { throw "$exe --version failed" }
-          & $exe agent
-          if ($LASTEXITCODE -eq 0) { throw "$exe accepted unsupported multi-host serving" }
-          & $exe run C:\nonexistent\model.safetensors --rank 0 --rendezvous 127.0.0.1:29630 --prestaged
-          if ($LASTEXITCODE -eq 0) { throw "$exe accepted unsupported --prestaged multi-host serving" }
-          $global:LASTEXITCODE = 0
-      - name: Verify install.ps1 on Windows
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          @'
-          import hashlib, http.server, io, json, pathlib, platform, socketserver, subprocess, tempfile, threading, zipfile
-
-          exe = pathlib.Path("flare-cli/target/release/flare.exe")
-          version_line = subprocess.check_output([str(exe), "--version"], text=True).strip()
-          version = version_line.split()[-1]
-          tag = f"v{version}"
-          machine = platform.machine().lower()
-          arch = "arm64" if machine in ("arm64", "aarch64") else "amd64"
-          archive_name = f"flare-windows-{arch}.zip"
-
-          buf = io.BytesIO()
-          with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-              zf.writestr("flare/flare.exe", exe.read_bytes())
-              zf.writestr("flare/LICENSE", b"Apache-2.0\n")
-              zf.writestr("flare/NOTICE", b"NVIDIA\n")
-          archive_bytes = buf.getvalue()
-          sums = f"{hashlib.sha256(archive_bytes).hexdigest()}  {archive_name}\n".encode()
-
-          class Handler(http.server.BaseHTTPRequestHandler):
-              def log_message(self, fmt, *args):
-                  pass
-              def do_HEAD(self):
-                  if self.path == "/releases/latest":
-                      self.send_response(302)
-                      self.send_header("Location", f"/releases/tag/{tag}")
-                      self.end_headers()
-                  else:
-                      self.send_response(404)
-                      self.end_headers()
-              def do_GET(self):
-                  if self.path == "/releases/latest":
-                      self.send_response(302)
-                      self.send_header("Location", f"/releases/tag/{tag}")
-                      self.end_headers()
-                  elif self.path == f"/releases/download/{tag}/SHA256SUMS":
-                      self.send_response(200)
-                      self.send_header("Content-Length", str(len(sums)))
-                      self.end_headers()
-                      self.wfile.write(sums)
-                  elif self.path == f"/releases/download/{tag}/{archive_name}":
-                      self.send_response(200)
-                      self.send_header("Content-Length", str(len(archive_bytes)))
-                      self.end_headers()
-                      self.wfile.write(archive_bytes)
-                  else:
-                      self.send_response(404)
-                      self.end_headers()
-
-          with socketserver.TCPServer(("127.0.0.1", 0), Handler) as httpd:
-              port = httpd.server_address[1]
-              thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-              thread.start()
-              try:
-                  with tempfile.TemporaryDirectory() as tmp:
-                      install_dir = pathlib.Path(tmp) / "Flare"
-                      base_url = f"http://127.0.0.1:{port}/releases"
-                      subprocess.run(
-                          [
-                              "powershell.exe",
-                              "-NoProfile",
-                              "-ExecutionPolicy", "Bypass",
-                              "-File", "packaging/install.ps1",
-                              "-InstallDir", str(install_dir),
-                              "-ReleaseBaseUrl", base_url,
-                              "-NoPath",
-                          ],
-                          check=True,
-                      )
-                      meta = json.loads((install_dir / "install.json").read_text(encoding="utf-8"))
-                      assert meta["method"] == "installer", meta
-                      assert meta["installed_version"] == version, meta
-                      reported = subprocess.check_output([str(install_dir / "flare.exe"), "--version"], text=True).strip()
-                      assert reported == f"flare {version}", reported
-                      subprocess.run(
-                          [
-                              "powershell.exe",
-                              "-NoProfile",
-                              "-ExecutionPolicy", "Bypass",
-                              "-File", "packaging/install.ps1",
-                              "-InstallDir", str(install_dir),
-                              "-Uninstall",
-                          ],
-                          check=True,
-                      )
-                      assert not install_dir.exists()
-              finally:
-                  httpd.shutdown()
-          '@ | python -
-          if ($LASTEXITCODE -ne 0) { throw "install.ps1 verification failed with exit code $LASTEXITCODE." }
 
   rdma:
     needs: changes

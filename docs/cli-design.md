@@ -77,7 +77,7 @@ See `flare-cli/src/cli.rs` for the full `flare` subcommand and flag grammar:
   `config.toml` (explicit `--config` is rejected). See
   [Selene manager](../selene-manager/README.md).
 - Standalone host updates: `update [--check] [--version VERSION] [--force]`
-  updates an installation created by `install.sh` or `install.ps1` (identified by
+  updates an installation created by `install.sh` (identified by
   `install.json`) against official GitHub Releases verified with `SHA256SUMS`;
   package-managed, Orbit-agent, container, and source builds are rejected.
   Installer-managed hosts also run opportunistic background updates (controlled

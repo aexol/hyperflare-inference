@@ -48,8 +48,8 @@ fit your machine.
 To prepare a core from a checkpoint, follow [model preparation](docs/model-preparation.md)
 and the official model recipes in
 [local-inference-lab/hyperflare-recipes](https://github.com/local-inference-lab/hyperflare-recipes).
-For native Windows development and serving prebuilt model cores, follow
-[Windows serving](docs/windows.md#build-and-test-on-windows).
+Windows is not a supported target in this fork; Linux is the only supported
+platform.
 See the [CLI guide](docs/cli-design.md) for configuration, the
 [core principles](docs/core-principles.md) for the architectural boundary, and
 [runtime core design](docs/runtime-core-design.md) and
