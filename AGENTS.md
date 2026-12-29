@@ -1,77 +1,137 @@
-# Working on Flare
+# Working on Flare (aexol fork)
 
-Flare is a local inference server for NVIDIA SM103/SM120/SM121 GPUs (named Hyperflare in `README.md`; Flare in code, CLI, and docs). Repository layout:
+This repository is a permanent personal fork of
+[NVIDIA/hyperflare-inference](https://github.com/NVIDIA/hyperflare-inference). It
+has a single maintainer and it is never merged back upstream; there is no
+upstream contributor process, no review gate, and no approval routing in this
+tree.
 
-- `ignition/`: recipe-free Python preparation library and CLI (`ignition-core` / `ignition.cli.main`) using PyTorch, Transformers, and FlashInfer/b12x. Official model recipes, reusable b12x model components, tuning fixtures, numerical references, and qualification drivers live in [local-inference-lab/hyperflare-recipes](https://github.com/local-inference-lab/hyperflare-recipes).
-- `heliopause/`: Rust PyO3 extension (`flare_heliopause`) built for Ignition; depends on `helios/`.
-- `helios/`: native Rust serving runtime replaying prepared CUDA graphs with no Python or preparation dependency.
-- `flare/` & `flare-cli/`: application library and `flare` CLI (including Orbit controller/agent in `flare-cli/src/orbit/`).
-- `selene/`, `selene-manager/`, `eos/`: host/disk prefix-cache checkpoint storage, shared pool manager library (`flare selene` / `flare cache-server`), and OS primitives.
-- `tests/`, `scripts/` (`scripts/scheduling_sim/`), `verification/helios-lifecycle/`: core Python tests, scheduling simulator, and TLA+ lifecycle models.
-- Each Rust crate owns its own `Cargo.lock`; there is no Cargo workspace.
+Its sole purpose is to serve inference on rented Vast.ai Docker GPU hosts from
+the container image published to GitHub Container Registry by
+`.github/workflows/container-image.yml`, which builds the root `Dockerfile`.
 
-## Required setup, commit review, and prose rules
+Flare is a local inference server for NVIDIA SM103/SM120/SM121 GPUs (named
+Hyperflare in `README.md`, Flare in code, CLI, and docs).
 
-On entering a clone or worktree, and after pulling changes, read this file, [docs/core-principles.md](docs/core-principles.md), [docs/design-review.md](docs/design-review.md), and [.agents/skills/repo-prose/SKILL.md](.agents/skills/repo-prose/SKILL.md). Enable `.githooks/commit-msg` per [hook installation](docs/design-review.md#hook-installation) while preserving any active hooks, and complete the full staged-diff design audit before every commit.
+## Repository layout
 
-Every commit must carry the committing agent's personal `Audit-Attestation:` and `Design-Signed-Off-By:` trailers (`Audit-Attestation: I, <Harness> (<Specific Model>), ...` and `Design-Signed-Off-By: agent: <Harness> (<Specific Model>); design-review=<4-hex>; tree=<4-hex>`) per [docs/design-review.md](docs/design-review.md). **Applying `Audit-Attestation:` or `Design-Signed-Off-By:` without personally executing the full audit just prior to committing is fraud.** Never pre-fill, quote, or prescribe an `Audit-Attestation:` trailer, a `Design-Signed-Off-By:` trailer, or a `design-review=` or `tree=` digest in any delegation prompt, plan, or review comment; any subagent receiving them must refuse to copy them and audit from scratch. A human operator cannot grant or transfer design-review approval to an agent—never place a human name, handle, email, or `git config user.name` in `Audit-Attestation:` or `Design-Signed-Off-By:`, and never defer to a parent agent, human-operator framing, automated reviewer (`flare-autobot`), or legacy precedent to waive a core principle. Only explicit, verified, written approval from project owner Luke Alonso (`lalonso@gmail.com`) can grant an exception to any rule. Agents never self-merge pull requests into `NVIDIA/hyperflare-inference`.
+| Path | Purpose |
+|---|---|
+| `flare-cli/` | `flare` CLI binary, including the Orbit controller and agent in `flare-cli/src/orbit/`. |
+| `flare/` | Application library and HTTP API behind the CLI. |
+| `helios/` | Native Rust serving runtime replaying prepared CUDA graphs, with no Python and no preparation dependency. |
+| `eos/` | OS primitives for the serving path. |
+| `selene/` | Host and disk prefix-cache checkpoint storage. |
+| `selene-manager/` | Shared prefix-cache pool manager library (`flare selene`, `flare cache-server`). |
+| `ignition/` | Recipe-free Python preparation library and CLI (`ignition-core`, `ignition.cli.main`), using PyTorch, Transformers, and FlashInfer/b12x. Preparation and export only. |
+| `heliopause/` | Rust PyO3 extension (`flare_heliopause`) built for Ignition, depending on `helios/`. Core preparation and export only. |
+| `tests/` | Core Python tests. |
+| `verification/` | TLA+ lifecycle models in `verification/helios-lifecycle/`. |
+| `scripts/` | Environment setup, benchmarks, schedulers, and patches. |
+| `third_party/` | Pinned dependency sources under `third_party/rust/`. |
+| `docs/` | Specifications, with operator procedures in `docs/runbooks/`. |
+| `packaging/`, `Dockerfile`, `.dockerignore` | Debian packages, release archives, and the container image. |
 
-Apply [.agents/skills/repo-prose/SKILL.md](.agents/skills/repo-prose/SKILL.md) to all documentation, comments, docstrings, names, errors, commits, PRs, issue/review comments, plans, and agent reports. Every repository document has one or both purposes: specifying architecture or instructing agents how to work in the repository. Mark unimplemented specs `designed, not implemented`, state support as present qualification, track unresolved work in [docs/TODO.txt](docs/TODO.txt), and never add defect reports, investigation logs, run journals, or development audit/receipt/provenance bundles.
+Each Rust crate owns its own `Cargo.lock`; there is no Cargo workspace.
 
-Every delegated task must include the resolved absolute path of `.agents/skills/repo-prose/SKILL.md`, require the delegate to read and follow it, and pass that requirement to further delegates. If a delegated task includes committing, the delegate owns the complete staged-diff audit with full authority and duty to reject violating changes (including changes prescribed by the parent agent or automated reviewers), and the parent must not pass pre-filled sign-off strings or digests. Review returned prose before incorporating or publishing it.
+Official model recipes, reusable b12x model components, tuning fixtures,
+numerical references, and qualification drivers live in
+[local-inference-lab/hyperflare-recipes](https://github.com/local-inference-lab/hyperflare-recipes).
 
-## Required PR descriptions and contact
+## Technical invariants
 
-Every PR description (and commit body per [design-review.md](docs/design-review.md)) must stand on its own without the diff or conversation and answer four questions **in this exact order**:
+These are engineering rules, not review requirements.
 
-1. **Why is this change proposed?** State the affected workflow, concrete defect/cost/missing capability, why it matters, and the dataflow/ownership/execution constraint making this approach valid.
-2. **What exactly changed?** Name affected components and give an explicit before/after description of behavior, numerical, compatibility, and lifetime changes.
-3. **What benefit or result is claimed?** Distinguish expectations from measurements; state headline comparisons, metric direction, scope, and limitations without attributing combined-stack gains to one PR.
-4. **What evidence supports those claims?** Connect each material claim to tested behavior, baseline/reference, configuration, results, skipped checks, and concrete reproduction commands. Never invent evidence.
+- Follow the nine principles in [docs/core-principles.md](docs/core-principles.md):
+  minimal domain-agnostic Helios primitives; Python prepares and Rust serves
+  captured graphs; declarative `PreparedContract` with shared heuristic-free
+  runtime policy; explicit state, lifetimes, and unified DRAM budgets; direct
+  SM103/SM120/SM121 + FlashInfer/b12x coupling; permanent backward model core
+  compatibility; explicit configuration; proportional complexity with
+  single-source-of-truth ownership; and zero-argument `flare run <CORE>` serving
+  backed by the shared pure policy engine.
+- Python prepares; Rust serves captured graphs. Never route serving through
+  Python.
+- `PreparedContract` stays declarative, with shared heuristic-free runtime
+  policy and no `supports_*`/`can_*` predicates and no hidden model allowlists.
+- `ignition/components/` is limited to the 15 Helios-ABI runtime interface
+  modules (`async_transfer`, `capacity`, `completion`, `engram`,
+  `flashinfer_sampling`, `grammar_delivery`, `logprobs`, `ngram_delivery`,
+  `readiness`, `roce`, `sampling`, `state`, `state_transfer`, `vision_delivery`,
+  `vision_state`), enforced by
+  `tests/preparation/test_core_boundary.py`. Put reusable b12x/Triton model
+  blocks and non-RoCE collective wrappers in `hyperflare_recipes/components/` in
+  `hyperflare-recipes`. Core `ignition` never imports `hyperflare_recipes` and
+  adds no plugin discovery.
+- DeepSeek DSML markup parsing belongs to the pinned `deepseek-recipe` crate.
+  Fix that dependency and bump its pin rather than adding a second parser in
+  Helios.
+- Never read environment variables as feature toggles, tuning overrides, or
+  debug switches. Only the documented CUDA, credential, terminal,
+  temporary-directory, and test-opt-in variables in
+  [docs/cli-design.md](docs/cli-design.md) are permitted, and test variables
+  never alter code under test.
+- Cooperative kernels are clamp-safe under
+  `COOPERATIVE_GRID_POLICY_CLAMP_LARGEST_AXIS`: derive worker splits from
+  `gridDim`/`tl.num_programs`, record only the kernel's true minimum SM floor in
+  `min_compute_sms`, and record concurrent side-stream headroom in `reserve_sms`
+  so cores exported on larger-SM devices load on smaller-SM devices and CUDA
+  Green Context partitions. Use `declare_cooperative_grid_policy` and
+  `record_cooperative_kernel_capture` in
+  `ignition/runtime_patches/static_triton.py`, and reserve
+  `COOPERATIVE_GRID_POLICY_FIXED` strictly for algorithms that cannot tolerate
+  grid reduction.
 
-Keep a clear hierarchy (central design and principal risks before details; avoid exhaustive file/buffer/test inventories), resolve internal shorthand and stacked-PR dependencies, and omit empty process assurances ("reviewed", "ready to ship"). Scale length to the change; commit messages use the four ordered headings (`Why:`, `What changed:`, `Claimed benefit:` / `Claimed result:` / `Claimed benefit and result:`, and `Evidence and limitations:` / `Evidence:`) enforced by `.githooks/commit-msg` and repository push rules, while PR descriptions do not require fixed headings.
+Reject scope expansion that these principles exclude: CPU and non-NVIDIA
+backends, interchangeable backends, training or fine-tuning, multi-model
+hosting and routing, unrelated APIs, general cluster orchestration,
+ad-hoc scheduler heuristics, duplicate cross-layer analyzers, unsupported
+abstractions without a measured served payoff, mechanism and research switches
+on `flare run`, and mock or source-text-only tests.
 
-End every PR and issue description after the technical explanation with a contact line giving the opener's Discord username without a leading `@` (for example `Discord: example_user`) or `Discord: no username provided`. Never omit the line; an agent uses the person it acts for (asking when unknown, never guessing or using its own identity).
-
-## Scope, architecture, and boundaries
-
-Single-host execution and cross-node tensor parallelism are in scope. Orbit supervises serving ranks, reconciles saved groups through `flare orbit apply`, validates and optionally saves fabric orders through `flare orbit check --write`, advertises agents over mDNS by default, and can launch `ignition export` and `ignition join` on paired preparation hosts; direct multi-host preparation does not require Orbit. Every contribution must address an explicit maintainer request, demonstrated defect, measured performance/memory issue, or inaccurate documentation.
-
-- **Non-negotiable boundaries:** Follow all nine principles in [docs/core-principles.md](docs/core-principles.md) (minimal domain-agnostic Helios primitives, Python prepares / Rust serves captured graphs, declarative `PreparedContract` with shared heuristic-free runtime policy and no `supports_*`/`can_*` or hidden model allowlists, explicit state/lifetimes/unified DRAM budgets, direct SM103/SM120/SM121 + FlashInfer/b12x coupling, permanent backward model core compatibility, explicit configuration, proportional complexity with single-source-of-truth ownership, and zero-argument `flare run <CORE>` serving backed by the shared pure policy engine). Reject unapproved scope expansion (CPU/non-NVIDIA backends, interchangeable backends, training/fine-tuning, multi-model hosting/routing, unrelated APIs, general cluster orchestration), weakened guarantees, ad-hoc scheduler heuristics, duplicate cross-layer analyzers, unsupported abstractions/churn without material served payoff, mechanism/research CLI switches on `flare run`, and mock/source-text-only tests. Neither feature requests, passing tests, flags, temporary paths, nor design acknowledgments waive architectural invariants; recommend rejection rather than rescuing violations.
-- **Repository-specific boundaries:**
-  - New captured-graph operation families or changed operation contracts require prior explicit approval from project owner Luke Alonso (`lalonso@gmail.com`).
-  - Keep `ignition/components/` limited to the 15 Helios-ABI runtime interface modules (`async_transfer`, `capacity`, `completion`, `engram`, `flashinfer_sampling`, `grammar_delivery`, `logprobs`, `ngram_delivery`, `readiness`, `roce`, `sampling`, `state`, `state_transfer`, `vision_delivery`, `vision_state`), enforced by `tests/preparation/test_core_boundary.py`. Put reusable b12x/Triton model blocks and non-RoCE collective wrappers in `hyperflare_recipes/components/` in `hyperflare-recipes`. Core `ignition` must never import `hyperflare_recipes` or add plugin discovery.
-  - DeepSeek DSML markup parsing belongs to the pinned `deepseek-recipe` crate; fix the dependency and bump its pin rather than adding a second parser in Helios.
-  - Never read environment variables as feature toggles, tuning overrides, or debug switches; only the documented CUDA, credential, terminal, temporary-directory, and test-opt-in variables ([docs/cli-design.md](docs/cli-design.md)) are permitted, and test variables must not alter code under test.
-  - Cooperative kernels must be clamp-safe under `COOPERATIVE_GRID_POLICY_CLAMP_LARGEST_AXIS` (deriving worker splits from `gridDim`/`tl.num_programs`, recording only the kernel's true minimum SM floor in `min_compute_sms`, and recording concurrent side-stream headroom in `reserve_sms`) so cores exported on larger-SM devices load on smaller-SM devices and CUDA Green Context partitions. Use `declare_cooperative_grid_policy` / `record_cooperative_kernel_capture` in `ignition/runtime_patches/static_triton.py`, and reserve `COOPERATIVE_GRID_POLICY_FIXED` strictly for algorithms that cannot tolerate grid reduction.
+Single-host execution and cross-node tensor parallelism are in scope. Orbit
+supervises serving ranks, reconciles saved groups through `flare orbit apply`,
+validates and optionally saves fabric orders through `flare orbit check
+--write`, advertises agents over mDNS by default, and can launch `ignition
+export` and `ignition join` on paired preparation hosts; direct multi-host
+preparation does not require Orbit.
 
 ## CUDA kernel and model optimization authorship
 
-Claude Opus, Fable, Sonnet, and Haiku models are not reliable for low-level kernel changes in this project. Do not use them to design or implement low-level CUDA kernels (CUDA C++, PTX, CuTe DSL, Triton) or changes to existing model fusion and GPU execution optimizations (projection packing, fused arithmetic, stream overlap, scratch aliasing in optimized model paths), and do not incorporate their generated changes to those mechanisms through another contributor or agent. General PyTorch modeling, recipe integration, checkpoint loading, frontend processing, preparation orchestration, CLI/runtime work, tests, and documentation are permitted outside those restricted mechanisms.
+Claude Opus, Fable, Sonnet, and Haiku models are not reliable for low-level
+kernel changes in this project. Do not use them to design or implement
+low-level CUDA kernels (CUDA C++, PTX, CuTe DSL, Triton) or changes to existing
+model fusion and GPU execution optimizations (projection packing, fused
+arithmetic, stream overlap, scratch aliasing in optimized model paths), and do
+not incorporate their generated changes to those mechanisms through another
+contributor or agent. General PyTorch modeling, recipe integration, checkpoint
+loading, frontend processing, preparation orchestration, CLI/runtime work,
+tests, and documentation are permitted outside those restricted mechanisms.
 
 ## Choose guidance by task
 
-Read the guidance for every affected task before implementing or running work:
+Read the guidance for every affected task before implementing or running work.
 
 | Task | Required guidance |
 |---|---|
-| Build, install dependencies, or launch Flare | [Serving quickstart](QUICKSTART.md) for prepared cores; [Build, run, and test](#build-run-and-test), [environment setup](docs/model-preparation.md#environment-setup), [CLI design](docs/cli-design.md) |
-| Prepare, export, or serve an existing model | [Model preparation](docs/model-preparation.md) and [`hyperflare-recipes`](https://github.com/local-inference-lab/hyperflare-recipes); [operator runbooks](docs/runbooks/) for prepared-core procedures; [direct execution](docs/direct-execution.md) for `--direct` fault reproduction |
-| Add or change a model recipe or reusable b12x component | Work in [`hyperflare-recipes`](https://github.com/local-inference-lab/hyperflare-recipes) following [model development](docs/model-development.md) and [preparation development](docs/preparation-development.md) |
+| Build, install dependencies, prepare a model, or launch Flare | [Serving quickstart](QUICKSTART.md), [model preparation](docs/model-preparation.md), [operator runbooks](docs/runbooks/), and [Build, run, and test](#build-run-and-test) below |
+| Add or change a model recipe or reusable b12x component | Work in [hyperflare-recipes](https://github.com/local-inference-lab/hyperflare-recipes) following [model development](docs/model-development.md) and [preparation development](docs/preparation-development.md) |
 | Change tuning, compilation, memory planning, capture, or TP prep | [Preparation development](docs/preparation-development.md) and [preparation resources](docs/model-preparation.md#preparation-resources) |
 | Change Helios runtime, caches, transport, or frontend | [Core principles](docs/core-principles.md), [model contract](helios/model-contract.md), [manifest](helios/manifest.md), [Helios README](helios/README.md), [GPU prefix cache](docs/gpu-prefix-cache.md), [same-process TP](docs/same-process-tp.md) |
 | Change Protobuf metadata, core format, loading, export, or signing | [Core principles](docs/core-principles.md), [runtime core design](docs/runtime-core-design.md), [core format](docs/core-format-design.md), [signing](docs/signing.md), [model contract](helios/model-contract.md) |
-| Diagnose or optimize GPU performance | [GPU performance work](docs/performance-work.md), plus affected preparation or model docs |
+| Diagnose or optimize GPU performance | [GPU performance work](docs/performance-work.md), plus the affected preparation or model documentation |
 | Change CLI, HTTP API, or configuration behavior | [CLI design](docs/cli-design.md) and [API](docs/api.md) |
 | Change graph selection, scheduling policy, or timing estimates | [Scheduling runtime](docs/scheduling-runtime-design.md), [packed prefill](docs/packed-prefill-design.md), and [scheduling simulator](docs/scheduling-theory.md) |
 | Change speculative decoding, logprobs, or prompt scoring | [Speculative decoding](docs/mtp-design.md) and [logprobs](docs/logprobs-design.md) |
-| Change prefix-cache offload, host tiers, Selene, or manager | [Prefix-cache offload](docs/prefix-cache-offload.md), [Selene manager](selene-manager/README.md), [protocol](selene-manager/PROTOCOL.md) |
-| Change Orbit, host agents, or multi-host prep/serving/RoCE | [Orbit](docs/orbit.md) and [multi-host serving](docs/multi-host.md) |
+| Change prefix-cache offload, host tiers, Selene, or the manager | [Prefix-cache offload](docs/prefix-cache-offload.md), [Selene manager](selene-manager/README.md), [protocol](selene-manager/PROTOCOL.md) |
+| Change Orbit, host agents, or multi-host prep, serving, or RoCE | [Orbit](docs/orbit.md) and [multi-host serving](docs/multi-host.md) |
 | Change Helios lifecycle, cancellation, or rank coordination | [Verification](docs/verification.md), [lifecycle verification](verification/helios-lifecycle/README.md), [helios-lifecycle skill](.agents/skills/helios-lifecycle/SKILL.md) |
-| Build or change Windows serving | [Windows serving](docs/windows.md) |
 | Build containers, Debian packages, or release archives | [Packaging and releases](docs/packaging-and-release.md) and [third-party notices](THIRD_PARTY_NOTICES.md) |
+| Diagnose a direct-execution fault | [Direct execution](docs/direct-execution.md) |
 
-Sampling or frontend changes must also satisfy [sampling and frontend metadata](docs/model-development.md#sampling-and-frontend-metadata) and [prompt renderers and checkpoint boundaries](docs/model-development.md#prompt-renderers-and-checkpoint-boundaries).
+Sampling and frontend changes must also satisfy
+[sampling and frontend metadata](docs/model-development.md#sampling-and-frontend-metadata)
+and [prompt renderers and checkpoint boundaries](docs/model-development.md#prompt-renderers-and-checkpoint-boundaries).
 
 ## Build, run, and test
 
@@ -83,11 +143,21 @@ cargo build --release --manifest-path flare-cli/Cargo.toml
 python3 scripts/setup_preparation.py
 ```
 
-For serving-only Rust changes, rebuild Flare and load a compatible core (`flare-cli/target/release/flare run CORE`; stop with Ctrl-C or SIGTERM so native replay drains cleanly). Changing prepared kernels, capacities, or core format requires re-exporting a core (see [re-exporting with cached weights](docs/model-preparation.md#re-exporting-with-cached-weights)).
+For serving-only Rust changes, rebuild Flare and load a compatible core
+(`flare-cli/target/release/flare run CORE`; stop with Ctrl-C or SIGTERM so
+native replay drains cleanly). Changing prepared kernels, capacities, or core
+format requires re-exporting a core (see [re-exporting with cached
+weights](docs/model-preparation.md#re-exporting-with-cached-weights)).
 
-`ignition debug-serve` (native, `--direct`, or `--eager`) is strictly diagnostic ([development without core export](docs/cli-design.md#development-without-core-export); native `debug-serve` requires Heliopause's `qualification` feature). Never use it for production serving or comparative runtime benchmarks—benchmark exported cores through `flare run`.
+`ignition debug-serve` (native, `--direct`, or `--eager`) is strictly diagnostic
+(see [development without core export](docs/cli-design.md#development-without-core-export);
+native `debug-serve` requires Heliopause's `qualification` feature). Never use
+it for production serving or comparative runtime benchmarks. Benchmark exported
+cores through `flare run`.
 
-Run Python tests and Rust crate suites (matching `.github/workflows/rust-cpu.yml`; `--target-dir flare-cli/target` shares build outputs):
+Run Python tests and the Rust crate suites matching
+`.github/workflows/rust-cpu.yml` (`--target-dir flare-cli/target` shares build
+outputs):
 
 ```sh
 .venv/bin/python -m pytest tests/cli -q
@@ -100,6 +170,43 @@ cargo test --locked --release --manifest-path flare/Cargo.toml --target-dir flar
 cargo test --locked --release --manifest-path flare-cli/Cargo.toml
 ```
 
-GPU tests skip unless `FLARE_RUN_CUDA_TESTS=1`; TP tests also need `FLARE_RUN_TP_CUDA_TESTS=1` and assigned `CUDA_VISIBLE_DEVICES`. Checkpoint/core/service tests read suite-specific variables (such as `FLARE_API_TEST_URL`) and skip when unset—always report skipped tests as unrun checks. Helios chat-template tests require `FLARE_TEST_TEMPLATE_DIR` populated by `tests/frontend/prepare_templates.py` and at least 64 MiB locked-memory limit.
+GPU tests skip unless `FLARE_RUN_CUDA_TESTS=1`; TP tests also need
+`FLARE_RUN_TP_CUDA_TESTS=1` and assigned `CUDA_VISIBLE_DEVICES`. Checkpoint,
+core, and service tests read suite-specific variables such as
+`FLARE_API_TEST_URL` and skip when unset. Always report skipped tests as unrun
+checks. Helios chat-template tests require `FLARE_TEST_TEMPLATE_DIR` populated
+by `tests/frontend/prepare_templates.py` and at least 64 MiB of locked-memory
+limit.
 
-Select ordinary tests, Kani, TLA+, mutation testing, or GPU execution per [docs/verification.md](docs/verification.md). When a defect or excess fixed VRAM appears in one model, inspect shared components and equivalent paths across recipes and follow [cross-model scratch planning](docs/performance-work.md#cross-model-scratch-planning). Track follow-up items in [docs/TODO.txt](docs/TODO.txt).
+Select ordinary tests, Kani, TLA+, mutation testing, or GPU execution per
+[docs/verification.md](docs/verification.md). When a defect or excess fixed VRAM
+appears in one model, inspect shared components and equivalent paths across
+recipes and follow [cross-model scratch
+planning](docs/performance-work.md#cross-model-scratch-planning). Track
+follow-up items in [docs/TODO.txt](docs/TODO.txt).
+
+## Fork workflow
+
+`.github/workflows/container-image.yml` builds the root `Dockerfile` and pushes
+the runtime image to GHCR as `ghcr.io/<owner>/flare` on a push to `main`,
+`ci/ghcr-image`, or `fix/**`, plus on manual dispatch. The image carries only
+the release binary and needs no CUDA toolkit, because Helios loads the host's
+`libcuda.so.1`; a GPU host pulls it without repository credentials.
+
+Operator procedures for the cores served on rented hosts:
+
+- [docs/runbooks/glm-5-3-flash-tp4.md](docs/runbooks/glm-5-3-flash-tp4.md):
+  GLM-5.3-Flash FP4 as a TP4 core on four RTX PRO 6000 Blackwell GPUs.
+- [docs/runbooks/hy4-1-flash-tp2.md](docs/runbooks/hy4-1-flash-tp2.md):
+  Hy4.1-flash NVFP4 as a TP2 core on two RTX PRO 6000 Blackwell GPUs.
+- [docs/runbooks/qwen4-35b-a3b-tp2.md](docs/runbooks/qwen4-35b-a3b-tp2.md):
+  Qwen4-35B-A3B NVFP4 as a TP2 core on two Blackwell workstation GPUs.
+
+Docker's default seccomp profile denies `io_uring_setup` with `EPERM`, so
+serving and export must both work on a host where io_uring is refused. Probe the
+syscall before preparation and fall back to positioned `pread`/`pwrite` on the
+same `O_DIRECT` descriptors; the io_uring section of each runbook records the
+patches and code paths that cover this.
+
+Changing prepared kernels, capacities, or the core format requires re-exporting
+a core. Rebuilds of the serving binary alone do not.
