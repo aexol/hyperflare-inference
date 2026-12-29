@@ -26,7 +26,7 @@ pub struct Settings {
     pub bind: SocketAddr,
     pub api_key: Option<String>,
     pub allowed_origins: Vec<String>,
-    /// Whether the desktop application advertises a non-loopback HTTP endpoint over mDNS.
+    /// Whether to advertise a non-loopback HTTP endpoint over mDNS.
     pub advertise: bool,
     pub max_concurrency: Option<usize>,
     pub memory_reserve: Option<u64>,

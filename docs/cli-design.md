@@ -555,7 +555,7 @@ flare models search qwen --all --json
 ```
 
 `flare models search [QUERY]` (alias `flare models discover`) searches the
-public Hugging Face catalog used by Flare clients. The catalog searches
+public Hugging Face catalog used by the `flare` CLI. The catalog searches
 repository names for `flare` and `hyperflare` and queries each
 [model card tag](signing.md#make-a-core-discoverable-on-hugging-face)
 separately. Each search returns up to 500 repositories. Flare combines

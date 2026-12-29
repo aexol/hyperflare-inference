@@ -3031,7 +3031,7 @@ impl Worker {
             || flare_helios::runtime_core::rank_needs(&authorized.core).len() != 1
         {
             return Err(
-                "The desktop application requires a core prepared for one local GPU".into(),
+                "The desktop runtime requires a core prepared for one local GPU".into(),
             );
         }
         let names = authorized.core.model_names().map_err(|e| e.to_string())?;

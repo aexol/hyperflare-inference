@@ -1,11 +1,9 @@
 # Third-party notices
 
 Flare's CLI binary consists of the native Rust executable and its linked
-dependencies. The Windows desktop also includes the C++/WinRT shell, its Rust
-launcher, and the bundled Windows App SDK runtime. Ignition, Heliopause, Python,
-and Python dependencies are used only
-for building, model preparation, or testing; they are not included in the binary
-release. The public source repository includes the preparation tools and their
+dependencies. Ignition, Heliopause, Python, and Python dependencies are used
+only for building, model preparation, or testing; they are not included in the
+binary release. The public source repository includes the preparation tools and their
 dependency declarations. Model weights, datasets, prepared model cores, and
 container images are not included in the binary release.
 
@@ -16,9 +14,9 @@ dependencies by their declared license expression and links their complete licen
 and notice texts. [packages.json](third_party/rust/packages.json) records versions,
 source locations, and runtime versus build/proc-macro roles for each target.
 Build-tool notices are included conservatively; this does not mean the tools are
-distributed. The inventory covers the default Flare build for Linux x86_64,
-Linux aarch64, Windows x86_64 MSVC, and Windows aarch64 MSVC. Optional `rdma`
-builds require their own dependency review before release.
+distributed. The inventory covers the default Flare build for Linux x86_64 and
+Linux aarch64. Optional `rdma` builds require their own dependency review
+before release.
 
 The release packager, `packaging/archive.py`, copies the Rust standard library's
 notices from the build toolchain into `third_party/rust-standard-library/` inside
@@ -129,8 +127,7 @@ python3 packaging/archive.py --binary flare-cli/target/release/flare \
   --target x86_64-unknown-linux-gnu --output flare-linux-x86_64.tgz
 ```
 
-Use the matching target, executable path, and `.zip` output on Windows. The
-packager includes LICENSE, NOTICE, this document, adapted-code licenses, native
+The packager includes LICENSE, NOTICE, this document, adapted-code licenses, native
 dependency notices, and toolchain notices. It copies no Python packages,
 Heliopause extension, model weights, or prepared model assets.
 

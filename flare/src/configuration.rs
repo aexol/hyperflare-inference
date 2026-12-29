@@ -42,7 +42,7 @@ pub struct Server {
     /// Exact browser origins permitted for cross-origin requests and WebSocket upgrades.
     pub allowed_origins: Vec<String>,
     /// Whether a non-loopback HTTP endpoint is advertised over mDNS. Unset, `flare run`
-    /// advertises and the desktop application does not.
+    /// advertises.
     pub advertise: Option<bool>,
     pub scheduler_policy: Option<String>,
     pub thinking_token_budget: Option<std::num::NonZeroU32>,

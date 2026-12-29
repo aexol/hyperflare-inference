@@ -190,10 +190,12 @@ follow-up items in [docs/TODO.txt](docs/TODO.txt).
 
 `.github/workflows/container-image.yml` builds `packaging/container/Dockerfile`
 and pushes the runtime image to GHCR as `ghcr.io/<owner>/flare` on a push to
-`main`,
-`ci/ghcr-image`, or `fix/**`, plus on manual dispatch. The image carries only
-the release binary and needs no CUDA toolkit, because Helios loads the host's
-`libcuda.so.1`; a GPU host pulls it without repository credentials.
+`main`, `ci/ghcr-image`, or `fix/**`, plus on manual dispatch. The image
+contains the stripped release binary, the `libgcc-s1`, `curl`, and
+`ca-certificates` packages (`libibverbs1` and `ibverbs-providers` on arm64),
+and the `LICENSE`, `NOTICE`, and PyTorch license files; it carries no CUDA
+toolkit or driver, because Helios loads the host's `libcuda.so.1`; a GPU host
+pulls it without repository credentials.
 
 Operator procedures for the cores served on rented hosts:
 

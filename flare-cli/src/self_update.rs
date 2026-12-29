@@ -173,8 +173,10 @@ fn read_install_metadata(install_root: &Path) -> Option<InstallMetadata> {
 
 /// Locate the standalone `install.json` governing `exe`, if any.
 ///
-/// Only binaries inside an installation created by `install.sh` (versioned
-/// `<root>/versions/<ver>/flare`) match.
+/// Binaries inside an installation created by `install.sh` match, either the
+/// versioned layout (`<root>/versions/<ver>/flare` governed by
+/// `<root>/install.json`) or the flat layout (`<root>/flare` governed by an
+/// `install.json` beside the binary).
 /// Package-managed binaries (`/usr/bin/flare`), Orbit agent copies
 /// (`~/.local/lib/flare-agent/flare`), manual extracts, and source builds return `None`.
 pub fn discover_install(exe: &Path) -> Option<(PathBuf, InstallMetadata)> {
