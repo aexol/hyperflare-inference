@@ -128,7 +128,7 @@ pub struct Preparation {
     pub checkout: Option<String>,
 }
 
-/// `[updates]`: host-side standalone update policy for binaries installed via `install.sh` or `install.ps1`.
+/// `[updates]`: host-side standalone update policy for binaries installed via `install.sh`.
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Updates {

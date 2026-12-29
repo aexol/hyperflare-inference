@@ -91,7 +91,7 @@ pub enum Command {
     /// Monitor live Parallax expert-movement and persistent-worker telemetry.
     #[command(alias = "worker")]
     Parallax(ParallaxArgs),
-    /// Update a standalone Flare installation created by install.sh or install.ps1.
+    /// Update a standalone Flare installation created by install.sh.
     Update(UpdateArgs),
     /// Run the Selene prefix-cache pool server for cross-instance KV sharing (Linux).
     #[command(

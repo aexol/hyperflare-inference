@@ -5101,7 +5101,7 @@ mod payload_core_tests {
         let _ = std::fs::remove_dir_all(&moved);
         if cfg!(windows) {
             // Windows core handles deny renaming or replacing the core while it is
-            // open (docs/windows.md), so the replacement cannot occur there.
+            // open, so the replacement cannot occur there.
             assert!(std::fs::rename(&root, &moved).is_err());
             payload.verify_stored_data().unwrap();
             drop(authorized);

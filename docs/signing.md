@@ -45,7 +45,7 @@ tags:
 ---
 ```
 
-The CLI and Windows app search for each tag independently. Any one of
+The CLI searches for each tag independently. Any one of
 `hyperflare-runtime-core`, `hyperflare-runtime-package`, `flare-runtime-core`
 or `flare-runtime-package` identifies a prepared core for discovery, regardless
 of the repository name. Include `flare` and `flare-runtime-core` as well to

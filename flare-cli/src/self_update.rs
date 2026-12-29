@@ -4,7 +4,7 @@
  */
 
 //! Standalone host-side `flare update` and background auto-update for installations
-//! created by `install.sh` or `install.ps1` (identified by `install.json`).
+//! created by `install.sh` (identified by `install.json`).
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -42,7 +42,7 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_SUMS_BYTES: u64 = 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES: usize = 16_384;
 
-/// Metadata written by `install.sh` and `install.ps1` to identify a standalone installation.
+/// Metadata written by `install.sh` to identify a standalone installation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstallMetadata {
     pub schema_version: u32,
@@ -174,7 +174,7 @@ fn read_install_metadata(install_root: &Path) -> Option<InstallMetadata> {
 /// Locate the standalone `install.json` governing `exe`, if any.
 ///
 /// Only binaries inside an installation created by `install.sh` (versioned
-/// `<root>/versions/<ver>/flare`) or `install.ps1` (`<root>/flare.exe`) match.
+/// `<root>/versions/<ver>/flare`) match.
 /// Package-managed binaries (`/usr/bin/flare`), Orbit agent copies
 /// (`~/.local/lib/flare-agent/flare`), manual extracts, and source builds return `None`.
 pub fn discover_install(exe: &Path) -> Option<(PathBuf, InstallMetadata)> {
@@ -1743,7 +1743,7 @@ where
             return Ok(UpdateOutcome::SkippedNotEligible);
         }
         return Err(format!(
-            "cannot self-update {}: no installer install.json was found (update via your package manager, rebuild from source, or install with install.sh / install.ps1)",
+            "cannot self-update {}: no installer install.json was found (update via your package manager, rebuild from source, or install with install.sh)",
             exe.display()
         )
         .into());

@@ -8,7 +8,8 @@ tree.
 
 Its sole purpose is to serve inference on rented Vast.ai Docker GPU hosts from
 the container image published to GitHub Container Registry by
-`.github/workflows/container-image.yml`, which builds the root `Dockerfile`.
+`.github/workflows/container-image.yml`, which builds
+`packaging/container/Dockerfile`.
 
 Flare is a local inference server for NVIDIA SM103/SM120/SM121 GPUs (named
 Hyperflare in `README.md`, Flare in code, CLI, and docs).
@@ -30,7 +31,7 @@ Hyperflare in `README.md`, Flare in code, CLI, and docs).
 | `scripts/` | Environment setup, benchmarks, schedulers, and patches. |
 | `third_party/` | Pinned dependency sources under `third_party/rust/`. |
 | `docs/` | Specifications, with operator procedures in `docs/runbooks/`. |
-| `packaging/`, `Dockerfile`, `.dockerignore` | Debian packages, release archives, and the container image. |
+| `packaging/`, `Dockerfile`, `.dockerignore` | Debian packages, release archives, the published container image built from `packaging/container/Dockerfile`, and the local serving image built from the root `Dockerfile`. |
 
 Each Rust crate owns its own `Cargo.lock`; there is no Cargo workspace.
 
@@ -187,8 +188,9 @@ follow-up items in [docs/TODO.txt](docs/TODO.txt).
 
 ## Fork workflow
 
-`.github/workflows/container-image.yml` builds the root `Dockerfile` and pushes
-the runtime image to GHCR as `ghcr.io/<owner>/flare` on a push to `main`,
+`.github/workflows/container-image.yml` builds `packaging/container/Dockerfile`
+and pushes the runtime image to GHCR as `ghcr.io/<owner>/flare` on a push to
+`main`,
 `ci/ghcr-image`, or `fix/**`, plus on manual dispatch. The image carries only
 the release binary and needs no CUDA toolkit, because Helios loads the host's
 `libcuda.so.1`; a GPU host pulls it without repository credentials.
