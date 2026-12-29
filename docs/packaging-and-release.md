@@ -1,124 +1,45 @@
 # Packaging and releases
 
-Flare distributes native serving binaries as GitHub Release archives, an Ubuntu
-24.04 Debian package, and a driver-only Linux serving container. None bundle
-the CUDA toolkit, Python, Ignition, Heliopause, or model cores.
+This fork deploys Flare exclusively as the runtime container image published
+to GitHub Container Registry. No binary archives, Debian packages, or
+standalone installers are produced. Nothing bundles the CUDA toolkit, Python,
+Ignition, Heliopause, or model cores.
 
-## Binary releases
+## Container image workflow
 
-`.github/workflows/release.yml` publishes one archive per platform when a
-version tag is pushed:
+[.github/workflows/container-image.yml](../.github/workflows/container-image.yml)
+builds [packaging/container/Dockerfile](../packaging/container/Dockerfile) for
+`linux/amd64` and pushes it to GHCR as `ghcr.io/<owner>/flare` on a push to
+`main`, `ci/ghcr-image`, or `fix/**`, plus on manual dispatch. Every pushed
+commit also gets an immutable `sha-<12-hex>` tag, and the default branch
+additionally gets `:main`. The package is public, so a GPU host pulls the
+image without repository credentials. The workflow pulls the published image
+and runs `flare --version` to verify the binary starts.
 
-| Asset | Runner | Executables |
-| --- | --- | --- |
-| `flare-linux-amd64.tgz` | `linux-amd64-cpu32` | `flare/flare` (CLI) |
-| `flare-linux-arm64.tgz` | `linux-arm64-cpu32` | `flare/flare` (CLI with RoCE transport) |
-
-Unversioned archive names keep `releases/latest/download/<asset>` stable across
-releases. Each release also attaches `SHA256SUMS` covering both archives and
-`install.sh` (Linux standalone installer); Windows is not a supported target
-in this fork. Each archive ships `LICENSE`, `NOTICE`,
-`THIRD_PARTY_NOTICES.md`, `licenses/`, and `third_party/`
-([third-party notices](../THIRD_PARTY_NOTICES.md)).
-GitHub Releases exclude Debian packages (`#debian-package`), the serving
-container (`#serving-container`), Ignition, Python, and model cores. Linux
-archives, Debian packages, and the serving container include `flare selene`
-(alias `flare cache-server`; see [Selene manager](../selene-manager/README.md)).
-
-## Standalone installers and automatic updates
-
-`packaging/install.sh` (Linux `amd64`/`arm64`) installs from official GitHub
-Releases without elevated privileges:
-
-```sh
-curl -fsSL https://github.com/NVIDIA/hyperflare-inference/releases/latest/download/install.sh | sh
-```
-
-The `releases/latest/download/install.sh` URL becomes available with the
-first tagged release published after these scripts are merged.
-
-The installer resolves the release tag via the `/releases/latest` HTTP redirect
-(avoiding unauthenticated GitHub REST API rate limits), verify the platform
-archive against `SHA256SUMS` (failing closed on mismatch), probe
-`flare --version` against the resolved release version, and keep all bundled
-license notices intact:
-
-- **Linux (`install.sh`):** Extracts the archive into
-  `${XDG_DATA_HOME:-$HOME/.local/share}/flare/versions/<version>/`, swaps
-  `current` atomically, links `$HOME/.local/bin/flare -> current/flare`, retains
-  the immediately previous version on disk, and writes `install.json`. Supports
-  `--version`, `--install-dir`, `--bin-dir`, `--no-auto-update`, and
-  `--uninstall`.
-
-Only installations carrying `install.json` (`"schema_version": 1`, `"method": "installer"`) participate
-in standalone self-updates (`flare update`) and opportunistic background
-auto-updates; `.deb` packages (`/usr/bin/flare`), Orbit-managed agents
-(`~/.local/lib/flare-agent/flare`), Docker images, manual archive extracts, and
-`0.0.0` development builds never auto-update. Both installers refuse populated
-non-installer-owned destinations, and `install.sh` requires `flock` and refuses
-to overwrite an existing `bin/flare` entry that is not a symlink resolving
-inside the install directory.
-
-On installer-managed hosts, normal CLI invocations (excluding `flare agent`,
-`flare selene`, `flare update`, and `--offline`) opportunistically spawn a
-detached background check at most once every 6 hours
-(with a 1-hour error backoff), strictly moving forward across stable
-`vMAJOR.MINOR.PATCH` releases verified against `SHA256SUMS`, ELF/PE headers,
-and `--version`. Active `flare run` processes are never interrupted; the next
-invocation uses the updated binary and prints a one-shot
-`[    OK    ] Updated Flare.  <from> -> <to>` row in startup logs. Disable
-background auto-updates with `--no-auto-update` at install time or `[updates] auto = false` in `~/.config/flare/config.toml`.
-
-Every executable loads the host NVIDIA driver at run time without bundling or
-linking CUDA libraries, and embeds no publisher verification profiles
-([production signing](signing.md)):
-
-- **Linux (`amd64`, `arm64`).** Built inside `ubuntu:22.04` with Rust 1.94.1 so
-  symbol versions stay at `GLIBC <= 2.35` (Ubuntu 22.04+, JetPack 6, Ubuntu
-  24.04+). The `arm64` binary loads `libibverbs.so.1` lazily only for
-  multi-host RoCE cores (`libibverbs.so` is absent from `DT_NEEDED`);
-  single-host needs no RDMA packages, while RoCE needs `libibverbs1` and
-  `ibverbs-providers`.
-
-Committed checkouts keep version `0.0.0` in `flare-cli/Cargo.toml` and its
-lockfile; never commit version bumps. Push a `vMAJOR.MINOR.PATCH` tag on an
-ancestor of the default branch: each job verifies the `0.0.0` baseline, applies
-the tag version via `scripts/set_release_version.py`, compiles with Rust 1.94.1
-and `--locked`, and fails publication if any target fails. `workflow_dispatch`
-runs all builds and checks at `0.0.0` and uploads workflow artifacts without
-creating a release. Publication attaches both Linux archives, `SHA256SUMS`,
-and `install.sh` to a draft release before publishing (`gh release create --draft`
-then `gh release edit --draft=false`) to support GitHub immutable releases and
-`gh release verify-asset`; delete a failed draft before rerunning.
-
-See `.github/workflows/release.yml` and `packaging/archive.py` for build and
-verification steps: Linux jobs check `GLIBC <= 2.35`, absent `libibverbs.so`
-and `libstdc++.so` `DT_NEEDED`, notices, CLI help in clean
-`ubuntu:22.04`/`24.04` containers without RDMA packages, and end-to-end
-`packaging/install.sh` install/uninstall against a local HTTP release server.
-
-Release runners have no NVIDIA GPU and run no crate test suites (`Rust CPU
-tests` in `.github/workflows/rust-cpu.yml` runs crate tests on Linux x86_64
-and Linux ARM64, plus Linux RDMA feature compilation checks and
-Helios RoCE unit tests; GPU tests run in `.github/workflows/gpu-tests.yml` on
-SM120 Linux runners). Both binary release targets pass in
-`.github/workflows/release.yml`; GPU serving qualification lives in
-[model preparation and serving](model-preparation.md).
-
-## Serving container
-
-The root `Dockerfile` compiles `flare` with Helios into a Debian slim image
-with no CUDA toolkit, Python, Ignition, Heliopause, weights, or compiler.
-Helios loads host `libcuda.so.1` to replay a core prepared outside the
-container ([runtime cores](model-preparation.md#runtime-cores)). The host needs
-a compatible NVIDIA driver, Docker, and NVIDIA Container Toolkit.
+The image carries the stripped release binary, `libgcc-s1`, `curl`, and
+`ca-certificates` (`libibverbs1` and `ibverbs-providers` on arm64), and the
+`LICENSE`, `NOTICE`, and PyTorch license files
+([third-party notices](../THIRD_PARTY_NOTICES.md)). It contains no CUDA
+toolkit or driver: Helios loads the host's `libcuda.so.1` to replay a core
+prepared outside the container ([runtime
+cores](model-preparation.md#runtime-cores)). The published image declares no
+`USER`, so the container process is root and a host start script can write
+its own state and use `curl` to download a prepared core before launching
+`flare run`. The root `Dockerfile` builds the same binary into a local
+serving image for development; the host needs a compatible NVIDIA driver,
+Docker, and NVIDIA Container Toolkit either way:
 
 ```sh
 docker build -t flare:local . && docker run --rm flare:local --version
 ```
-One `Dockerfile` builds Linux `amd64` and `arm64` (natively or via Buildx);
-ARM64 adds `libibverbs` and providers for RoCE (multi-host RoCE also requires
-host RDMA passthrough and fabric networking).
+
+## Serving container
+
+Operator runbooks for the cores served on rented Vast.ai hosts:
+
+- [GLM-5.3-Flash as a TP4 core](runbooks/glm-5-3-flash-tp4.md)
+- [Hy4.1-flash NVFP4 as a TP2 core](runbooks/hy4-1-flash-tp2.md)
+- [Qwen4-35B-A3B NVFP4 as a TP2 core](runbooks/qwen4-35b-a3b-tp2.md)
 
 ```sh
 docker run --rm --name flare \
@@ -126,24 +47,11 @@ docker run --rm --name flare \
   --ulimit memlock=-1:-1 --stop-timeout 60 \
   -p 127.0.0.1:8000:8000 \
   --mount type=bind,src=/absolute/path/to/cores,dst=/models,readonly \
-  flare:local run /models/model.safetensors \
+  ghcr.io/aexol/flare:main run /models/model.safetensors \
   --publisher-keys /models/publisher.json --trust-store /models/trust.toml \
   --gpus 0 --host 0.0.0.0 --port 8000
 ```
 
-- **User and mounts.** Runs as `10001:10001`; mounted files and parent
-  directories must be readable by that UID/GID. Flare resolves its home
-  directory from the system user database first and falls back to `HOME` only
-  when the running UID has no user-database entry and `HOME` is an absolute path
-  without `..` components. When `--user` picks an undefined UID, pass
-  `-e HOME=/path` pointing to an absolute, user-controlled directory (default
-  config, caches, and `~/.config/flare/trust.toml` resolve under `HOME`; pass
-  `--trust-store` and `--core-cache` when mounting those paths separately), or
-  Flare exits with `cannot resolve home directory`. Mount runtime files and
-  public keys only
-  (never private signing keys). Use `-it` with a writable trust mount for
-  first-use approval, or unattended flags
-  ([signing and local development](cli-design.md#signing-and-local-development)).
 - **GPU mapping.** Docker `--gpus` selects host devices with
   `capabilities=compute` (no CUDA runtime, cuBLAS, or NCCL required in the
   image); video-generation cores require `capabilities=compute,video` so the
@@ -156,49 +64,21 @@ docker run --rm --name flare \
   which cannot cross Docker's bridge network and advertises the container IP
   and port rather than the published host port; pass `--no-advertise` on
   bridged containers or use `--network host`.
-- **Downloading cores.** Mount a writable directory owned by `10001:10001`
-  (`sudo chown 10001:10001 "$HOME/flare-cores"`), pass `--core-cache /cores`
-  (plus `--trust-store` and `--token-file` as needed), and see
-  [published cores](cli-design.md#downloading-published-cores).
+- **Downloading cores.** Mount a writable directory, pass
+  `--core-cache /cores` (plus `--trust-store` and `--token-file` as needed),
+  and see [published cores](cli-design.md#downloading-published-cores). The
+  image ships `curl` and CA certificates so a host start script can fetch a
+  core before launch.
+- **Trust store.** Use `-it` with a writable trust mount for first-use
+  approval, or unattended flags
+  ([signing and local development](cli-design.md#signing-and-local-development)).
+  Mount runtime files and public keys only (never private signing keys).
 - **`io_uring` and locked memory.** Disk-backed embedding tables and disk
   prefix-cache offload require seccomp permission for `io_uring_setup`,
   `io_uring_enter`, and `io_uring_register` (for example
-  `selene-manager/deploy/seccomp-io-uring.json`), a writable `10001:10001`
-  prefix-cache disk bind mount, and `--ulimit memlock=-1:-1` for pinned
-  transfer storage.
-
-## Debian package
-
-`flare-inference` installs `/usr/bin/flare` (serving, host-agent, and Orbit
-commands) on Ubuntu 24.04 (`amd64` and `arm64`; ARM64 includes RoCE for DGX
-Spark). The package name avoids colliding with Ubuntu's `flare` game package;
-the installed command is `flare`.
-
-```sh
-sudo apt install ./dist/debian/flare-inference_VERSION_ARCH.deb
-```
-Installation and upgrades do not create or restart services and do not update
-`~/.local/lib/flare-agent/flare`. Paired agents that advertise `HELLO.self_update`
-can be upgraded directly from official GitHub Releases via `flare orbit update`
-([remote agent updates](orbit.md#phase-2-workflows-discovery-fabric-check-prepare-apply-and-update)).
-To refresh an agent locally from the installed `.deb` binary (or bootstrap an
-agent predating `HELLO.self_update`), stop groups served by the agent and rerun
-`/usr/bin/flare agent install` (re-passing `--listen` if customized) to refresh
-the binary and restart the systemd user service while preserving identities and
-caches; restart saved groups explicitly and confirm `command -v flare` resolves
-to `/usr/bin/flare`
-([agent setup and pairing](orbit.md#agent-setup-and-pairing)).
-
-Build from a clean committed checkout (uncommitted changes cannot be recorded
-in `/usr/share/doc/flare-inference/build-info`) with Docker Buildx:
-
-```sh
-./scripts/build_deb.sh --maintainer 'Release Maintainer <maintainer@example.org>'
-```
-
-The builder compiles locked Cargo dependencies in Ubuntu 24.04 (Rust 1.94.1)
-and writes the root-owned `.deb` with license notices under `dist/debian/`
-(`--output`, `--version` optional). Running compilation and `dpkg-shlibdeps`
-inside Ubuntu 24.04 prevents host NVIDIA OFED from raising minimum library
-versions; ARM64 adds `ibverbs-providers`. Set `DOCKER_HOST=ssh://HOST` to build
-natively on a remote target architecture while writing the `.deb` locally.
+  `selene-manager/deploy/seccomp-io-uring.json`), a writable prefix-cache
+  disk bind mount, and `--ulimit memlock=-1:-1` for pinned transfer storage.
+  Docker's default seccomp profile denies `io_uring_setup` with `EPERM`, so
+  serving and export must both work on a host where io_uring is refused;
+  the io_uring sections of the runbooks above record the fallback patches
+  and code paths that cover this.

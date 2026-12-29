@@ -83,8 +83,8 @@ pub fn validate_repo(repo: &str) -> Result<(&str, &str), Failure> {
     Ok((owner, name))
 }
 
-/// Map a node's `(os, arch)` tuple to the Linux GitHub Release archive published by
-/// `.github/workflows/release.yml`.
+/// Map a node's `(os, arch)` tuple to the Linux agent archive name used by
+/// remote agent updates.
 pub fn asset_name_for_platform(os: &str, arch: &str) -> Result<&'static str, Failure> {
     if os != "linux" {
         return Err(format!("no published Linux agent archive for {os}/{arch}").into());

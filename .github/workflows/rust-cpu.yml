@@ -41,7 +41,7 @@ jobs:
             exit 0
           fi
           changed="$(git diff --name-only "$before" "${{ github.sha }}")"
-          if printf '%s\n' "$changed" | grep -Eq '^(eos|selene|selene-manager|helios|flare|flare-cli|tests/frontend|packaging/debian/flare\.1|scripts/set_release_version\.py|\.github/workflows/rust-cpu\.yml)(/|$)'; then
+          if printf '%s\n' "$changed" | grep -Eq '^(eos|selene|selene-manager|helios|flare|flare-cli|tests/frontend|\.github/workflows/rust-cpu\.yml)(/|$)'; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
@@ -116,8 +116,6 @@ jobs:
         run: |
           sudo apt-get -o Acquire::Languages=none update
           sudo apt-get install -y build-essential cmake ninja-build nasm pkg-config protobuf-compiler libssl-dev liburing-dev libibverbs-dev
-      - name: Check version synchronization
-        run: python scripts/set_release_version.py --check 0.0.0
       - name: Build native serving
         id: build
         run: cargo build --locked --release --manifest-path flare-cli/Cargo.toml

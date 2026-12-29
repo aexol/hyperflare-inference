@@ -13,21 +13,19 @@ For Docker, see [the serving container](docs/packaging-and-release.md#serving-co
 
 ## Before you start
 
-1. Install Flare with the standalone GitHub Releases installer:
+1. Pull the published serving image, built by
+   [.github/workflows/container-image.yml](.github/workflows/container-image.yml)
+   from [packaging/container/Dockerfile](packaging/container/Dockerfile):
 
    ```sh
-   # Linux (amd64 / arm64)
-   curl -fsSL https://github.com/NVIDIA/hyperflare-inference/releases/latest/download/install.sh | sh
+   docker pull ghcr.io/aexol/flare:main
    ```
 
-   The `releases/latest/download/install.sh` URL becomes available with the
-   first tagged release published after these scripts are merged.
-
-   Standalone installations record `install.json` and update automatically in the
-   background (disable with `[updates] auto = false` in `~/.config/flare/config.toml`
-   or run `flare update` manually). Alternatively, extract a
-   [binary release](docs/packaging-and-release.md#binary-releases) manually or
-   install a [Debian package](docs/packaging-and-release.md#debian-package).
+   The image is public and carries the stripped `flare` binary plus the
+   runtime libraries it needs; it bundles no CUDA toolkit or driver, because
+   Helios loads the host's `libcuda.so.1`. The host needs a compatible NVIDIA
+   driver, Docker, and the NVIDIA Container Toolkit. To build the image
+   locally instead, run `docker build -f packaging/container/Dockerfile -t flare .`.
    Check the installation:
 
    ```sh

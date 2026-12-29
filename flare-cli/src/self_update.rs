@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-//! Standalone host-side `flare update` and background auto-update for installations
-//! created by `install.sh` (identified by `install.json`).
+//! Standalone host-side `flare update` and background auto-update for
+//! installer-managed installations (identified by `install.json`).
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -42,7 +42,7 @@ const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_SUMS_BYTES: u64 = 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES: usize = 16_384;
 
-/// Metadata written by `install.sh` to identify a standalone installation.
+/// Metadata identifying a standalone installer-managed installation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstallMetadata {
     pub schema_version: u32,
@@ -173,7 +173,7 @@ fn read_install_metadata(install_root: &Path) -> Option<InstallMetadata> {
 
 /// Locate the standalone `install.json` governing `exe`, if any.
 ///
-/// Binaries inside an installation created by `install.sh` match, either the
+/// Binaries inside a standalone installer-managed installation match, either the
 /// versioned layout (`<root>/versions/<ver>/flare` governed by
 /// `<root>/install.json`) or the flat layout (`<root>/flare` governed by an
 /// `install.json` beside the binary).
@@ -1745,7 +1745,7 @@ where
             return Ok(UpdateOutcome::SkippedNotEligible);
         }
         return Err(format!(
-            "cannot self-update {}: no installer install.json was found (update via your package manager, rebuild from source, or install with install.sh)",
+            "cannot self-update {}: no installer install.json was found (update via your package manager or rebuild from source)",
             exe.display()
         )
         .into());

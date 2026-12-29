@@ -256,10 +256,6 @@
     tests/preparation/test_core_snapshot.py and
     tests/preparation/test_runtime_core.py in .github/workflows/gpu-tests.yml.
 
-[ ] Publish Debian packages with releases and update the APT repository from
-    them. release.yml builds no .deb, and no tracked tool builds or signs an
-    APT index. See packaging-and-release.md#debian-package.
-
 [ ] Add a parser-start test in helios/tests/parser_start.rs for Muse Spark,
     whose Jinja prompt skips a marker spelled by request text, with the gated
     checkpoint tokenizer and prepared chat template; Muse Spark remains

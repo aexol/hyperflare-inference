@@ -70,7 +70,7 @@ once outstanding frames and KV migrations drain.
 - A multi-host core matching the serving GPUs and rank count (a single-host TP4 core needs
   four GPUs on one host and cannot span four hosts).
 - Compatible Linux, NVIDIA drivers, and Flare builds supporting the core's graph contract
-  and RoCE proxy ABI. [Debian packages](packaging-and-release.md#debian-package) supply the
+  and RoCE proxy ABI. The [container image](packaging-and-release.md) supplies the
   native CLI and agent; Ignition and the CUDA toolkit are needed only for preparation.
 - Active RoCEv2 ports with IPv4 GIDs, reachable peer endpoints, and free memory/disk (see
   [DGX Spark preparation](model-preparation.md#dgx-spark) for unified-memory budgeting). Run

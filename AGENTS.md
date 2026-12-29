@@ -31,7 +31,7 @@ Hyperflare in `README.md`, Flare in code, CLI, and docs).
 | `scripts/` | Environment setup, benchmarks, schedulers, and patches. |
 | `third_party/` | Pinned dependency sources under `third_party/rust/`. |
 | `docs/` | Specifications, with operator procedures in `docs/runbooks/`. |
-| `packaging/`, `Dockerfile`, `.dockerignore` | Debian packages, release archives, the published container image built from `packaging/container/Dockerfile`, and the local serving image built from the root `Dockerfile`. |
+| `packaging/`, `Dockerfile`, `.dockerignore` | The published container image built from `packaging/container/Dockerfile` and the local serving image built from the root `Dockerfile`. |
 
 Each Rust crate owns its own `Cargo.lock`; there is no Cargo workspace.
 
@@ -127,7 +127,7 @@ Read the guidance for every affected task before implementing or running work.
 | Change prefix-cache offload, host tiers, Selene, or the manager | [Prefix-cache offload](docs/prefix-cache-offload.md), [Selene manager](selene-manager/README.md), [protocol](selene-manager/PROTOCOL.md) |
 | Change Orbit, host agents, or multi-host prep, serving, or RoCE | [Orbit](docs/orbit.md) and [multi-host serving](docs/multi-host.md) |
 | Change Helios lifecycle, cancellation, or rank coordination | [Verification](docs/verification.md), [lifecycle verification](verification/helios-lifecycle/README.md), [helios-lifecycle skill](.agents/skills/helios-lifecycle/SKILL.md) |
-| Build containers, Debian packages, or release archives | [Packaging and releases](docs/packaging-and-release.md) and [third-party notices](THIRD_PARTY_NOTICES.md) |
+| Build the container image | [Packaging and releases](docs/packaging-and-release.md) and [third-party notices](THIRD_PARTY_NOTICES.md) |
 | Diagnose a direct-execution fault | [Direct execution](docs/direct-execution.md) |
 
 Sampling and frontend changes must also satisfy
