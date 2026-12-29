@@ -55,12 +55,12 @@ See the [CLI guide](docs/cli-design.md) for configuration, the
 [runtime core design](docs/runtime-core-design.md) and
 [GPU prefix cache](docs/gpu-prefix-cache.md) for runtime architecture.
 
-## Licensing and contributions
+## Licensing
 
 Hyperflare's project code is licensed under [Apache 2.0](LICENSE). Contributions
-require the sign-off described in [CONTRIBUTING.md](CONTRIBUTING.md).
-Third-party attributions are listed in [NOTICE](NOTICE); upstream terms remain
-applicable to third-party code and assets.
+are not accepted into this fork. Third-party attributions are listed in
+[NOTICE](NOTICE); upstream terms remain applicable to third-party code and
+assets.
 
 The PyTorch-derived image resizing implementation in `helios/` retains the
 [PyTorch BSD-style license](helios/licenses/PyTorch.txt), also distributed with

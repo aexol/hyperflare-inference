@@ -2,7 +2,7 @@
 
 Flare separates offline model preparation (`ignition/` and external recipe repositories such as `local-inference-lab/hyperflare-recipes`) from native CUDA-graph serving (`helios/`). This document specifies the architectural principles governing where functionality belongs across that boundary and how Helios may be extended.
 
-Detailed runtime specifications live in [runtime-core-design.md](runtime-core-design.md), [gpu-prefix-cache.md](gpu-prefix-cache.md), [model-contract.md](../helios/model-contract.md), and [manifest.md](../helios/manifest.md). Commit-time enforcement lives in [design-review.md](design-review.md).
+Detailed runtime specifications live in [runtime-core-design.md](runtime-core-design.md), [gpu-prefix-cache.md](gpu-prefix-cache.md), [model-contract.md](../helios/model-contract.md), and [manifest.md](../helios/manifest.md).
 
 ## 1. Extend Helios only with minimal, domain-agnostic primitives
 
