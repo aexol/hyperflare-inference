@@ -21,16 +21,15 @@ counters, readiness/credit words, inline RDMA completion flags, fused closed-rin
 reduce-scatter/all-reduce addend, 2D column-sharded ring all-gather, and closed-ring
 chunk/threshold defaults (paired with local-inference-lab/flashinfer#349 and #354).
 The upstream Apache-2.0 license is reproduced in helios/licenses/FlashInfer.txt
-in the source tree and licenses/FlashInfer.txt in binary distributions.
+in the source tree.
 
 libibverbs
 ----------
 helios/src/execution/roce_proxy/ dynamically loads libibverbs.so.1 at runtime
 using ABI declarations derived from verbs.h under the OpenIB.org BSD license
 alternative. The verbs.h copyright and license notice is retained in
-helios/licenses/libibverbs.txt in the source tree and licenses/libibverbs.txt
-in binary distributions. The shared library itself is supplied by the user's
-operating system.
+helios/licenses/libibverbs.txt in the source tree. The shared library itself is
+supplied by the user's operating system.
 
 vLLM
 ----
@@ -68,7 +67,8 @@ intermediate uint8 rounding.
 
 PyTorch's copyright notices and BSD-style license terms are reproduced in
 helios/licenses/PyTorch.txt and heliopause/licenses/PyTorch.txt in the source
-tree, and licenses/PyTorch.txt in the installed Flare package documentation.
+tree; the serving container image additionally copies
+helios/licenses/PyTorch.txt to /usr/share/doc/flare/licenses/PyTorch.txt.
 The original copyright notices are also retained in the adapted source file.
 
 DeepSeek

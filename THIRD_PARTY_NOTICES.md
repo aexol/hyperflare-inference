@@ -3,11 +3,11 @@
 Flare's CLI binary consists of the native Rust executable and its linked
 dependencies. Ignition, Heliopause, Python, and Python dependencies are used
 only for building, model preparation, or testing; they are not included in the
-binary release. The public source repository includes the preparation tools and their
-dependency declarations. Model weights, datasets, prepared model cores, and
-container images are not included in the binary release.
+serving container image. The public source repository includes the preparation
+tools and their dependency declarations. Model weights, datasets, and prepared
+model cores are not included in the container image.
 
-## Native CLI release dependencies
+## Native CLI dependencies
 
 [third_party/rust/README.md](third_party/rust/README.md) groups the native Cargo
 dependencies by their declared license expression and links their complete license
@@ -60,12 +60,12 @@ bindings, and NVIDIA CUDA wheels. Heliopause is a native extension used by that
 Python preparation environment, not a shipped runtime library. These packages
 are installed from their own distributions and retain their own license terms.
 They must be included in a source-repository review, but are not bundled into
-Flare's native binary release. The native Rust RoCE proxy described above is
+the Flare container image. The native Rust RoCE proxy described above is
 compiled into Linux executables built with the `roce` feature.
 
 Upstream chat templates are fetched from the model repositories during model
 preparation and annotated using the bundled insertion patches. They are not
-bundled with the native release. The repository's custom Kimi template remains
+bundled in the container image. The repository's custom Kimi template remains
 part of Flare's source.
 
 ## External runtime libraries

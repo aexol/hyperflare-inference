@@ -173,7 +173,7 @@ fn read_install_metadata(install_root: &Path) -> Option<InstallMetadata> {
 
 /// Locate the standalone `install.json` governing `exe`, if any.
 ///
-/// Binaries inside a standalone installer-managed installation match, either the
+/// Binaries inside a standalone installer-managed installation matches either the
 /// versioned layout (`<root>/versions/<ver>/flare` governed by
 /// `<root>/install.json`) or the flat layout (`<root>/flare` governed by an
 /// `install.json` beside the binary).

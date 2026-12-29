@@ -9,6 +9,13 @@ and the CUDA toolkit are not required.
 These examples use Linux, the only supported target in this fork; Windows is
 not supported.
 
+`flare` runs inside the published container image, not as a host-installed CLI.
+Each `flare ...` command below runs inside that image: prefix it with
+`docker run --rm --gpus all -v /data/models:/data/models ghcr.io/aexol/flare:main`
+(or the equivalent), mounting the core and model directories and passing the
+GPUs as needed. The server listens on port 8000 inside the container; add
+`-p 8000:8000` when clients reach it from other machines.
+
 For Docker, see [the serving container](docs/packaging-and-release.md#serving-container).
 
 ## Before you start
@@ -29,8 +36,8 @@ For Docker, see [the serving container](docs/packaging-and-release.md#serving-co
    Check the installation:
 
    ```sh
-   flare --version
-   flare run --help
+   docker run --rm ghcr.io/aexol/flare:main --version
+   docker run --rm ghcr.io/aexol/flare:main run --help
    ```
 
 2. Obtain a prepared core from its publisher, either as local files or from a
@@ -140,9 +147,10 @@ This example serves a two-rank multi-host core on two DGX Sparks named
 controller runs the Orbit commands and can be a separate Linux machine without
 a GPU. The HTTP API runs on rank zero's host.
 
-Install compatible Flare builds on the controller and serving hosts, obtain a
-core containing a two-host deployment, and configure the RoCE fabric according
-to the [multi-host requirements](docs/multi-host.md#requirements), which specify
+Obtain a compatible `flare` build on the controller and serving hosts (the
+container image works on both), obtain a core containing a two-host deployment,
+and configure the RoCE fabric according to the
+[multi-host requirements](docs/multi-host.md#requirements), which specify
 hardware, memory, transport libraries, and networking. Run
 `flare doctor` on each Spark before launch; Orbit does not configure the fabric.
 

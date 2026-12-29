@@ -1,7 +1,8 @@
 # Native Rust dependency licenses
 
 Generated from the locked `flare-cli/Cargo.toml` dependency graph. Python and
-Heliopause are preparation/build-only and are not part of this binary release.
+Heliopause are preparation/build-only and are not part of the served `flare`
+binary in the container image.
 
 This inventory includes runtime dependencies and build/proc-macro tools,
 with target-specific roles in `packages.json`. Build-tool notices are included
